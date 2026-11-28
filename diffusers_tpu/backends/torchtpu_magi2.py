@@ -51,6 +51,7 @@ from ..models.magi2.rope_and_ops import FlowUniPCMultistepScheduler
 from ..models.magi2.torch_preview_dit import (
     Magi2PreviewTransformerTorch,
     load_torch_preview_from_safetensors,
+    pretranspose_magi2_dense_linears,
     sinusoidal_embedding_1d_torch,
 )
 
@@ -211,15 +212,26 @@ class CompiledMagi2PreviewTT:
 
       rank_str = os.environ.get("RANK", "0")
       world_str = os.environ.get("WORLD_SIZE", "1")
+      first_moe = getattr(self.model.layers[2], "mlp", None) if len(self.model.layers) > 2 else None
+      model_fp8 = bool(getattr(first_moe, "fp8_moe", False))
+      model_pret = (
+          first_moe is not None
+          and not isinstance(getattr(first_moe, "split_linear", None), torch.nn.Linear)
+      )
       salt = (
+          "v2_async_ep",
           prog_tag,
           self.sample_lens,
           self.aot_group,
           world_str,
           str(self.model.dtype),
           os.environ.get("DT_MAGI2_AG_CAP_FACTOR", ""),
-          bool(getattr(self.hooks, "fp8_moe", False)),
-          bool(getattr(self.hooks, "use_splash", True)),
+          model_fp8,
+          model_pret,
+          bool(getattr(self.hooks, "ulysses_s2h_qkv_async", None) is not None),
+          bool(getattr(self.hooks, "ep_all_gather_async", None) is not None),
+          int(getattr(self.hooks, "ep_head_group", 1)),
+          bool(getattr(self.hooks, "ep_pack_idx_probs", True)),
           self.sparse_spec,
       )
       h = hashlib.sha1(repr(salt).encode("utf-8")).hexdigest()[:16]
@@ -965,6 +977,10 @@ def main(argv: list[str] | None = None) -> None:
         sync_fn=_sync,
         verbose=(rank == 0),
     )
+    if os.environ.get("DT_MAGI2_PRETRANSPOSE_DENSE", "1").strip() != "0":
+      n_pret = pretranspose_magi2_dense_linears(model)
+      if rank == 0:
+        say(f"[torchtpu_magi2] Pre-transposed {n_pret} MoE dense BF16 linears on TPU.")
     _sync()
     t_load = time.perf_counter() - t0
     t_cpu, t_h2d = t_load, 0.0

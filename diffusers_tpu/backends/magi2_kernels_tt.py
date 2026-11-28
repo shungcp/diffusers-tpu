@@ -638,13 +638,19 @@ def build_torchtpu_hooks(
   fp32_mm_op = get_fp32_matmul_highest_op()
   route_op = get_route_mh_moe_op(top_k=top_k, route_scale=route_scale)
 
+  ep_head_group = max(1, int(os.environ.get("DT_MAGI2_EP_HEAD_GROUP", "1")))
+  ep_pack_ip = os.environ.get("DT_MAGI2_EP_PACK_IP", "1").strip() != "0"
+  use_async_ep = os.environ.get("DT_MAGI2_ASYNC_EP", "1").strip() != "0"
+  use_fused_qkv = os.environ.get("DT_MAGI2_FUSED_QKV_A2A", "1").strip() != "0"
+
   if rank == 0:
     sp_tag = f"sparse(w={sparse_spec[2]})" if sparse_spec is not None else "dense"
     print(
         f"[magi2_kernels_tt] hooks: grouped={'native_ragged' if use_native_ragged else 'gmm_v2'} "
         f"splash={use_splash}({sp_tag}) moe={'fp8' if fp8_moe else 'bf16'} "
         f"mhc_tokamax={mhc_pre_op is not None} route_highest={route_op is not None} "
-        f"fp32_mm_highest={fp32_mm_op is not None}",
+        f"fp32_mm_highest={fp32_mm_op is not None} "
+        f"fused_qkv_a2a={use_fused_qkv} async_ep={use_async_ep}(G={ep_head_group},pack_ip={ep_pack_ip})",
         flush=True,
     )
 
@@ -676,6 +682,25 @@ def build_torchtpu_hooks(
     recv = torch.ops._c10d_functional.wait_tensor(recv)
     return recv.reshape(world * s_loc, h_loc, d)
 
+  def _ulysses_s2h_qkv_async(q, k, v):
+    # Pack Q, K, V along per-rank head axis -> 1 fused all_to_all_single!
+    s_loc, hq_tot, d = q.shape
+    hkv_tot = k.shape[1]
+    hq_l = hq_tot // world
+    hkv_l = hkv_tot // world
+    q_s = q.reshape(s_loc, world, hq_l, d)
+    k_s = k.reshape(s_loc, world, hkv_l, d)
+    v_s = v.reshape(s_loc, world, hkv_l, d)
+    send = torch.cat((q_s, k_s, v_s), dim=2).permute(1, 0, 2, 3).contiguous()
+    splits = [1] * world
+    recv = torch.ops._c10d_functional.all_to_all_single(send, splits, splits, group_name)
+    return (recv, world * s_loc, hq_l, hkv_l, d)
+
+  def _ulysses_s2h_qkv_finish(handle):
+    recv, s_tot, hq_l, hkv_l, d = handle
+    recv = torch.ops._c10d_functional.wait_tensor(recv).reshape(s_tot, hq_l + 2 * hkv_l, d)
+    return torch.split(recv, (hq_l, hkv_l, hkv_l), dim=1)
+
   def _ulysses_h2s(x):
     # (S_total, H_loc, D) -> (S_loc, H, D)
     s_tot, h_loc, d = x.shape
@@ -693,6 +718,15 @@ def build_torchtpu_hooks(
   def _ep_reduce_scatter(x):
     out = torch.ops._c10d_functional.reduce_scatter_tensor(x.contiguous(), "sum", world, group_name)
     return torch.ops._c10d_functional.wait_tensor(out)
+
+  def _ep_all_gather_async(x):
+    return torch.ops._c10d_functional.all_gather_into_tensor(x.contiguous(), world, group_name)
+
+  def _ep_reduce_scatter_async(x):
+    return torch.ops._c10d_functional.reduce_scatter_tensor(x.contiguous(), "sum", world, group_name)
+
+  def _ep_wait(x):
+    return torch.ops._c10d_functional.wait_tensor(x)
 
   def _attn_with_sink(q, k, v, sinks, slens, scale):
     s_tot, h_loc, d = q.shape
@@ -772,8 +806,15 @@ def build_torchtpu_hooks(
       mhc_fused_post_pre=_mhc_fpp if mhc_fpp_op is not None else None,
       ulysses_scatter_head_gather_seq=_ulysses_s2h if world > 1 else None,
       ulysses_scatter_seq_gather_head=_ulysses_h2s if world > 1 else None,
+      ulysses_s2h_qkv_async=_ulysses_s2h_qkv_async if (world > 1 and use_fused_qkv) else None,
+      ulysses_s2h_qkv_finish=_ulysses_s2h_qkv_finish if (world > 1 and use_fused_qkv) else None,
       ep_all_gather=_ep_all_gather if world > 1 else None,
       ep_reduce_scatter=_ep_reduce_scatter if world > 1 else None,
+      ep_all_gather_async=_ep_all_gather_async if (world > 1 and use_async_ep) else None,
+      ep_reduce_scatter_async=_ep_reduce_scatter_async if (world > 1 and use_async_ep) else None,
+      ep_wait=_ep_wait if (world > 1 and use_async_ep) else None,
+      ep_head_group=ep_head_group,
+      ep_pack_idx_probs=ep_pack_ip,
       ep_rank=rank,
       ep_size=world,
   )

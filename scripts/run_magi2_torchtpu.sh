@@ -91,7 +91,14 @@ export TORCH_TPU_SLICEBUILDER_ADDRESSES=$(for j in 0 1 2 3 4 5 6 7; do printf "l
 export TORCH_TPU_TOPOLOGY=${TORCH_TPU_TOPOLOGY:-"2,2,1,2"}
 export TORCH_TPU_DEVICES_PER_HOST=${TORCH_TPU_DEVICES_PER_HOST:-8}
 export LIBTPU_INIT_ARGS=${LIBTPU_INIT_ARGS:-"--slicebuilder_use_insecure_grpc=true \
+--xla_tpu_dvfs_p_state=7 \
 --xla_tpu_use_associative_scan_emitter=false \
+--xla_tpu_enable_latency_hiding_scheduler=true \
+--xla_tpu_enable_async_collective_fusion=true \
+--xla_tpu_enable_async_collective_fusion_multiple_steps=true \
+--xla_tpu_overlap_compute_collective_tc=true \
+--xla_enable_async_all_gather=true \
+--xla_tpu_enable_async_all_to_all=true \
 --xla_tpu_force_async_all_to_all=true \
 --xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all=true"}
 export TPU_PREMAPPED_BUFFER_SIZE=${TPU_PREMAPPED_BUFFER_SIZE:-2147483648}

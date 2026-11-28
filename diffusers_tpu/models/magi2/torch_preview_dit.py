@@ -488,9 +488,13 @@ class Magi2PreviewAttentionTorch(nn.Module):
     act_dtype = x_sorted.dtype
 
     x_norm = self.pre_norm(x_sorted, mod_ids_sorted)
-    g = self.linear_g(x_norm, group_sizes, mod_ids_sorted, hooks=h).reshape(
-        S_loc, self.num_heads_q, 1
+    use_fused_qkv_a2a = (
+        h.ulysses_s2h_qkv_async is not None and h.ulysses_s2h_qkv_finish is not None
     )
+    if not use_fused_qkv_a2a:
+      g = self.linear_g(x_norm, group_sizes, mod_ids_sorted, hooks=h).reshape(
+          S_loc, self.num_heads_q, 1
+      )
     qkv = self.linear_qkv(x_norm, group_sizes, mod_ids_sorted, hooks=h)
     q, k, v = torch.split(qkv, (self.q_size, self.kv_size, self.kv_size), dim=-1)
     q = q.reshape(S_loc, self.num_heads_q, self.head_dim)
@@ -508,7 +512,14 @@ class Magi2PreviewAttentionTorch(nn.Module):
     q = apply_3d_partial_rope_torch(q, rope_96).to(act_dtype)
     k = apply_3d_partial_rope_torch(k, rope_96).to(act_dtype)
 
-    if h.ulysses_scatter_head_gather_seq is not None:
+    if use_fused_qkv_a2a:
+      qkv_handle = h.ulysses_s2h_qkv_async(q, k, v)
+      # Overlap independent gate projection while Q/K/V all_to_all runs on ICI.
+      g = self.linear_g(x_norm, group_sizes, mod_ids_sorted, hooks=h).reshape(
+          S_loc, self.num_heads_q, 1
+      )
+      q, k, v = h.ulysses_s2h_qkv_finish(qkv_handle)
+    elif h.ulysses_scatter_head_gather_seq is not None:
       q = h.ulysses_scatter_head_gather_seq(q)
       k = h.ulysses_scatter_head_gather_seq(k)
       v = h.ulysses_scatter_head_gather_seq(v)
@@ -702,6 +713,107 @@ class Magi2MultiHeadMoELayerTorch(nn.Module):
 
     # 1. Routed Multi-Head MoE
     moe_in = self.split_linear(x_norm)
+    use_async_batched_ep = (
+        h.mh_moe_routed is None
+        and h.ep_size > 1
+        and h.ep_all_gather_async is not None
+        and h.ep_reduce_scatter_async is not None
+        and h.ep_wait is not None
+    )
+    if use_async_batched_ep:
+      # Double-buffered batched-head EP pipeline:
+      #   - Cuts 12*4=48 sync collectives/layer -> 3*(2+1)=9 (G=4) or 3 (G=12).
+      #   - Overlaps chunk-0 all_gather behind shared_expert, chunk-(i+1)
+      #     all_gather + chunk-(i-1) reduce_scatter behind moe_local_head, and
+      #     final reduce_scatter behind modality_specific_shared_expert.
+      x_heads = moe_in.reshape(S_loc, self.num_heads, self.head_dim)
+      if h.route_mh_moe is not None:
+        idx_all_h, probs_all_h = h.route_mh_moe(x_heads, self.gate, self.expert_bias)
+      else:
+        idx_all_h, probs_all_h = self._route_local(x_heads)
+      idx_shk = idx_all_h.transpose(0, 1)      # (S_loc, H, K) int32
+      probs_shk = probs_all_h.transpose(0, 1)  # (S_loc, H, K) fp32
+      S_all = S_loc * h.ep_size
+      g_sz = max(1, min(self.num_heads, int(h.ep_head_group)))
+      pack_ip = bool(h.ep_pack_idx_probs)
+      chunks = [(lo, min(lo + g_sz, self.num_heads)) for lo in range(0, self.num_heads, g_sz)]
+
+      def _launch_ag(h_lo: int, h_hi: int):
+        g = h_hi - h_lo
+        xc = x_heads[:, h_lo:h_hi, :].contiguous().reshape(S_loc, g * self.head_dim)
+        ic = idx_shk[:, h_lo:h_hi, :].contiguous()
+        pc = probs_shk[:, h_lo:h_hi, :].contiguous()
+        if pack_ip:
+          ipc = torch.cat((ic, pc.view(torch.int32)), dim=-1).contiguous().reshape(
+              S_loc, g * 2 * self.top_k
+          )
+          return (g, h.ep_all_gather_async(xc), h.ep_all_gather_async(ipc), None)
+        return (
+            g,
+            h.ep_all_gather_async(xc),
+            h.ep_all_gather_async(ic.reshape(S_loc, g * self.top_k)),
+            h.ep_all_gather_async(pc.reshape(S_loc, g * self.top_k)),
+        )
+
+      def _finish_ag(ag_t):
+        g, hx, hi_or_ip, hp = ag_t
+        x_g = h.ep_wait(hx).reshape(S_all, g, self.head_dim)
+        if hp is None:
+          ip_g = h.ep_wait(hi_or_ip).reshape(S_all, g, 2 * self.top_k)
+          i_g, p_i32 = ip_g.split(self.top_k, dim=-1)
+          p_g = p_i32.contiguous().view(torch.float32)
+        else:
+          i_g = h.ep_wait(hi_or_ip).reshape(S_all, g, self.top_k)
+          p_g = h.ep_wait(hp).reshape(S_all, g, self.top_k)
+        return x_g, i_g, p_g
+
+      next_ag = _launch_ag(*chunks[0])
+
+      # 2. Shared Expert (M=1) — overlapped with chunk-0 all_gather!
+      sh_act = swiglu7_interleaved(self.shared_expert_fc1(x_norm))
+      sh_out = self.shared_expert_fc2(sh_act)
+
+      rs_handles: list[tuple[int, torch.Tensor]] = []
+      for ci, (h_lo, h_hi) in enumerate(chunks):
+        x_g, i_g, p_g = _finish_ag(next_ag)
+        if ci + 1 < len(chunks):
+          next_ag = _launch_ag(*chunks[ci + 1])
+        y_chunk: list[torch.Tensor] = []
+        for l_hi, hi in enumerate(range(h_lo, h_hi)):
+          xh_g = x_g[:, l_hi, :]
+          ih_g = i_g[:, l_hi, :]
+          ph_g = p_g[:, l_hi, :]
+          if h.moe_local_head is not None:
+            wgu_s = self.w_gate_up_scale[hi] if self.w_gate_up_scale is not None else None
+            wd_s = self.w_down_scale[hi] if self.w_down_scale is not None else None
+            yh_g = h.moe_local_head(
+                xh_g, ih_g, ph_g, self.w_gate_up[hi], self.w_down[hi], wgu_s, wd_s
+            )
+          else:
+            yh_g = self._routed_ref_single_head(
+                xh_g, ih_g, ph_g, self.w_gate_up[hi], self.w_down[hi], h.ep_rank
+            )
+          y_chunk.append(yh_g)
+        g = h_hi - h_lo
+        y_flat = (
+            y_chunk[0]
+            if g == 1
+            else torch.stack(y_chunk, dim=1).contiguous().reshape(S_all, g * self.head_dim)
+        )
+        rs_handles.append((g, h.ep_reduce_scatter_async(y_flat)))
+
+      # 3. Modality-Specific Shared Expert (M=3) — overlapped with final reduce_scatter!
+      ms_gu = self.modality_specific_shared_expert_fc1(x_norm, group_sizes, mod_ids_sorted, hooks=h)
+      ms_act = swiglu7_interleaved(ms_gu)
+      ms_out = self.modality_specific_shared_expert_fc2(ms_act, group_sizes, mod_ids_sorted, hooks=h)
+
+      rs_outs = [h.ep_wait(rh).reshape(S_loc, g, self.head_dim) for g, rh in rs_handles]
+      moe_core = (
+          rs_outs[0] if len(rs_outs) == 1 else torch.cat(rs_outs, dim=1)
+      ).reshape(S_loc, self.num_heads * self.head_dim)
+      moe_out = self.merge_linear(moe_core)
+      return moe_out + sh_out + ms_out
+
     if h.mh_moe_routed is not None:
       moe_core = h.mh_moe_routed(
           moe_in,
@@ -760,6 +872,33 @@ class Magi2MultiHeadMoELayerTorch(nn.Module):
     ms_out = self.modality_specific_shared_expert_fc2(ms_act, group_sizes, mod_ids_sorted, hooks=h)
 
     return moe_out + sh_out + ms_out
+
+
+class _PreTransposedLinearTorch(nn.Module):
+  """No-bias linear storing ``weight_t`` in ``(in, out)`` for zero-transpose TPU matmul."""
+
+  def __init__(self, weight_t: torch.Tensor) -> None:
+    super().__init__()
+    self.weight_t = nn.Parameter(weight_t, requires_grad=False)
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    return torch.matmul(x, self.weight_t)
+
+
+def pretranspose_magi2_dense_linears(model: nn.Module) -> int:
+  """In-place replace no-bias MoE ``nn.Linear`` layers with ``(in, out)`` ``_PreTransposedLinearTorch``."""
+  n = 0
+  for layer in getattr(model, "layers", ()):
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None:
+      continue
+    for attr in ("split_linear", "merge_linear", "shared_expert_fc1", "shared_expert_fc2"):
+      mod = getattr(mlp, attr, None)
+      if isinstance(mod, nn.Linear) and mod.bias is None:
+        wt = mod.weight.detach().transpose(0, 1).contiguous()
+        setattr(mlp, attr, _PreTransposedLinearTorch(wt))
+        n += 1
+  return n
 
 
 class Magi2PreviewLayerTorch(nn.Module):

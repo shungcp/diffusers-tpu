@@ -50,8 +50,15 @@ class Magi2TpuHooks:
   mhc_fused_post_pre: Callable[..., Any] | None = None
   ulysses_scatter_seq_gather_head: Callable[..., Any] | None = None
   ulysses_scatter_head_gather_seq: Callable[..., Any] | None = None
+  ulysses_s2h_qkv_async: Callable[..., Any] | None = None
+  ulysses_s2h_qkv_finish: Callable[..., Any] | None = None
   ep_all_gather: Callable[..., Any] | None = None
   ep_reduce_scatter: Callable[..., Any] | None = None
+  ep_all_gather_async: Callable[..., Any] | None = None
+  ep_reduce_scatter_async: Callable[..., Any] | None = None
+  ep_wait: Callable[..., Any] | None = None
+  ep_head_group: int = 1
+  ep_pack_idx_probs: bool = True
   refiner_sparse_attn: Callable[..., Any] | None = None
   ep_rank: int = 0
   ep_size: int = 1
