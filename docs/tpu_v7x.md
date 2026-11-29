@@ -306,5 +306,25 @@ Verified on `v7x-8` (`jax 0.12.0.1`, `libtpu 0.0.52`, `torch_tpu`) at official `
   3. **Zero-Host-Sync On-TPU `jax.lax.cond` TeaCache**: A host `float(_rel_diff(...))` sync inside a 28 ms/step loop stalled the TPU by `+0.30 s` (`1.71 s` slower than lossless `1.52 s`!); moving the TeaCache state machine 100% onto TPU via `jax.lax.cond` eliminated every D2H sync and cut `--lossy` to **`1.21 s`** (calibrated `i>=10`, `PSNR 22.6–26.3 dB`, `env_corr 0.9994`) and **`0.76–0.91 s`** (`133–159 FPS` E2E) at aggressive thresholds.
   4. **Native 8-rank `torch_tpu` beats Native JAX on both BF16 (`26.54` vs `28.4 ms/step`, `PSNR 33.65 dB`, `env_corr 1.0000`) and FP8 (`25.99` vs `29.8 ms/step` via native XLA-fusable `torch._scaled_mm`, bit-exact warm `DT_AOT_PERSIST`)**.
 
+---
 
+## 12. `Qwen-Image-2.1` (7.1B Single-Stream DiT) on TPU `v7x-8` / `Qwen-Image-2.1` 在 `v7x-8` 上的优化台账
 
+Verified on `v7x-8` (`jax 0.12.0.1`, `libtpu 0.0.52`, `torch_tpu`) at `1024×1024`, 20 steps, `seed=42`, prompt `"A red fox sitting in a sunlit autumn forest, detailed fur, cinematic photography"`. Because 8-way Ulysses sequence parallelism replicates the 7.1B DiT weights across chips (`part = 512` rows/chip -> `13.4 GB` BF16 weight reads/step), E4M3 FP8 halves replicated DiT weight HBM (`14.2 -> 7.1 GB/chip`) and accelerates weight-HBM-bound linears on both JAX and `torch_tpu`.
+
+### 12.1 End-to-End `1024×1024` 20-Step Benchmark Matrix (`v7x-8`)
+
+| Backend & Configuration | Cold `run 0` (s) | Warm `run 0` (`DT_AOT_PERSIST`) | Steady `run 1` E2E (s) | Denoise 20 Steps (s) | Text / VAE (s) | PSNR vs Baseline | Notes / Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Q0_jax` Native JAX Baseline BF16** (`1024×512` online Splash) | `29.33 s` | — | `0.59 s` | `0.53 s` (`26.5 ms/step`) | `0.03 / 0.03 s` | Ref (`Q0_jax`) | `v6e-8` ref: `0.74 s` |
+| **`Q2c_jax` Native JAX BF16 + `--qk-fp8 --fixed-m`** | `29.50 s` | — | `0.57 s` | `0.51 s` (`25.5 ms/step`) | `0.04 / 0.03 s` | **`30.86 dB`** | E4M3 Splash Q/K + single-pass `fixed_m` |
+| **`Q2a_jax` Native JAX `--fp8 --qk-fp8`** (32 blocks E4M3 W8A8, shared act quant) | `34.77 s` | — | **`0.50 s`** | **`0.43 s`** (`21.5 ms/step`) | `0.03 / 0.03 s` | `26.52 dB` | Halves DiT weight HBM (`14.2 -> 7.1 GB/chip`) |
+| **`Q2b_jax` Native JAX `--fp8 --qk-fp8 --fixed-m`** | `35.44 s` | — | **`0.48 s`** (**`1.23×`**) | **`0.42 s`** (**`21.0 ms/step`**, **`-20.8%`**) | `0.03 / 0.03 s` | **`29.81 dB`** | Sub-half-second E2E (`1.54×` vs `v6e-8`) |
+| **`Q0_tt` `torch_tpu` Baseline BF16** (`2048×2048` Splash, 3 QKV `_a2a`, 64/step KV `.clone()`, no `tcmalloc`) | `65.6–70.4 s` | *(broken `self.rank==0` guard)* | `1.06–2.13 s` | `0.73 s` (`36.5 ms/step`) | `0.19 / 0.13 s` | Ref (`Q0_tt`) | `v6e-8` ref: `1.18 s` |
+| **`Q1_tt` `torch_tpu` Lossless BF16 Opt** (fused QKV/SwiGLU `TpuFastLinear`, single QKV `_a2a`, cached KV, `1024×512`, rank-agnostic AOT, `libtcmalloc`) | **`19.80 s`** (**`3.3×`**) | — | **`0.91 s`** | **`0.66 s`** (`33.0 ms/step`, **`-9.6%`**) | `0.12 / 0.13 s` | **`46.93 dB`** | CPU parity: fused QKV/SwiGLU **`max\|d\|=0.0`**, fused A2A **`max\|d\|=0.0`** |
+| **`Q2_tt` `torch_tpu` `--fp8 --qk-fp8`** (native `torch._scaled_mm`, fused QKV/SwiGLU, `DT_AOT_PERSIST`) | `22.83 s` | **`4.12 s`** (**`16×`** vs `66 s`!) | **`0.89 s`** | **`0.63 s`** (`31.5 ms/step`, **`-13.7%`**) | `0.13 / 0.13 s` | **`26.74 dB`** | Warm vs cold **`PSNR=inf dB, max\|d\|=0.0`**; all 8 ranks load shared `.bin`s (`0.1+1.4+0.8 s`) |
+
+- **Key Findings**:
+  1. **Rank-Agnostic `UlyssesGroup` Fixes Multi-Rank `DT_AOT_PERSIST`**: Moving `hidden_states[:, r*part:(r+1)*part]` slicing out of `UlyssesGroup.forward` into `install_ulysses` removed Dynamo's `L['args'][0].rank == 0` guard (which previously crashed ranks `1..7` on warm load) and shrank per-step input clones 8×, dropping cold compile `66 -> 19.8 s` and warm `run 0` to **`4.12 s`** (`16×` faster, bit-exact `max|d|=0.0`).
+  2. **Fused QKV/SwiGLU `TpuFastLinear` + Single Packed QKV `_a2a` + Immutable KV Reuse**: Packing Q/K/V into 1 `_a2a` cuts `torch_tpu` Ulysses collectives `128 -> 64`/step, caching immutable prefix K/V eliminates `1,216` redundant eager `.clone()` ops per request, and `1024×512` Splash cuts KV padding on `kv=4120` from `49% -> 11%`. (On JAX GSPMD, keeping Q/K/V `_wsc` separate stays faster — `0.53 s` vs `0.55 s` stacked — because GSPMD overlaps separate collectives with projections, so `DT_QWEN_FUSED_QKV_A2A` defaults to `0` on JAX.)
+  3. **Shared-Quantization E4M3 W8A8 FP8**: Quantizing `x` once for `to_q/to_k/to_v` and once for `gate_layer/proj` pushes Native JAX 20-step E2E to **`0.48 s`** (`0.42 s` denoise, `PSNR 29.81 dB`) and `torch_tpu` (`torch._scaled_mm`) to **`0.89 s`** (`0.63 s` denoise) while halving replicated DiT HBM (`14.2 -> 7.1 GB/chip`).

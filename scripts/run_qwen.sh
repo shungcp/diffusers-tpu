@@ -23,6 +23,10 @@ case "$BACKEND" in
     # program in Ulysses sequence parallel; VAE decoder AOT, Qwen3-VL sharded on the
     # chips. CHIPS=1 runs a single chip.
     export PYTHONPATH=$R/compat/torchvision_stub${PYTHONPATH:+:$PYTHONPATH}
+    export DT_AOT_PERSIST=${DT_AOT_PERSIST:-$HOME/.cache/diffusers_tpu/aot_qwen21}
+    if [ -z "${LD_PRELOAD:-}" ] && [ -r /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 ]; then
+      export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4
+    fi
     CHIPS=${CHIPS:-8}
     if [ "$CHIPS" = 1 ]; then
       exec "${PYTHON:-python}" -u -m diffusers_tpu.backends.torchtpu_qwen21 \

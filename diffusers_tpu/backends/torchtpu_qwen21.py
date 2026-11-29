@@ -89,18 +89,75 @@ def shard_qwen21(transformer, rank, world, all_reduce):
   return len(transformer.transformer_blocks)
 
 
+def convert_qwen21_block_linears(
+    blocks,
+    *,
+    fp8: bool = False,
+    fp8_mode: str = "w8a8",
+    post_fn=None,
+    fuse_qkv_mlp: bool = False,
+):
+  """Replace Qwen-Image-2.1 block linears with :class:`TpuFastLinear`.
+
+  Supports pre-transposed BF16 ``(in, out)`` and native ``torch._scaled_mm``
+  E4M3 W8A8/W8A16 FP8. When ``fuse_qkv_mlp=True`` (replicated ``UlyssesGroup``
+  blocks), ``to_q/to_k/to_v`` and ``img_mlp.{gate_layer,proj}`` are fused into
+  single ``TpuFastLinear`` matmuls so activation quantization runs once per
+  sub-layer instead of 3x / 2x.
+  """
+  import torch
+  from .tp_h3 import TpuFastLinear
+
+  def _fused_linear(weights):
+    w = torch.cat([lin.weight.detach() for lin in weights], dim=0).contiguous()
+    tmp = torch.nn.Linear(w.shape[1], w.shape[0], bias=False, device="meta")
+    tmp.weight = torch.nn.Parameter(w, requires_grad=False)
+    return tmp
+
+  for block in blocks:
+    attn = block.attn
+    if fuse_qkv_mlp:
+      qkv_tmp = _fused_linear((attn.to_q, attn.to_k, attn.to_v))
+      attn.to_qkv = TpuFastLinear(qkv_tmp, fp8=fp8, fp8_mode=fp8_mode)
+      del attn.to_q, attn.to_k, attn.to_v
+    else:
+      for name in ("to_q", "to_k", "to_v"):
+        setattr(
+            attn,
+            name,
+            TpuFastLinear(getattr(attn, name), fp8=fp8, fp8_mode=fp8_mode),
+        )
+    attn.to_out[0] = TpuFastLinear(
+        attn.to_out[0], fp8=fp8, fp8_mode=fp8_mode, post_fn=post_fn
+    )
+    mlp = block.img_mlp
+    if fuse_qkv_mlp:
+      pg_tmp = _fused_linear((mlp.gate_layer, mlp.proj))
+      mlp.proj_gate = TpuFastLinear(pg_tmp, fp8=fp8, fp8_mode=fp8_mode)
+      del mlp.gate_layer, mlp.proj
+    else:
+      mlp.proj = TpuFastLinear(mlp.proj, fp8=fp8, fp8_mode=fp8_mode)
+      mlp.gate_layer = TpuFastLinear(mlp.gate_layer, fp8=fp8, fp8_mode=fp8_mode)
+    mlp.out = TpuFastLinear(
+        mlp.out, fp8=fp8, fp8_mode=fp8_mode, post_fn=post_fn
+    )
+  return len(blocks)
+
+
 _CACHES = [None]
+_KVS_BY_CACHE = {}
 
 
 def install_ulysses(transformer, full_blocks, rank, world, group_name, verbose=print,
-                    aot_prefill=False):
+                    aot_prefill=False, fused_qkv_a2a=True):
   """Cached steps: all 32 blocks in one AOT program, Ulysses sequence parallel
   (see `qwen21_core_tt.UlyssesGroup`). The prefill stays tensor parallel."""
   import torch
   from .aot_dit import AotBlocks
   from .qwen21_core_tt import UlyssesGroup
 
-  unit = UlyssesGroup(full_blocks, rank, world, group_name)
+  unit = UlyssesGroup(full_blocks, rank, world, group_name,
+                      fused_qkv_a2a=fused_qkv_a2a)
   AotBlocks([unit]).install()
   blocks = list(transformer.transformer_blocks)
   extract_units = None
@@ -123,16 +180,34 @@ def install_ulysses(transformer, full_blocks, rank, world, group_name, verbose=p
           return hidden_states          # block 0 already ran all of them
         # Contiguous copies: the inputs can be views into bigger buffers (the
         # target rows sliced off the prefix), and a compiled program that slices
-        # them again rejects a base buffer of a different size.
+        # them again rejects a base buffer of a different size. Prefix K/V
+        # tensors are immutable across cached steps, so clone/flatten them once
+        # per kv_cache object rather than firing 64 eager copies every step.
         c = lambda t: None if t is None else t.clone()   # contiguous() keeps a contiguous view
-        kvs = [c(t) for i in range(len(blocks)) for t in _CACHES[0].get_layer(i).get()]
-        return unit(c(hidden_states), c(modulation), c(rotary_emb),
-                    c(target_token_mask), *kvs)
+        cache_obj = _CACHES[0]
+        entry = _KVS_BY_CACHE.get(id(cache_obj))
+        if entry is not None and entry[0] is cache_obj:
+          kvs = entry[1]
+        else:
+          kvs = tuple(
+              c(t) for i in range(len(blocks)) for t in cache_obj.get_layer(i).get()
+          )
+          if len(_KVS_BY_CACHE) >= 4:
+            _KVS_BY_CACHE.clear()
+          _KVS_BY_CACHE[id(cache_obj)] = (cache_obj, kvs)
+        part = hidden_states.shape[1] // world
+        s0, s1 = rank * part, (rank + 1) * part
+        x_local = hidden_states[:, s0:s1].clone()
+        rope_local = rotary_emb[s0:s1].clone()
+        tmask_local = None if target_token_mask is None else target_token_mask[s0:s1].clone()
+        return unit(x_local, c(modulation), rope_local, tmask_local, *kvs)
       if (extract_units is not None and kv_cache_mode == "extract"
           and layer_cache is not None and attention_mask is None
           and key_valid is None and segments is not None and len(segments) == 1
           and segments[0][0] == 0 and segments[0][2]
           and cache_write_slice == slice(0, segments[0][1])):
+        if _index == 0:
+          _KVS_BY_CACHE.pop(id(_CACHES[0]), None)
         n = segments[0][1]
         text_mask = torch.tril(torch.ones(n, n, dtype=torch.bool,
                                           device=hidden_states.device))[None, None]
@@ -157,7 +232,7 @@ def install_ulysses(transformer, full_blocks, rank, world, group_name, verbose=p
 
   transformer.forward = transformer_forward
   verbose(f"  [ulysses] {len(blocks)} cached blocks in one program, "
-          f"{world}-way sequence parallel", flush=True)
+          f"{world}-way sequence parallel (fused_qkv_a2a={fused_qkv_a2a})", flush=True)
 
 
 def install_cached_aot(transformer, verbose=print, group=1):
@@ -256,6 +331,22 @@ def parse_args():
                  help="AOT-compile the VAE decoder as one program (one image shape)")
   p.add_argument("--aot-group", type=int, default=1,
                  help="blocks per compiled graph with --aot-dit")
+  p.add_argument("--pretranspose", dest="pretranspose", action="store_true", default=True,
+                 help="pre-transpose DiT linear weights to (in, out) and fuse QKV/SwiGLU in UlyssesGroup (default: on)")
+  p.add_argument("--no-pretranspose", dest="pretranspose", action="store_false",
+                 help="keep stock nn.Linear weights")
+  p.add_argument("--fp8", action="store_true",
+                 help="E4M3 FP8 DiT linears via native torch._scaled_mm (halves weight HBM)")
+  p.add_argument("--fp8-mode", choices=("w8a8", "w8a16"), default="w8a8",
+                 help="FP8 linear mode: w8a8 (torch._scaled_mm) or w8a16")
+  p.add_argument("--qk-fp8", action="store_true",
+                 help="quantize Q/K to E4M3 inside SplashAttention (--ours-attn)")
+  p.add_argument("--block-q", type=int, default=None,
+                 help="SplashAttention block_q (default: 1024 with --ours-attn, or DT_OURS_BQ)")
+  p.add_argument("--block-kv", type=int, default=None,
+                 help="SplashAttention block_kv (default: 512 with --ours-attn, or DT_OURS_BKV)")
+  p.add_argument("--no-fused-qkv-a2a", action="store_true",
+                 help="disable single packed Q/K/V Ulysses all-to-all (use 3 separate all-to-alls)")
   p.add_argument("--no_auto_env", action="store_true",
                  help="Do not fill in the TORCH_TPU_* variables")
   return p.parse_args()
@@ -270,23 +361,47 @@ def main():
       _auto_env_multi()
     else:
       _auto_env()
-  print(args)
+
+  # Propagate optimization flags into DT_* env vars BEFORE importing
+  # ours_splash_tt or compiling AOT graphs so aot_dit._persist_salt() hashes
+  # each variant into its own cached .bin entry.
+  fused_qkv_a2a = not args.no_fused_qkv_a2a
+  if args.block_q is not None:
+    os.environ["DT_OURS_BQ"] = str(args.block_q)
+  else:
+    os.environ.setdefault("DT_OURS_BQ", "1024")
+  if args.block_kv is not None:
+    os.environ["DT_OURS_BKV"] = str(args.block_kv)
+  else:
+    os.environ.setdefault("DT_OURS_BKV", "512")
+  if args.qk_fp8:
+    os.environ["DT_OURS_QK_FP8"] = "1"
+  os.environ["DT_QWEN_FP8"] = "1" if args.fp8 else "0"
+  os.environ["DT_QWEN_FP8_MODE"] = args.fp8_mode
+  os.environ["DT_QWEN_PRETRANSPOSE"] = "1" if (args.pretranspose or args.fp8) else "0"
+  os.environ["DT_QWEN_FUSED_QKV_A2A"] = "1" if fused_qkv_a2a else "0"
+
+  rank_env = int(os.environ.get("RANK", 0))
+  if rank_env == 0:
+    print(args, flush=True)
 
   import torch
+  import torch.distributed as dist
   import torch_tpu  # noqa: F401  registers the 'tpu' device
   from diffusers import QwenImage21Pipeline
 
   dev = torch.device("tpu")
   pipe = QwenImage21Pipeline.from_pretrained(args.model_id,
                                              torch_dtype=torch.bfloat16)
-  for name in ("transformer", "vae"):
-    n = sum(p.numel() for p in getattr(pipe, name).parameters())
-    print(f"{name:12s} {n / 1e9:5.2f}B")
+  if rank_env == 0:
+    for name in ("transformer", "vae"):
+      n = sum(p.numel() for p in getattr(pipe, name).parameters())
+      print(f"{name:12s} {n / 1e9:5.2f}B", flush=True)
 
-  # DiT and VAE to the chip; Qwen3-VL stays on the host, which is what keeps
-  # this inside 31 GB. Unlike the torchax script there is no tracing, so the
-  # text encoder needs no splitting -- it just runs.
+  # DiT and VAE to the chip; Qwen3-VL stays on the host on 1 chip, or sharded
+  # across 8 chips in multi-chip mode.
   rank = 0
+  all_reduce = None
   full_blocks = None
   if world > 1 and args.ulysses:
     import copy
@@ -295,9 +410,23 @@ def main():
     from .tp_h3 import init_parallel
     rank, world, all_reduce = init_parallel()
     n = shard_qwen21(pipe.transformer, rank, world, all_reduce)
-    print(f"  [tp] rank {rank}/{world}: {n} blocks sharded", flush=True)
+    if rank == 0:
+      print(f"  [tp] {world} ranks: {n} blocks sharded", flush=True)
   pipe.transformer = pipe.transformer.to(dev)
   pipe.vae = pipe.vae.to(dev)
+
+  use_fast_linear = args.pretranspose or args.fp8
+  if use_fast_linear:
+    convert_qwen21_block_linears(
+        list(pipe.transformer.transformer_blocks),
+        fp8=args.fp8,
+        fp8_mode=args.fp8_mode,
+        post_fn=all_reduce,
+        fuse_qkv_mlp=False,
+    )
+    if rank == 0:
+      tag = f"fp8-{args.fp8_mode}" if args.fp8 else "bf16-pretranspose"
+      print(f"  [fast-linear] TP prefill blocks converted ({tag})", flush=True)
   # The pipeline takes its device from the transformer, so it would move the
   # text encoder's inputs to the chip while its weights are still on the host
   # ("embedding(): tensor is expected to be on tpu, got cpu"). Run the whole
@@ -311,7 +440,8 @@ def main():
     # Eight ranks each encoding on the host CPU was 3.5 s of a 5.1 s request.
     # Sharded eight ways (64/8 q heads, 8/8 kv heads) Qwen3-VL is 2.2 GB a chip.
     from .tp_h3 import shard_text_encoder
-    shard_text_encoder(pipe.text_encoder, rank, world, all_reduce)
+    shard_text_encoder(pipe.text_encoder, rank, world, all_reduce,
+                       verbose=(print if rank == 0 else (lambda *a, **kw: None)))
     pipe.text_encoder = pipe.text_encoder.to(dev)
 
   def encode_prompt(*a, **kw):
@@ -336,7 +466,9 @@ def main():
     return out
 
   pipe.vae.decode = vae_decode
-  print("DiT + VAE on tpu, Qwen3-VL on host")
+  if rank == 0:
+    print("DiT + VAE on tpu, Qwen3-VL " + ("sharded on tpu" if text_on_tpu else "on host"),
+          flush=True)
 
   if args.ours_attn:
     from diffusers_tpu.backends import ours_splash_tt
@@ -347,16 +479,33 @@ def main():
       # The transformer module imported the function by name; point it at the
       # patched dispatcher too.
       q21mod.dispatch_attention_fn = attention_dispatch.dispatch_attention_fn
-      print("  [ours] DiT attention -> splash kernel", flush=True)
+      if rank == 0:
+        print(f"  [ours] DiT attention -> splash kernel "
+              f"(BQ={ours_splash_tt.BQ}, BKV={ours_splash_tt.BKV}, qk_fp8={ours_splash_tt.QK_FP8})",
+              flush=True)
   if args.aot_vae:
     from .aot_dit import AotBlocks
     AotBlocks([pipe.vae.decoder]).install()
-    print("  [aot-vae] VAE decoder compiled as one program", flush=True)
+    if rank == 0:
+      print("  [aot-vae] VAE decoder compiled as one program", flush=True)
   if full_blocks is not None:
     full_blocks = [b.to(dev) for b in full_blocks]
+    if use_fast_linear:
+      convert_qwen21_block_linears(
+          full_blocks,
+          fp8=args.fp8,
+          fp8_mode=args.fp8_mode,
+          post_fn=None,
+          fuse_qkv_mlp=True,
+      )
+      if rank == 0:
+        tag = f"fp8-{args.fp8_mode}" if args.fp8 else "bf16-pretranspose"
+        print(f"  [fast-linear] Ulysses replicated blocks fused QKV/SwiGLU ({tag})", flush=True)
     from .tp_h3 import init_parallel as _ip
     install_ulysses(pipe.transformer, full_blocks, rank, world, _ip.group_name,
-                    aot_prefill=args.aot_prefill)
+                    verbose=(print if rank == 0 else (lambda *a, **kw: None)),
+                    aot_prefill=args.aot_prefill,
+                    fused_qkv_a2a=fused_qkv_a2a)
   elif args.aot_cached:
     install_cached_aot(pipe.transformer, group=args.aot_group)
   if args.aot_dit:
@@ -364,8 +513,9 @@ def main():
 
     AotBlocks(list(pipe.transformer.transformer_blocks),
               group=args.aot_group).install()
-    print(f"  [aot] {len(pipe.transformer.transformer_blocks)} blocks, "
-          f"group {args.aot_group}", flush=True)
+    if rank == 0:
+      print(f"  [aot] {len(pipe.transformer.transformer_blocks)} blocks, "
+            f"group {args.aot_group}", flush=True)
 
   image = None
   if args.image:
@@ -374,6 +524,9 @@ def main():
     image = Image.open(args.image).convert("RGB")
 
   for i in range(args.runs):
+    if world > 1:
+      torch.accelerator.synchronize()
+      dist.barrier()
     t0 = time.perf_counter()
     out = pipe(
         prompt=args.prompt, image=image, height=args.height,
@@ -381,15 +534,20 @@ def main():
         true_cfg_scale=args.true_cfg_scale,
         generator=torch.Generator("cpu").manual_seed(args.seed),
     ).images[0]
+    torch.accelerator.synchronize()
+    if world > 1:
+      dist.barrier()
     dt = time.perf_counter() - t0
-    print(f"run {i}: {dt:.2f}s" + (" (includes compilation)" if i == 0 else "")
-          + f"  [text {phase['text']:.2f}s, vae decode {phase['decode']:.2f}s]",
-          flush=True)
+    denoise_s = max(0.0, dt - phase["text"] - phase["decode"])
+    if rank == 0:
+      print(f"run {i}: {dt:.2f}s" + (" (includes compilation)" if i == 0 else "")
+            + f"  [text {phase['text']:.2f}s, denoise {denoise_s:.2f}s, vae decode {phase['decode']:.2f}s]",
+            flush=True)
     phase["text"] = phase["decode"] = 0.0
 
   if rank == 0:
     out.save(args.output)
-  print(f"wrote {args.output}")
+    print(f"wrote {args.output}", flush=True)
 
 
 if __name__ == "__main__":

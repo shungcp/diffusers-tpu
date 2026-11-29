@@ -328,7 +328,8 @@ def encode_prompt_jax(snapshot, prompts, images=None, dtype="bfloat16",
 def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
              snapshot=None, dtype="bfloat16", embeds_cache=None, mesh=None,
              runs=1, text_encoder="jax", image=None, output_resolution=1024,
-             kv_cache=True, vae_dtype_name="bfloat16"):
+             kv_cache=True, vae_dtype_name="bfloat16",
+             fp8=False, qk_fp8=False, fixed_m=False):
   """One image, start to finish. Returns uint8 RGB `(height, width, 3)`.
 
   With `image`, the condition image is resized to `output_resolution`'s area
@@ -355,6 +356,10 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
     mesh = jax.make_mesh((chips,), ("tensor",),
                          axis_types=(jax.sharding.AxisType.Auto,))
   dit.ATTN_MESH = mesh
+  if qk_fp8:
+    dit.SPLASH_QK_FP8 = True
+  if fixed_m:
+    dit.SPLASH_FIXED_M = True
 
   # --- condition image ---------------------------------------------------
   condition = None
@@ -427,6 +432,9 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
   t0 = time.perf_counter()
   model = Transformer(dtype=jnp_dtype, rngs=nnx.Rngs(0))
   dit.load_transformer(model, os.path.join(snapshot, "transformer"), mesh=mesh)
+  if fp8:
+    dit.quantize_fp8_blocks(model, mesh=mesh)
+    print("  [fp8] quantized 32 DiT blocks to E4M3 W8A8", flush=True)
   # fp32 here was written down as costing nothing. It costs 13.3 s of a
   # 13.4 s request: measured at 1024x1024 on v6e-8, the DiT is 0.075 s a
   # step and the decode is the rest. TPU runs fp32 convolution at a
@@ -579,6 +587,12 @@ def main():
                            "condition images until the vision tower lands")
   parser.add_argument("--runs", type=int, default=1,
                       help="repeat to measure steady state; run 0 compiles")
+  parser.add_argument("--fp8", action="store_true",
+                      help="quantize the 32 DiT blocks' linears to E4M3 W8A8 FP8")
+  parser.add_argument("--qk-fp8", action="store_true",
+                      help="quantize Q/K to E4M3 inside SplashAttention")
+  parser.add_argument("--fixed-m", action="store_true",
+                      help="use fixed-m SplashAttention (single-pass softmax)")
   parser.add_argument("--check-schedule", action="store_true")
   args = parser.parse_args()
 
@@ -607,7 +621,8 @@ def main():
                  embeds_cache=args.embeds_cache, runs=args.runs,
                  text_encoder=args.text_encoder, image=condition,
                  kv_cache=not args.no_kv_cache,
-                 vae_dtype_name=args.vae_dtype)
+                 vae_dtype_name=args.vae_dtype,
+                 fp8=args.fp8, qk_fp8=args.qk_fp8, fixed_m=args.fixed_m)
   Image.fromarray(rgb).save(args.output)
   print(f"wrote {args.output}")
   return 0

@@ -92,6 +92,9 @@ import os as _os
 ATTN_MESH = None
 SPLASH_BQ = int(_os.environ.get("DT_QWEN_BQ", "1024"))
 SPLASH_BKV = int(_os.environ.get("DT_QWEN_BKV", "512"))
+SPLASH_QK_FP8 = _os.environ.get("DT_QWEN_QK_FP8", "0") == "1"
+SPLASH_FIXED_M = _os.environ.get("DT_QWEN_FIXED_M", "0") == "1"
+FUSED_QKV_A2A = _os.environ.get("DT_QWEN_FUSED_QKV_A2A", "0") == "1"
 _SPLASH_SEEN = set()
 # Ulysses sequence parallel: weights replicated, the residual stream sharded
 # along the sequence, all-to-all to heads around attention only. Against
@@ -121,7 +124,7 @@ def _splash_attention(q, k, v):
   s_q, s_kv = qh.shape[2], kh.shape[2]
   if (s_q, s_kv) not in _SPLASH_SEEN:      # trace time only: proves the path is taken
     _SPLASH_SEEN.add((s_q, s_kv))
-    print(f"  [splash] q {s_q} x kv {s_kv}", flush=True)
+    print(f"  [splash] q {s_q} x kv {s_kv} (qk_fp8={SPLASH_QK_FP8}, fixed_m={SPLASH_FIXED_M})", flush=True)
   bq = min(SPLASH_BQ, s_q)
   pad = (-s_kv) % SPLASH_BKV
   if pad:
@@ -131,8 +134,8 @@ def _splash_attention(q, k, v):
 
   def local(a, b, c):
     return csa.attention(a, b, c, scale=None, block_q=bq, block_kv=SPLASH_BKV,
-                         block_kv_compute=SPLASH_BKV, use_fixed_m=False,
-                         kv_len=kv_len)
+                         block_kv_compute=SPLASH_BKV, use_fixed_m=SPLASH_FIXED_M,
+                         kv_len=kv_len, qk_fp8=SPLASH_QK_FP8)
 
   spec = P(None, ATTN_MESH.axis_names[0], None, None)
   with jax.default_matmul_precision("default"):
@@ -201,13 +204,29 @@ def _build_modules():
       var = jnp.mean((x32 - mean) ** 2, axis=-1, keepdims=True)
       return ((x32 - mean) * jax.lax.rsqrt(var + self.eps)).astype(dtype)
 
+  def _quantize_act_e4m3(x):
+    x32 = x.astype(jnp.float32)
+    x_scale = jnp.maximum(jnp.max(jnp.abs(x32), axis=-1, keepdims=True) / 448.0, 1e-12)
+    qx = jnp.clip(x32 / x_scale, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+    return qx, x_scale
+
   class Linear(nnx.Module):
-    """Bias-free; weight stored as torch does, (out, in)."""
+    """Bias-free; weight stored as torch does, (out, in), or FP8 (in, out)."""
 
     def __init__(self, in_f, out_f, *, dtype, rngs=None):
       self.weight = nnx.Param(jnp.zeros((out_f, in_f), dtype))
 
-    def __call__(self, x):
+    def __call__(self, x, qx_pair=None):
+      wq = getattr(self, "weight_q_t", None)
+      if wq is not None:
+        qx, x_scale = _quantize_act_e4m3(x) if qx_pair is None else qx_pair
+        acc = jax.lax.dot_general(
+            qx,
+            wq[...],
+            (((qx.ndim - 1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        return (acc * x_scale * self.weight_scale[...]).astype(x.dtype)
       return x @ self.weight[...].T
 
   def apply_rope(x, freqs_cis):
@@ -241,9 +260,14 @@ def _build_modules():
       """
       b, s, _ = x.shape
       x = _wsc(x, None, "tensor", None)
-      q = self.to_q(x).reshape(b, s, self.heads, -1)
-      k = self.to_k(x).reshape(b, s, self.heads, -1)
-      v = self.to_v(x).reshape(b, s, self.heads, -1)
+      qx_pair = (
+          _quantize_act_e4m3(x)
+          if getattr(self.to_q, "weight_q_t", None) is not None
+          else None
+      )
+      q = self.to_q(x, qx_pair=qx_pair).reshape(b, s, self.heads, -1)
+      k = self.to_k(x, qx_pair=qx_pair).reshape(b, s, self.heads, -1)
+      v = self.to_v(x, qx_pair=qx_pair).reshape(b, s, self.heads, -1)
       # Project on the local sequence shard; only then trade it for heads.
       q, k, v = (_wsc(t, None, "tensor", None, None) for t in (q, k, v))
       q = self.norm_q(q).astype(v.dtype)
@@ -252,7 +276,11 @@ def _build_modules():
         q = apply_rope(q, rotary_emb)
         k = apply_rope(k, rotary_emb)
       # Ulysses: all-to-all from sequence-sharded to head-sharded.
-      q, k, v = (_wsc(t, None, None, "tensor", None) for t in (q, k, v))
+      if ULYSSES and FUSED_QKV_A2A and ATTN_MESH is not None:
+        qkv = _wsc(jnp.stack((q, k, v), axis=0), None, None, None, "tensor", None)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+      else:
+        q, k, v = (_wsc(t, None, None, "tensor", None) for t in (q, k, v))
       if cache is not None:
         cache = tuple(_wsc(c, None, None, "tensor", None) for c in cache)
       if cache is not None:
@@ -292,7 +320,12 @@ def _build_modules():
       self.out = Linear(mlp_hidden, hidden, dtype=dtype, rngs=rngs)
 
     def __call__(self, x):
-      return self.out(jax.nn.silu(self.gate_layer(x)) * self.proj(x))
+      qx_pair = (
+          _quantize_act_e4m3(x)
+          if getattr(self.gate_layer, "weight_q_t", None) is not None
+          else None
+      )
+      return self.out(jax.nn.silu(self.gate_layer(x, qx_pair=qx_pair)) * self.proj(x, qx_pair=qx_pair))
 
   def _shard_sequence(x, enabled):
     """Sharding-constrain the residual stream along the sequence axis.
@@ -1065,6 +1098,45 @@ def load_transformer(model, model_dir, mesh=None):
   expected = len(jax.tree.leaves(nnx.state(model, nnx.Param)))
   if loaded != expected:
     raise ValueError(f"loaded {loaded} tensors into {expected} parameters")
+  return model
+
+
+def quantize_fp8_blocks(model, mesh=None):
+  """Quantize the 32 transformer blocks' linears to E4M3 (in, out) + f32 scale.
+
+  Halves DiT weight HBM bandwidth on Ulysses replicated weights (13.4 GB ->
+  6.7 GB/step) while keeping modulation, embedder, and final head in BF16.
+  """
+  import jax
+  import jax.numpy as jnp
+  from flax import nnx
+  from jax.sharding import NamedSharding, PartitionSpec as P
+
+  def _quant_linear(lin, name):
+    w = lin.weight[...]
+    w32_t = w.astype(jnp.float32).T
+    scale = jnp.maximum(jnp.max(jnp.abs(w32_t), axis=0, keepdims=True) / 448.0, 1e-12)
+    qw_t = jnp.clip(w32_t / scale, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+    if mesh is not None:
+      if ULYSSES:
+        w_spec, s_spec = P(), P()
+      elif name in _COLUMN_PARALLEL:
+        w_spec, s_spec = P(None, "tensor"), P(None, "tensor")
+      elif name in _ROW_PARALLEL:
+        w_spec, s_spec = P("tensor", None), P()
+      else:
+        w_spec, s_spec = P(), P()
+      qw_t = jax.device_put(qw_t, NamedSharding(mesh, w_spec))
+      scale = jax.device_put(scale, NamedSharding(mesh, s_spec))
+    lin.weight_q_t = nnx.data(nnx.Param(qw_t))
+    lin.weight_scale = nnx.data(nnx.Param(scale))
+    del lin.weight
+
+  for block in model.transformer_blocks:
+    for name in ("to_q", "to_k", "to_v", "to_out"):
+      _quant_linear(getattr(block.attn, name), name)
+    for name in ("proj", "gate_layer", "out"):
+      _quant_linear(getattr(block.img_mlp, name), name)
   return model
 
 

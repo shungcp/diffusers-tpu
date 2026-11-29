@@ -30,6 +30,9 @@ Newest first. Each entry links a date to what changed.
 
 最新的在最上面。每条记录写明日期和变化。
 
+- **2026-11-29** — **Qwen-Image-2.1 breaks `< 0.5 s` on Native JAX (`0.48 s` E2E, `21.0 ms/step`) and `< 0.9 s` on `torch_tpu` (`0.89 s` E2E, `4.12 s` warm `DT_AOT_PERSIST` `run 0`, `16×` faster cold-start) on TPU `v7x-8`** ([usage](#run-qwen-image-21--运行-qwen-image-21), [v7x ledger](docs/tpu_v7x.md#12-qwen-image-21-71b-single-stream-dit-on-tpu-v7x-8--qwen-image-21-在-v7x-8-上的优化台账)): added shared-quantization E4M3 W8A8 `--fp8` + `--qk-fp8` + `--fixed-m` to Native JAX (`0.59 ->` **`0.48 s`** E2E, denoise `0.53 ->` **`0.42 s`**, `PSNR 29.81 dB`, halving replicated Ulysses DiT HBM `14.2 -> 7.1 GB/chip`); on `torch_tpu`, fused Q/K/V Ulysses `all_to_all` (`128 -> 64`/step, CPU `max|d|=0.0`), fused QKV & SwiGLU into `TpuFastLinear` (`--pretranspose` BF16 & native `torch._scaled_mm` `--fp8`), eliminated `1,216` redundant per-request prefix KV `.clone()` ops, tuned Splash to `1024×512` (`--qk-fp8`), fixed the `UlyssesGroup` `self.rank == 0` Dynamo AOT guard by slicing rank-local shards outside the compiled graph, and enabled default `DT_AOT_PERSIST` + `libtcmalloc` in `scripts/run_qwen.sh` — dropping `torch_tpu` cold compile `66 -> 19.8 s`, warm `run 0` to **`4.12 s`** (`max|d|=0.0`), and steady `run 1` to **`0.91 s`** lossless BF16 (`PSNR 46.93 dB`) / **`0.89 s`** `--fp8 --qk-fp8` (`PSNR 26.74 dB`).
+
+  **2026-11-29** — **Qwen-Image-2.1 在 TPU `v7x-8` 突破半秒内生成（原生 JAX `0.48 s` E2E / `21.0 ms/步`），`torch_tpu` 压入 1 秒内（`0.89 s` E2E，`DT_AOT_PERSIST` 热启动 `4.12 s`，较 `66 s` 提速 `16×`）**([用法](#run-qwen-image-21--运行-qwen-image-21),[台账](docs/tpu_v7x.md#12-qwen-image-21-71b-single-stream-dit-on-tpu-v7x-8--qwen-image-21-在-v7x-8-上的优化台账)):原生 JAX 新增共享激活量化 E4M3 W8A8 `--fp8` + `--qk-fp8` + `--fixed-m`（端到端 `0.59 ->` **`0.48 s`**、20 步去噪 `0.53 ->` **`0.42 s`**、`PSNR 29.81 dB`，Ulysses 副本 DiT 显存减半 `14.2 -> 7.1 GB/chip`）；`torch_tpu` 融合 Q/K/V 单次 Ulysses `all_to_all`（每步 `128 -> 64` 次，CPU `max|d|=0.0`）、融合 QKV 与 SwiGLU 为 `TpuFastLinear`（BF16 预转置与原生 `torch._scaled_mm` `--fp8`）、消除每请求 `1,216` 次冗余前缀 KV `.clone()`、调优 Splash 为 `1024×512`（`--qk-fp8`）、通过编译图外切片修复 `UlyssesGroup` 多进程 `DT_AOT_PERSIST` `rank==0` 守卫失败问题，并在 `scripts/run_qwen.sh` 默认开启 `DT_AOT_PERSIST` 与 `libtcmalloc` —— 将 `torch_tpu` 冷编译从 `66 -> 19.8 s`、热 `run 0` 降至 **`4.12 s`**（冷热 `max|d|=0.0`）、稳态 `run 1` 降至无损 BF16 **`0.91 s`**（`PSNR 46.93 dB`）与 `--fp8 --qk-fp8` **`0.89 s`**（`PSNR 26.74 dB`）。
 - **2026-11-29** — **OmniVAE T2AV `2.03×–4.07×` speedup on TPU `v7x-8` (`3.09 s -> 1.52 s` lossless / `1.21 s` calibrated `--lossy` / `0.76 s` fast `--lossy`) + full 3/3 framework parity (`JAX / torchax / torch_tpu`) where native `torch_tpu` beats JAX (`1.327 s` BF16 / `1.300 s` FP8 denoise)** ([usage](#run-omnivae--运行-omnivae), [v7x ledger](docs/tpu_v7x.md#11-omnivae-t2av-26b-bridged-z-image-audio-video-dit-on-tpu-v7x-8--omnivae-t2av-三框架优化台账)): eliminated the algebraically redundant middle `dual` CFG branch (`p[0]+g*(p[1]-p[0])+g*(p[2]-p[1]) = p[0]+g*(p[2]-p[0])`, `3->2` exact reduction), fused all 18 layers + bridges into a single `2×4` (`cfg=2, tensor=4`, `m+Lc=2048` exact MXU tile) `shard_map` with `fixed_m` SplashAttention and on-TPU `uint8` Wan2.2 VAE decode (`0.09 s`), and added zero-host-sync on-TPU `jax.lax.cond` TeaCache + zero-HBM `1×8` pure-conditional late CFG skip (`--lossy`) — cutting `256×256×121` 50-step `dual` CFG from `3.09 s` (`3.73 s` `v6e-8`) to **`1.52 s`** lossless BF16 (`1.47 s` `--qk-fp8`), **`1.21 s`** calibrated `--lossy` (`env_corr=0.9993`), and **`0.76–0.91 s`** (`133–159 FPS` E2E) at aggressive thresholds; added zero-overhead **`torchax`** (`omnivae/torch_dit.py` + `omnivae/torchax_dit.py`, `scripts/run_omnivae_torchax.sh`: **`1.51 s`** BF16 `PSNR 37.12 dB`, **`1.24 s`** `--lossy` `PSNR 26.26 dB`, `env_corr 0.9994`) and native 8-rank `2×4` **`torch_tpu`** (`backends/torchtpu_omnivae.py` + `scripts/run_omnivae_torchtpu.sh`: **`1.327 s`** BF16 `26.54 ms/step` `PSNR 33.65 dB` `env_corr 1.0000` and **`1.300 s`** native `torch._scaled_mm` `--fp8 --qk-fp8` `25.99 ms/step`, bit-exact warm `DT_AOT_PERSIST` `max|d|=0`, CPU FP32 `max|d|=8.3e-6`).
 
   **2026-11-29** — **OmniVAE T2AV 在 TPU `v7x-8` 实现 `2.03×–4.07×` 提速（无损 `3.09 -> 1.52 s` / 标定 `--lossy` `1.21 s` / 极速 `--lossy` `0.76 s`）并达成三框架全覆盖（`JAX / torchax / torch_tpu`），原生 `torch_tpu` 反超 JAX（BF16 `1.327 s` / FP8 `1.300 s` 去噪）**([用法](#run-omnivae--运行-omnivae),[台账](docs/tpu_v7x.md#11-omnivae-t2av-26b-bridged-z-image-audio-video-dit-on-tpu-v7x-8--omnivae-t2av-三框架优化台账)):发现并消除 `dual` CFG 代数相消的中间分支（`n=3->2` 数学等价无损提速 `1.5×`）、将全 18 层与跨模态桥接融合为单个 `2×4`（`m+Lc=2048` 精准对齐 MXU）`shard_map` + `fixed_m` SplashAttention + TPU 端直出 `uint8` Wan2.2 VAE（`0.09 s`），并新增零主机同步 TPU 端 `jax.lax.cond` TeaCache 与零显存 `1×8` 后期纯条件 CFG 跳过（`--lossy`）—— 将 `256×256×121` 50 步 `dual` CFG 从 `3.09 s`（`v6e-8` `3.73 s`）降至无损 BF16 **`1.52 s`**（`--qk-fp8` **`1.47 s`**）、标定 `--lossy` **`1.21 s`**（音频相关性 `0.9993`）、激进 `--lossy` **`0.76–0.91 s`**（**`133–159 FPS`** E2E）；同步补齐零开销 **`torchax`**（`scripts/run_omnivae_torchax.sh`：BF16 **`1.51 s`** `PSNR 37.12 dB`，`--lossy` **`1.24 s`** `PSNR 26.26 dB` `env_corr 0.9994`）与原生 8 进程 `2×4` **`torch_tpu`**（`scripts/run_omnivae_torchtpu.sh`：BF16 去噪 **`1.327 s` / `26.54 ms/步`** `PSNR 33.65 dB` `env_corr 1.0000`，原生 `torch._scaled_mm` `--fp8 --qk-fp8` 去噪 **`1.300 s` / `25.99 ms/步`**，`DT_AOT_PERSIST` 冷热 `max|d|=0`，CPU FP32 `8.3e-6`）。
@@ -253,8 +256,10 @@ torch_tpu 参考图生视频同进程:无损 191.3 -> 166.7 秒,有损 103.2 -> 
 
 | | JAX | torchax | torch_tpu |
 |---|---|---|---|
-| 20 steps / 20 步 | **0.74 s** | 1.28 s | 1.18 s |
-| 4 steps / 4 步 | **0.28 s** | 0.49 s | 0.55 s |
+| `v6e-8` 20 steps / 20 步 | **0.74 s** | 1.28 s | 1.18 s |
+| `v6e-8` 4 steps / 4 步 | **0.28 s** | 0.49 s | 0.55 s |
+| `v7x-8` 20 steps BF16 / 20 步无损 BF16 | **0.59 s** | — | **0.91 s** (`PSNR 46.93 dB`) |
+| `v7x-8` 20 steps `--fp8 --qk-fp8` (`--fixed-m` on JAX) | **0.48 s** (`PSNR 29.81 dB`) | — | **0.89 s** (`4.12 s` warm AOT `run 0`, `PSNR 26.74 dB`) |
 
 All three backends use all 8 chips for Qwen-Image.
 
@@ -623,9 +628,11 @@ Pick a backend and give a prompt; the image is written to a PNG file.
 
 ```bash
 bash scripts/run_qwen.sh jax     --prompt "a red fox in the snow, photorealistic"
+bash scripts/run_qwen.sh jax     --prompt "..." --fp8 --qk-fp8 --fixed-m   # 0.48 s on v7x-8 (PSNR 29.8 dB)
 bash scripts/run_qwen.sh jax     --prompt "..." --num_inference_steps 4
 bash scripts/run_qwen.sh torchax --prompt "..."
-bash scripts/run_qwen.sh torchtpu --prompt "..."
+bash scripts/run_qwen.sh torchtpu --prompt "..."                           # 0.91 s lossless BF16 on v7x-8
+bash scripts/run_qwen.sh torchtpu --prompt "..." --fp8 --qk-fp8            # 0.89 s, 4.12 s warm AOT run 0
 ```
 
 ---

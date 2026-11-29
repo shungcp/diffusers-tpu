@@ -77,41 +77,60 @@ class UlyssesGroup(torch.nn.Module):
   group the all-to-all hands it.
   """
 
-  def __init__(self, full_blocks, rank, world, group_name):
+  def __init__(self, full_blocks, rank, world, group_name, fused_qkv_a2a=True):
     super().__init__()
     self.blocks = torch.nn.ModuleList(full_blocks)
-    self.rank, self.world, self.group_name = rank, world, group_name
+    del rank  # rank-local slicing happens in caller so all ranks share one AOT .bin
+    self.world, self.group_name = world, group_name
+    self.fused_qkv_a2a = bool(fused_qkv_a2a)
 
-  def forward(self, hidden_states, modulation, rotary_emb, target_token_mask, *kvs):
+  def forward(self, x, modulation, rope, tmask, *kvs):
+    import torch.nn.functional as F
     import diffusers.models.transformers.transformer_qwenimage21 as q21mod
 
-    w, r = self.world, self.rank
-    bsz, seq, dim = hidden_states.shape
-    part = seq // w
-    x = hidden_states[:, r * part:(r + 1) * part]
-    rope = rotary_emb[r * part:(r + 1) * part]
-    tmask = None if target_token_mask is None else target_token_mask[r * part:(r + 1) * part]
+    w = self.world
+    bsz, part, dim = x.shape
+    seq = part * w
     for i, b in enumerate(self.blocks):
       attn = b.attn
       heads = attn.heads
       hd = heads // w
       mod1, mod2 = modulation.chunk(2, dim=-1)
       xm, gate1 = b._modulate(b.img_norm1(x), mod1, tmask)
-      q = attn.to_q(xm).unflatten(-1, (heads, -1))
-      k = attn.to_k(xm).unflatten(-1, (heads, -1))
-      v = attn.to_v(xm).unflatten(-1, (heads, -1))
+      to_qkv = getattr(attn, "to_qkv", None)
+      if to_qkv is not None:
+        q, k, v = to_qkv(xm).chunk(3, dim=-1)
+        q = q.unflatten(-1, (heads, -1))
+        k = k.unflatten(-1, (heads, -1))
+        v = v.unflatten(-1, (heads, -1))
+      else:
+        q = attn.to_q(xm).unflatten(-1, (heads, -1))
+        k = attn.to_k(xm).unflatten(-1, (heads, -1))
+        v = attn.to_v(xm).unflatten(-1, (heads, -1))
       q = attn.norm_q(q).to(v.dtype)
       k = attn.norm_k(k).to(v.dtype)
       q = q21mod.apply_rotary_emb_qwen(q, rope, use_real=False)
       k = q21mod.apply_rotary_emb_qwen(k, rope, use_real=False)
 
-      def to_heads(t):
-        # [B, part, H, D] -> [W(head group), B, part, H/W, D] -> exchange -> [B, seq, H/W, D]
-        t = t.unflatten(2, (w, hd)).permute(2, 0, 1, 3, 4)
-        t = _a2a(t, self.group_name, w)              # dim 0 now indexes the source rank
-        return t.permute(1, 0, 2, 3, 4).reshape(bsz, seq, hd, t.shape[-1])
+      if self.fused_qkv_a2a:
+        # Pack Q/K/V into ONE all-to-all instead of 3 (cuts Ulysses collectives 128 -> 64/step).
+        # [3, B, part, H, D] -> [W, 3, B, part, H/W, D] -> exchange -> 3 x [B, seq, H/W, D]
+        qkv = torch.stack((q, k, v), dim=0)
+        qkv = qkv.unflatten(3, (w, hd)).permute(3, 0, 1, 2, 4, 5)
+        qkv = _a2a(qkv, self.group_name, w)
+        q, k, v = (
+            qkv.permute(1, 2, 0, 3, 4, 5)
+            .reshape(3, bsz, seq, hd, qkv.shape[-1])
+            .unbind(0)
+        )
+      else:
+        def to_heads(t):
+          # [B, part, H, D] -> [W(head group), B, part, H/W, D] -> exchange -> [B, seq, H/W, D]
+          t = t.unflatten(2, (w, hd)).permute(2, 0, 1, 3, 4)
+          t = _a2a(t, self.group_name, w)              # dim 0 now indexes the source rank
+          return t.permute(1, 0, 2, 3, 4).reshape(bsz, seq, hd, t.shape[-1])
 
-      q, k, v = to_heads(q), to_heads(k), to_heads(v)
+        q, k, v = to_heads(q), to_heads(k), to_heads(v)
       k = torch.cat([kvs[2 * i], k], dim=1)
       v = torch.cat([kvs[2 * i + 1], v], dim=1)
       h = q21mod.dispatch_attention_fn(q, k, v, attn_mask=None, dropout_p=0.0)
@@ -122,7 +141,13 @@ class UlyssesGroup(torch.nn.Module):
       h = attn.to_out[1](attn.to_out[0](h))
       x = x + gate1.tanh() * h
       xm2, gate2 = b._modulate(b.img_norm2(x), mod2, tmask)
-      x = x + gate2.tanh() * b.img_mlp(xm2)
+      proj_gate = getattr(b.img_mlp, "proj_gate", None)
+      if proj_gate is not None:
+        gate_val, proj_val = proj_gate(xm2).chunk(2, dim=-1)
+        mlp_out = b.img_mlp.out(F.silu(gate_val) * proj_val)
+      else:
+        mlp_out = b.img_mlp(xm2)
+      x = x + gate2.tanh() * mlp_out
     out = torch.ops._c10d_functional.all_gather_into_tensor(
         x.transpose(0, 1).contiguous(), w, self.group_name)
     out = torch.ops._c10d_functional.wait_tensor(out)
