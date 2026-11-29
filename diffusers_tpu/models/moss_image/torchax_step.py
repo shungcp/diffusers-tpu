@@ -38,7 +38,7 @@ from jax.sharding import PartitionSpec as P
 from diffusers_tpu.models.moss_image.torchax_dit import _block
 
 
-def make_masked_splash(mesh, env, use_fixed_m=False, block_q=None, block_kv=None):
+def make_masked_splash(mesh, env, use_fixed_m=False, block_q=None, block_kv=None, qk_fp8=False):
   """``sdpa(q, k, v, kv_len)`` for [B, H, S, D] with per-sample valid lengths."""
   from jax.experimental.shard_map import shard_map
 
@@ -57,8 +57,8 @@ def make_masked_splash(mesh, env, use_fixed_m=False, block_q=None, block_kv=None
     # step); at 1024x1024 the branch is ~2 ms a step faster.
     mask_all = k.shape[2] > 8192
     outs = [splash.attention(q[i:i + 1], k[i:i + 1], v[i:i + 1], scale=None,
-                             use_fixed_m=use_fixed_m, kv_len=kv_len[i],
-                             kv_mask_all=mask_all, **blocks)
+                             use_fixed_m=use_fixed_m, qk_fp8=qk_fp8,
+                             kv_len=kv_len[i], kv_mask_all=mask_all, **blocks)
             for i in range(q.shape[0])]
     return outs[0] if len(outs) == 1 else jnp.concatenate(outs, 0)
 

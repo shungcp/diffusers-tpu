@@ -107,14 +107,41 @@ def param_specs(params):
   """PartitionSpecs: block projections over ``tensor``, the rest replicated."""
   out = {}
   for k, v in params.items():
-    lead = (None,) * (v.ndim - 2)  # a stacked [L, in, out] has one more axis
+    lead = (None,) * max(0, v.ndim - 2)  # a stacked [L, in, out] has one more axis
     name = k.rsplit(".", 1)[-1]
-    if k.startswith("blocks.") and name in ("q", "k", "v", "ffn_up", "ffn_gate"):
-      out[k] = P(*lead, None, "tensor")  # output columns
-    elif k.startswith("blocks.") and name in ("o", "ffn_down"):
-      out[k] = P(*lead, "tensor", None)  # input rows
+    base = name[:-6] if name.endswith("_scale") else name
+    if k.startswith("blocks.") and base in ("q", "k", "v", "ffn_up", "ffn_gate"):
+      out[k] = P(*lead, None, "tensor")  # output columns (and per-column FP8 scale)
+    elif k.startswith("blocks.") and base in ("o", "ffn_down"):
+      if name.endswith("_scale"):
+        out[k] = P(*lead, None, None)    # output columns are replicated for row-parallel linears
+      else:
+        out[k] = P(*lead, "tensor", None)  # input rows
     else:
       out[k] = P()
+  return out
+
+
+def quantize_fp8_params(params, mesh=None):
+  """Quantize the 42 DiT blocks' 7 linears to E4M3 (in, out) + per-column f32 scale.
+
+  Norms, embedders, modulation, text_embedder, and final_linear_video stay BF16.
+  """
+  fp8_proj = ("q", "k", "v", "o", "ffn_up", "ffn_gate", "ffn_down")
+  out = {}
+  for k, v in params.items():
+    name = k.rsplit(".", 1)[-1]
+    if k.startswith("blocks.") and name in fp8_proj:
+      w32 = v.astype(jnp.float32)
+      scale = jnp.maximum(jnp.max(jnp.abs(w32), axis=-2, keepdims=True) / 448.0, 1e-12)
+      qw = jnp.clip(w32 / scale, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+      out[k] = qw
+      out[k + "_scale"] = scale
+    else:
+      out[k] = v
+  if mesh is not None:
+    specs = param_specs(out)
+    out = {k: jax.device_put(v, NamedSharding(mesh, specs[k])) for k, v in out.items()}
   return out
 
 
@@ -149,6 +176,21 @@ def _linear(x, params, name):
   return y
 
 
+def _quantize_act_e4m3(x):
+  x32 = x.astype(jnp.float32)
+  scale = jnp.maximum(jnp.max(jnp.abs(x32), axis=-1, keepdims=True) / 448.0, 1e-12)
+  qx = jnp.clip(x32 / scale, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+  return qx, scale
+
+
+def _dot_fp8(qx, x_scale, w_q, w_scale, out_dtype):
+  acc = jax.lax.dot_general(
+      qx, w_q, (((qx.ndim - 1,), (0,)), ((), ())),
+      preferred_element_type=jnp.float32,
+  )
+  return (acc * x_scale * w_scale).astype(out_dtype)
+
+
 def _text_block(params, pre, x, rope, key_mask, heads):
   q, k, v = jnp.split(_linear(_rms(x, params[pre + ".norm1"]), params, pre + ".qkv"), 3, -1)
   shape = (*q.shape[:2], heads, q.shape[-1] // heads)
@@ -163,12 +205,40 @@ def _text_block(params, pre, x, rope, key_mask, heads):
                            _linear(y, params, pre + ".ffn_gate")), params, pre + ".ffn_down")
 
 
+def encode_text(params, context, rope, kv_len, n_img, *, config):
+  """Run text_embedder (proj + 2 bidirectional blocks) ONCE per prompt."""
+  heads = config["num_heads"]
+  dtype = params["final_norm_video"].dtype
+  text_rope = rope[:, n_img:].astype(dtype)
+  key_mask = jnp.arange(context.shape[1])[None, :] < (kv_len - n_img)[:, None]
+  text = _linear(context.astype(dtype), params, "text_embedder.proj")
+  for t in range(2):
+    text = _text_block(params, f"text_embedder.blocks.{t}", text, text_rope,
+                       key_mask, heads)
+  return text
+
+
 def _block(w, x, rope, mod, attend, heads):
   """``_Block.forward`` with ``w`` one layer's slice of the stacked weights."""
   shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = (mod[:, i][:, None] for i in range(6))
-  dtype = w["q"].dtype
+  dtype = w["norm1"].dtype
+  is_fp8 = w["q"].dtype == jnp.float8_e4m3fn
   y = (_rms(x, w["norm1"]) * (1 + scale_a) + shift_a).astype(dtype)
   shape = (*y.shape[:2], heads, -1)
+  if is_fp8:
+    qy, ys = _quantize_act_e4m3(y)
+    q = _rms(_dot_fp8(qy, ys, w["q"], w["q_scale"], dtype).reshape(shape), w["q_norm"])
+    k = _rms(_dot_fp8(qy, ys, w["k"], w["k_scale"], dtype).reshape(shape), w["k_norm"])
+    v = _dot_fp8(qy, ys, w["v"], w["v_scale"], dtype).reshape(shape)
+    out = attend(_rotate(q, rope).astype(v.dtype), _rotate(k, rope).astype(v.dtype), v)
+    qo, os_ = _quantize_act_e4m3(out.reshape(y.shape[:2] + (-1,)))
+    x = x + _dot_fp8(qo, os_, w["o"], w["o_scale"], dtype) * gate_a
+    y = (_rms(x, w["norm2"]) * (1 + scale_f) + shift_f).astype(dtype)
+    qy2, ys2 = _quantize_act_e4m3(y)
+    h = _situ(_dot_fp8(qy2, ys2, w["ffn_up"], w["ffn_up_scale"], dtype),
+              _dot_fp8(qy2, ys2, w["ffn_gate"], w["ffn_gate_scale"], dtype))
+    qh, hs = _quantize_act_e4m3(h)
+    return x + _dot_fp8(qh, hs, w["ffn_down"], w["ffn_down_scale"], dtype) * gate_f
   q = _rms((y @ w["q"]).reshape(shape), w["q_norm"])
   k = _rms((y @ w["k"]).reshape(shape), w["k_norm"])
   v = (y @ w["v"]).reshape(shape)
@@ -178,7 +248,7 @@ def _block(w, x, rope, mod, attend, heads):
   return x + (_situ(y @ w["ffn_up"], y @ w["ffn_gate"]) @ w["ffn_down"]) * gate_f
 
 
-def make_attend(mesh, kv_len):
+def make_attend(mesh, kv_len, *, use_fixed_m=False, qk_fp8=False):
   """Joint attention: [B, S, H, D] -> [B, S, H, D], valid keys a prefix."""
   if mesh is None or jax.default_backend() == "cpu":
     def attend(q, k, v):
@@ -186,11 +256,13 @@ def make_attend(mesh, kv_len):
       return jax.nn.dot_product_attention(q, k, v, mask=mask[:, None, None, :])
     return attend
 
+  mode = "residual-fixedm" if use_fixed_m else "residual"
+  hw = block_sizes.detect_spec()
+
   def attend(q, k, v):
     q, k, v = (t.transpose(0, 2, 1, 3) for t in (q, k, v))  # [B, H, S, D]
     seq = k.shape[2]
-    blocks = block_sizes.resolve_block_sizes(seq, seq, q.shape[-1], {}, "residual",
-                                             block_sizes.detect_spec())
+    blocks = block_sizes.resolve_block_sizes(seq, seq, q.shape[-1], {}, mode, hw)
     valid = (jnp.arange(seq)[None, :] < kv_len[:, None])[:, None, :, None]
     k = jnp.where(valid, k, 0)
     k = jnp.where(valid, k - k.sum(2, keepdims=True) /
@@ -198,6 +270,7 @@ def make_attend(mesh, kv_len):
 
     def local(q, k, v, n):
       outs = [splash.attention(q[i:i + 1], k[i:i + 1], v[i:i + 1], scale=None,
+                               use_fixed_m=use_fixed_m, qk_fp8=qk_fp8,
                                kv_len=n[i], kv_mask_all=seq > 8192, **blocks)
               for i in range(q.shape[0])]
       return outs[0] if len(outs) == 1 else jnp.concatenate(outs, 0)
@@ -210,39 +283,29 @@ def make_attend(mesh, kv_len):
   return attend
 
 
-def dit(params, latents, sinusoid, context, rope, kv_len, skip, *, config,
-        skip_layers=(), mesh=None):
-  """Velocity for a padded batch. Shapes as in ``torchax_step.StepCore.dit``."""
+def _dit_core(params, video, text, mod, head, rope, kv_len, skip, height, width, *,
+              config, skip_layers=(), mesh=None, use_fixed_m=False, qk_fp8=False):
+  """Run the 42 joint layers + video head given pre-embedded video, text, mod, head."""
   heads = config["num_heads"]
   depth = config["num_layers"]
-  batch, _, height, width = latents.shape
-  n_img = height * width
+  batch, n_img, _ = video.shape
   scan = "blocks.q" in params
-  dtype = params["blocks.q" if scan else "blocks.0.q"].dtype
+  dtype = params["final_norm_video"].dtype
+  is_fp8 = params["blocks.q" if scan else "blocks.0.q"].dtype == jnp.float8_e4m3fn
+  block_keys = _BLOCK_KEYS + (
+      tuple(k + "_scale" for k in ("q", "k", "v", "o", "ffn_up", "ffn_gate", "ffn_down"))
+      if is_fp8 else ()
+  )
   stream = (lambda t: t) if mesh is None else (
       lambda t: jax.lax.with_sharding_constraint(t, NamedSharding(mesh, P("cfg"))))
 
-  time = _linear(sinusoid.astype(params["time_embedding.0.w"].dtype), params, "time_embedding.0")
-  time = _linear(jax.nn.silu(time), params, "time_embedding.2").astype(jnp.float32)
-  mod = _linear(time.astype(params["shared_block_modulation.w"].dtype), params,
-                "shared_block_modulation").reshape(time.shape[0], 6, -1)
-  head = _linear(time.astype(params["video_head_modulation.w"].dtype), params,
-                 "video_head_modulation").reshape(time.shape[0], 2, -1)
-  video = latents.reshape(batch, latents.shape[1], n_img).transpose(0, 2, 1)
-  video = _linear(video.astype(dtype), params, "video_embedder")
-  rope = rope.astype(video.dtype)
-  key_mask = jnp.arange(context.shape[1])[None, :] < (kv_len - n_img)[:, None]
-  text = _linear(context.astype(dtype), params, "text_embedder.proj")
-  for t in range(2):
-    text = _text_block(params, f"text_embedder.blocks.{t}", text, rope[:, n_img:],
-                       key_mask, heads)
   x = stream(jnp.concatenate((video, text), 1))
-  attend = make_attend(mesh, kv_len)
+  attend = make_attend(mesh, kv_len, use_fixed_m=use_fixed_m, qk_fp8=qk_fp8)
 
   def layer_weights(i):
     if scan:
-      return {k: params["blocks." + k][i] for k in _BLOCK_KEYS}
-    return {k: params[f"blocks.{i}.{k}"] for k in _BLOCK_KEYS}
+      return {k: params["blocks." + k][i] for k in block_keys}
+    return {k: params[f"blocks.{i}.{k}"] for k in block_keys}
 
   def run(x, lo, hi):
     if hi <= lo:
@@ -253,7 +316,7 @@ def dit(params, latents, sinusoid, context, rope, kv_len, skip, *, config,
       return x
     def body(x, w):
       return stream(_block(w, x, rope, mod, attend, heads)), None
-    return jax.lax.scan(body, x, {k: params["blocks." + k][lo:hi] for k in _BLOCK_KEYS})[0]
+    return jax.lax.scan(body, x, {k: params["blocks." + k][lo:hi] for k in block_keys})[0]
 
   start = 0
   for layer in sorted(skip_layers):
@@ -269,28 +332,166 @@ def dit(params, latents, sinusoid, context, rope, kv_len, skip, *, config,
   return x.transpose(0, 2, 1).reshape(batch, -1, height, width)
 
 
+def dit(params, latents, sinusoid, context, rope, kv_len, skip, *, config,
+        skip_layers=(), mesh=None, use_fixed_m=False, qk_fp8=False,
+        precomputed_text=None):
+  """Velocity for a padded batch. Shapes as in ``torchax_step.StepCore.dit``."""
+  batch, _, height, width = latents.shape
+  n_img = height * width
+  dtype = params["final_norm_video"].dtype
+
+  time = _linear(sinusoid.astype(params["time_embedding.0.w"].dtype), params, "time_embedding.0")
+  time = _linear(jax.nn.silu(time), params, "time_embedding.2").astype(jnp.float32)
+  mod = _linear(time.astype(params["shared_block_modulation.w"].dtype), params,
+                "shared_block_modulation").reshape(time.shape[0], 6, -1)
+  head = _linear(time.astype(params["video_head_modulation.w"].dtype), params,
+                 "video_head_modulation").reshape(time.shape[0], 2, -1)
+  video = latents.reshape(batch, latents.shape[1], n_img).transpose(0, 2, 1)
+  video = _linear(video.astype(dtype), params, "video_embedder")
+  rope = rope.astype(video.dtype)
+  text = (precomputed_text if precomputed_text is not None
+          else encode_text(params, context, rope, kv_len, n_img, config=config))
+  return _dit_core(params, video, text, mod, head, rope, kv_len, skip, height, width,
+                   config=config, skip_layers=skip_layers, mesh=mesh,
+                   use_fixed_m=use_fixed_m, qk_fp8=qk_fp8)
+
+
 def step(params, latents, sinusoid, context, rope, kv_len, skip, dt, guidance, *,
-         config, skip_layers=(), mesh=None):
+         config, skip_layers=(), mesh=None, use_fixed_m=False, qk_fp8=False,
+         precomputed_text=None):
   """One CFG + Euler step; ``latents`` [1, C, H, W] float32."""
   batch = context.shape[0]
   x = jnp.broadcast_to(latents, (batch,) + latents.shape[1:])
   if mesh is not None and batch > 1:
     x = jax.lax.with_sharding_constraint(x, NamedSharding(mesh, P("cfg")))
   pred = dit(params, x, sinusoid, context, rope, kv_len, skip, config=config,
-             skip_layers=skip_layers, mesh=mesh).astype(jnp.float32)
+             skip_layers=skip_layers, mesh=mesh, use_fixed_m=use_fixed_m,
+             qk_fp8=qk_fp8, precomputed_text=precomputed_text).astype(jnp.float32)
   if batch > 1:
     pred = pred[1:2] + guidance * (pred[0:1] - pred[1:2])
   return latents + dt * pred
 
 
-def make_step(transformer_dir, mesh, dtype=jnp.bfloat16, scan=False):
+def denoise_loop(params, latents, sinusoids, context, rope, kv_len, skip, dts, guidance, *,
+                 config, skip_layers=(), mesh=None, use_fixed_m=False, qk_fp8=False,
+                 cache_thresh=0.0, cache_start=10, cache_max_consec=2):
+  """Full N-step denoising loop on TPU: encodes text ONCE and optionally runs
+  zero-host-sync on-TPU ``jax.lax.cond`` TeaCache when ``cache_thresh > 0``.
+
+  ``sinusoids``: [N, 1, freq_dim] float32, ``dts``: [N] float32.
+  Returns ``(latents, cached_steps_int32)``.
+  """
+  batch = context.shape[0]
+  _, _, height, width = latents.shape
+  n_img = height * width
+  n_steps = sinusoids.shape[0]
+  dtype = params["final_norm_video"].dtype
+  rope_d = rope.astype(dtype)
+  text = encode_text(params, context, rope_d, kv_len, n_img, config=config)
+
+  if cache_thresh <= 0.0:
+    def body(lat, item):
+      sin_i, dt_i = item
+      nxt = step(params, lat, sin_i, context, rope_d, kv_len, skip, dt_i, guidance,
+                 config=config, skip_layers=skip_layers, mesh=mesh,
+                 use_fixed_m=use_fixed_m, qk_fp8=qk_fp8, precomputed_text=text)
+      return nxt, None
+    out, _ = jax.lax.scan(body, latents, (sinusoids, dts))
+    return out, jnp.int32(0)
+
+  # Zero-host-sync on-TPU TeaCache: probe layer-0 modulated video input.
+  norm1_0 = params["blocks.norm1"][0] if "blocks.norm1" in params else params["blocks.0.norm1"]
+
+  def _cfg_pred(pred_b):
+    pred_f = pred_b.astype(jnp.float32)
+    return pred_f[1:2] + guidance * (pred_f[0:1] - pred_f[1:2]) if batch > 1 else pred_f
+
+  def body_tc(carry, item):
+    lat, prev_probe, prev_pred, accum, consec, cached_cnt = carry
+    sin_i, dt_i, idx = item
+    x = jnp.broadcast_to(lat, (batch,) + lat.shape[1:])
+    if mesh is not None and batch > 1:
+      x = jax.lax.with_sharding_constraint(x, NamedSharding(mesh, P("cfg")))
+    time = _linear(sin_i.astype(params["time_embedding.0.w"].dtype), params, "time_embedding.0")
+    time = _linear(jax.nn.silu(time), params, "time_embedding.2").astype(jnp.float32)
+    mod = _linear(time.astype(params["shared_block_modulation.w"].dtype), params,
+                  "shared_block_modulation").reshape(time.shape[0], 6, -1)
+    head = _linear(time.astype(params["video_head_modulation.w"].dtype), params,
+                   "video_head_modulation").reshape(time.shape[0], 2, -1)
+    video = x.reshape(batch, x.shape[1], n_img).transpose(0, 2, 1)
+    video = _linear(video.astype(dtype), params, "video_embedder")
+    # Modulated positive-branch video embedding as TeaCache probe
+    shift_a0 = mod[0:1, 0][:, None]
+    scale_a0 = mod[0:1, 1][:, None]
+    probe = (_rms(video[0:1], norm1_0) * (1 + scale_a0) + shift_a0).astype(jnp.float32)
+    rel = (jnp.mean(jnp.abs(probe - prev_probe))
+           / jnp.maximum(jnp.mean(jnp.abs(prev_probe)), 1e-6))
+    new_accum = accum + rel
+    can_skip = (
+        (idx >= cache_start)
+        & (idx < n_steps - 1)
+        & (new_accum < cache_thresh)
+        & (consec < cache_max_consec)
+    )
+
+    def _reuse(_):
+      return prev_pred, new_accum, consec + jnp.int32(1), cached_cnt + jnp.int32(1)
+
+    def _compute(_):
+      pred_b = _dit_core(params, video, text, mod, head, rope_d, kv_len, skip, height, width,
+                         config=config, skip_layers=skip_layers, mesh=mesh,
+                         use_fixed_m=use_fixed_m, qk_fp8=qk_fp8)
+      return _cfg_pred(pred_b), jnp.float32(0.0), jnp.int32(0), cached_cnt
+
+    pred, next_accum, next_consec, next_cnt = jax.lax.cond(can_skip, _reuse, _compute, None)
+    next_lat = lat + dt_i * pred
+    return (next_lat, probe, pred, next_accum, next_consec, next_cnt), None
+
+  init_probe = jnp.zeros((1, n_img, config["dim"]), dtype=jnp.float32)
+  init_pred = jnp.zeros_like(latents, dtype=jnp.float32)
+  init_carry = (latents, init_probe, init_pred, jnp.float32(1e9), jnp.int32(0), jnp.int32(0))
+  (out, _, _, _, _, cached_cnt), _ = jax.lax.scan(
+      body_tc, init_carry, (sinusoids, dts, jnp.arange(n_steps, dtype=jnp.int32))
+  )
+  return out, cached_cnt
+
+
+def make_step(transformer_dir, mesh, dtype=jnp.bfloat16, scan=False, *,
+              fp8=False, use_fixed_m=False, qk_fp8=False):
   """(params on ``mesh``, config, jitted ``step``)."""
   params, config = load(transformer_dir, dtype, scan)
-  specs = param_specs(params)
-  params = {k: jax.device_put(v, NamedSharding(mesh, specs[k])) for k, v in params.items()}
-  fn = jax.jit(functools.partial(step, config=config, mesh=mesh),
-               static_argnames=("skip_layers",))
+  if fp8:
+    params = quantize_fp8_params(params, mesh=mesh)
+  else:
+    specs = param_specs(params)
+    params = {k: jax.device_put(v, NamedSharding(mesh, specs[k])) for k, v in params.items()}
+  fn = jax.jit(
+      functools.partial(step, config=config, mesh=mesh,
+                        use_fixed_m=use_fixed_m, qk_fp8=qk_fp8),
+      static_argnames=("skip_layers",),
+  )
   return params, config, fn
+
+
+def make_loop(transformer_dir, mesh, dtype=jnp.bfloat16, scan=False, *,
+              fp8=False, use_fixed_m=False, qk_fp8=False,
+              cache_thresh=0.0, cache_start=10, cache_max_consec=2):
+  """(params on ``mesh``, config, jitted ``denoise_loop``, jitted ``step``)."""
+  params, config, step_fn = make_step(
+      transformer_dir, mesh, dtype=dtype, scan=scan,
+      fp8=fp8, use_fixed_m=use_fixed_m, qk_fp8=qk_fp8,
+  )
+  loop_fn = jax.jit(
+      functools.partial(
+          denoise_loop, config=config, mesh=mesh,
+          use_fixed_m=use_fixed_m, qk_fp8=qk_fp8,
+          cache_thresh=float(cache_thresh),
+          cache_start=int(cache_start),
+          cache_max_consec=int(cache_max_consec),
+      ),
+      static_argnames=("skip_layers",),
+  )
+  return params, config, loop_fn, step_fn
 
 
 def _check():

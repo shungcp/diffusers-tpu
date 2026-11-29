@@ -121,7 +121,7 @@ def _host(env, t):
 # ---------------------------------------------------------------------------
 
 
-def make_splash_sdpa(mesh, env, use_fixed_m=False, block_q=None, block_kv=None):
+def make_splash_sdpa(mesh, env, use_fixed_m=False, block_q=None, block_kv=None, qk_fp8=False):
   """SDPA for the joint self-attention: the custom splash kernel per chip.
 
   Heads are split over the mesh and the output stays split by heads, which
@@ -152,7 +152,7 @@ def make_splash_sdpa(mesh, env, use_fixed_m=False, block_q=None, block_kv=None):
     # k-smoothing: softmax-invariant; the fixed-m softmax relies on it.
     jk = jk - jnp.mean(jk, axis=2, keepdims=True)
     local = functools.partial(splash.attention, scale=None, use_fixed_m=use_fixed_m,
-                              **resolved[shape])
+                              qk_fp8=qk_fp8, **resolved[shape])
     out = shard_map(local, mesh=mesh, in_specs=(spec, spec, spec), out_specs=spec,
                     check_rep=False)(jq, jk, jv)
     return env.j2t_iso(out)
@@ -251,15 +251,17 @@ def run_concurrently(gens, requests, **common):
 class Generator:
   """Text-to-image with our own loop: encode, ``steps`` jitted steps, decode."""
 
-  def __init__(self, pipe, model, step, env, mesh, text_bucket=64):
+  def __init__(self, pipe, model, step, env, mesh, text_bucket=64, loop_fn=None):
     self.pipe = pipe
     self._model = model
     self._step = step
+    self._loop_fn = loop_fn
     self._env = env
     self._mesh = mesh
     self._bucket = text_bucket
     self._prompts = {}
     self.times = {}
+    self.last_cached_steps = 0
     self.jax_decoder = None  # vae_dir: decode with jax_vae (decoders made lazily per dtype)
     self.vae_dtype = "auto"
     self._decoders = {}
@@ -323,6 +325,39 @@ class Generator:
     return (context, self._put(rope.numpy(), batch_spec),
             self._put(kv_len, batch_spec))
 
+  def export_stage0(self, path, prompt, negative_prompt="", height=1024, width=1024,
+                    steps=50, guidance_scale=3.0, uncond_skip_layers=(22,), seed=42):
+    """Save Stage 0 inputs (context, rope, kv_len, sinusoids, dts, latents) to .npz."""
+    cfg = guidance_scale != 1.0
+    prompts = [prompt, negative_prompt] if cfg else [prompt]
+    context, rope, kv_len = self._inputs(prompts, height, width)
+    skip_layers = np.array(sorted(uncond_skip_layers or ()) if cfg else (), dtype=np.int32)
+    scheduler = self.pipe.scheduler
+    scheduler.set_timesteps(steps, device="cpu")
+    timesteps = scheduler.timesteps.float()
+    sigmas = scheduler.sigmas.float()
+    with torchax_paused():
+      sinusoids = np.stack([time_sinusoid(self._model, t).numpy() for t in timesteps], axis=0)
+    dts = np.array([float(sigmas[i + 1] - sigmas[i]) for i in range(len(timesteps))], dtype=np.float32)
+    gen = torch.Generator("cpu").manual_seed(seed)
+    latents = torch.randn((1, 128, height // 16, width // 16), generator=gen, dtype=torch.float32).numpy()
+    j = self._env.t2j_iso
+    ctx_np = np.asarray(j(context).astype(jax.numpy.float32))
+    rope_np = np.asarray(j(rope).astype(jax.numpy.float32))
+    kv_np = np.asarray(j(kv_len), dtype=np.int32)
+    np.savez(
+        path,
+        context=ctx_np,
+        rope=rope_np,
+        kv_len=kv_np,
+        sinusoids=sinusoids.astype(np.float32),
+        dts=dts,
+        latents=latents,
+        guidance=np.float32(guidance_scale),
+        skip_layers=skip_layers,
+    )
+    print(f"wrote Stage 0 inputs to {path} (context={ctx_np.shape}, rope={rope_np.shape}, steps={steps})", flush=True)
+
   def denoise_steps(self, prompt, negative_prompt="", height=1024, width=1024, steps=50,
                     guidance_scale=3.0, uncond_skip_layers=(22,), seed=42):
     """Yields after dispatching each step; returns the final latents."""
@@ -343,6 +378,20 @@ class Generator:
                           dtype=torch.float32)
     latents = self._put(latents.numpy(), P())
     guidance = self._put(np.float32(guidance_scale), P())
+    if self._loop_fn is not None:
+      sin_stack = self._put(np.stack(sinusoids, axis=0).astype(np.float32), P())
+      dts_stack = self._put(
+          np.array([float(sigmas[i + 1] - sigmas[i]) for i in range(len(timesteps))], dtype=np.float32),
+          P(),
+      )
+      latents, cached_cnt = self._loop_fn(
+          latents, sin_stack, context, rope, kv_len, skip, dts_stack, guidance,
+          skip_layers=skip_layers,
+      )
+      self.last_cached_steps = int(np.asarray(cached_cnt))
+      yield
+      return latents
+    self.last_cached_steps = 0
     for i in range(len(timesteps)):
       dt = self._put(np.float32(sigmas[i + 1] - sigmas[i]), P())
       latents = self._step(latents, self._put(sinusoids[i], P()), context, rope,
@@ -635,7 +684,9 @@ def _patch_vae_decode(vae, compiled):
 
 def build_pipeline(repo, env, mesh, text_bucket=256, vae_eager=False,
                    split_ffn=True, attention="splash", fixed_m=False,
-                   loop="ours", dmd=False, dit_backend="torchax"):
+                   loop="ours", dmd=False, dit_backend="torchax",
+                   fp8=False, qk_fp8=False, step_cache_thresh=0.0,
+                   cache_start=10, skip_dit_vae=False):
   """``Generator`` (``loop="ours"``) or the patched upstream pipeline.
 
   ``dmd`` installs the 8-step DMD adapter (``dmd.py``) on ``repo`` (which
@@ -652,12 +703,19 @@ def build_pipeline(repo, env, mesh, text_bucket=256, vae_eager=False,
   env.default_device_or_sharding = NamedSharding(mesh, P())
   mod = remote.load_module(repo)
   part = lambda name: remote.component(repo, name)
-  transformer = mod.MOSSImageTransformer.from_pretrained(
-      part("transformer"), torch_dtype=torch.bfloat16).eval()
+  if skip_dit_vae:
+    import json as _json
+    with open(os.path.join(part("transformer"), "config.json")) as _fh:
+      _tcfg = _json.load(_fh)
+    transformer = type("_Meta", (), {"config": type("_Cfg", (), _tcfg)()})()
+    vae = None
+  else:
+    transformer = mod.MOSSImageTransformer.from_pretrained(
+        part("transformer"), torch_dtype=torch.bfloat16).eval()
+    vae = AutoencoderKLFlux2.from_pretrained(part("vae"), torch_dtype=torch.float32).eval()
   tokenizer = AutoTokenizer.from_pretrained(part("tokenizer"))
   text_encoder = AutoModel.from_pretrained(
       part("text_encoder"), dtype=torch.bfloat16, attn_implementation="sdpa").eval()
-  vae = AutoencoderKLFlux2.from_pretrained(part("vae"), torch_dtype=torch.float32).eval()
   scheduler = mod.MOSSImageScheduler.from_pretrained(part("scheduler"))
   pipe = mod.MOSSImagePipeline(transformer, scheduler, text_encoder, tokenizer, vae)
   cls = pipe.__class__
@@ -666,49 +724,69 @@ def build_pipeline(repo, env, mesh, text_bucket=256, vae_eager=False,
 
   torchax.enable_globally()
 
-  if dit_backend == "jax" and loop == "ours" and not dmd:
+  loop_fn = None
+  if skip_dit_vae:
+    core = None
+  elif dit_backend == "jax" and loop == "ours" and not dmd:
     from diffusers_tpu.models.moss_image import jax_dit
 
-    params, _, fn = jax_dit.make_step(remote.component(repo, "transformer"), mesh)
+    params, _, j_loop_fn, fn = jax_dit.make_loop(
+        remote.component(repo, "transformer"),
+        mesh,
+        fp8=fp8,
+        use_fixed_m=fixed_m,
+        qk_fp8=qk_fp8,
+        cache_thresh=step_cache_thresh,
+        cache_start=cache_start,
+    )
 
     def core(latents, sinusoid, context, rope, kv_len, skip, dt, guidance, skip_layers=()):
       j = env.t2j_iso
       out = fn(params, j(latents), j(sinusoid), j(context), j(rope), j(kv_len), j(skip),
                j(dt), j(guidance), skip_layers=skip_layers)
       return env.j2t_iso(out)
+
+    def loop_fn(latents, sinusoids, context, rope, kv_len, skip, dts, guidance, skip_layers=()):
+      j = env.t2j_iso
+      out, cached_cnt = j_loop_fn(
+          params, j(latents), j(sinusoids), j(context), j(rope), j(kv_len),
+          j(skip), j(dts), j(guidance), skip_layers=skip_layers,
+      )
+      return env.j2t_iso(out), cached_cnt
   else:
     core = None
-  if split_ffn and core is None:
-    split_up_gate(transformer)
-  rules = dict(DIT_SHARDINGS)
-  if dmd:
-    from diffusers_tpu.models.moss_image import dmd as dmd_mod
+  if not skip_dit_vae:
+    if split_ffn and core is None:
+      split_up_gate(transformer)
+    rules = dict(DIT_SHARDINGS)
+    if dmd:
+      from diffusers_tpu.models.moss_image import dmd as dmd_mod
 
-    with torchax_paused():  # host-side: read and install the adapter
-      mix, codes = dmd_mod.apply(transformer, dmd_mod.load_adapter())
-    rules.update(dmd_mod.LORA_SHARDINGS)
-  if core is not None:
-    pass  # the native JAX step holds its own weights; the module stays on the host
-  elif loop == "upstream":
-    _move_module(transformer, env)
-    sdpa = (make_splash_sdpa(mesh, env, use_fixed_m=fixed_m)
-            if attention == "splash" else None)
-    core = torchax.compile(DiTCore(transformer, sdpa), torchax.CompileOptions(
-        jax_jit_kwargs={"static_argnames": ("skip_layers",)}))
-  elif dmd:
-    _move_module(transformer, env)
-    sdpa = make_masked_splash(mesh, env, use_fixed_m=fixed_m)
-    core = torchax.compile(dmd_mod.DMDStep(StepCore(transformer, sdpa, env, mesh)))
-  else:
-    _move_module(transformer, env)
-    sdpa = make_masked_splash(mesh, env, use_fixed_m=fixed_m)
-    core = torchax.compile(StepCore(transformer, sdpa, env, mesh), torchax.CompileOptions(
-        jax_jit_kwargs={"static_argnames": ("skip_layers",)}))
-  if hasattr(core, "params"):
-    core.params = _shard(core.params, rules, mesh)
-    core.buffers = _shard(core.buffers, rules, mesh)
-  if loop == "upstream":
-    pipe.transformer = DiTPrologue(transformer, core, env)
+      with torchax_paused():  # host-side: read and install the adapter
+        mix, codes = dmd_mod.apply(transformer, dmd_mod.load_adapter())
+      rules.update(dmd_mod.LORA_SHARDINGS)
+    if core is not None:
+      pass  # the native JAX step holds its own weights; the module stays on the host
+    elif loop == "upstream":
+      _move_module(transformer, env)
+      sdpa = (make_splash_sdpa(mesh, env, use_fixed_m=fixed_m, qk_fp8=qk_fp8)
+              if attention == "splash" else None)
+      core = torchax.compile(DiTCore(transformer, sdpa), torchax.CompileOptions(
+          jax_jit_kwargs={"static_argnames": ("skip_layers",)}))
+    elif dmd:
+      _move_module(transformer, env)
+      sdpa = make_masked_splash(mesh, env, use_fixed_m=fixed_m, qk_fp8=qk_fp8)
+      core = torchax.compile(dmd_mod.DMDStep(StepCore(transformer, sdpa, env, mesh)))
+    else:
+      _move_module(transformer, env)
+      sdpa = make_masked_splash(mesh, env, use_fixed_m=fixed_m, qk_fp8=qk_fp8)
+      core = torchax.compile(StepCore(transformer, sdpa, env, mesh), torchax.CompileOptions(
+          jax_jit_kwargs={"static_argnames": ("skip_layers",)}))
+    if hasattr(core, "params"):
+      core.params = _shard(core.params, rules, mesh)
+      core.buffers = _shard(core.buffers, rules, mesh)
+    if loop == "upstream":
+      pipe.transformer = DiTPrologue(transformer, core, env)
 
   lm = text_encoder.language_model
   _move_module(lm.layers, env)
@@ -719,14 +797,15 @@ def build_pipeline(repo, env, mesh, text_bucket=256, vae_eager=False,
   pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
   pipe.text_encoder = TextSplit(text_encoder, text_core, env, text_bucket, pad_id)
 
-  _move_module(vae, env)
-  if not vae_eager:
-    _patch_vae_decode(vae, torchax.compile(VaeDecode(vae)))
+  if vae is not None:
+    _move_module(vae, env)
+    if not vae_eager:
+      _patch_vae_decode(vae, torchax.compile(VaeDecode(vae)))
   if loop == "upstream":
     return pipe
   if dmd:
     return DMDGenerator(pipe, transformer, core, env, mesh, mix=mix, codes=codes)
-  return Generator(pipe, transformer, core, env, mesh)
+  return Generator(pipe, transformer, core, env, mesh, loop_fn=loop_fn)
 
 
 def bench(gen, env, prompt, negative_prompt, height, width, skip, reps=10,
@@ -893,6 +972,21 @@ def parse_args():
   p.add_argument("--dmd", action="store_true",
                  help="8-step DMD adapter on MOSS-Image-SFT (no CFG; --steps <= 8, default 8)")
   p.add_argument("--fixed-m", action="store_true", help="fixed-m softmax in splash")
+  p.add_argument("--fp8", action="store_true",
+                 help="quantize the 42 DiT blocks' linears to E4M3 W8A8 FP8 (--dit jax)")
+  p.add_argument("--qk-fp8", action="store_true",
+                 help="quantize Q/K to E4M3 inside SplashAttention")
+  p.add_argument("--step-cache-thresh", type=float, default=0.0,
+                 help="zero-host-sync on-TPU lax.cond TeaCache threshold (e.g. 0.08; --dit jax)")
+  p.add_argument("--cache-start", type=int, default=10,
+                 help="first denoising step index eligible for TeaCache skipping")
+  p.add_argument("--lossy", action="store_true",
+                 help="preset: --qk-fp8 --fixed-m --step-cache-thresh 0.08 on JAX DiT "
+                      "(or --qk-fp8 --fixed-m on torchax; combine with --fp8 to halve HBM)")
+  p.add_argument("--encode-only", default=None,
+                 help="Stage 0 only: run Qwen3.5-9B + schedule/RoPE and save .npz for torch_tpu")
+  p.add_argument("--decode-latents", default=None,
+                 help="Stage 3 only: decode saved latents .npy via jax_vae and write --output PNG")
   p.add_argument("--fused-ffn", action="store_true",
                  help="keep ffn_up_gate fused (its row split moves the gate between chips)")
   p.add_argument("--bench", action="store_true",
@@ -909,6 +1003,11 @@ def parse_args():
 
 def main():
   args = parse_args()
+  if args.lossy:
+    args.fixed_m = True
+    args.qk_fp8 = True
+    if args.dit == "jax" and args.step_cache_thresh <= 0.0:
+      args.step_cache_thresh = 0.08
   print(args)
   if args.compile_cache_dir:
     cache = os.path.expanduser(args.compile_cache_dir)
@@ -916,6 +1015,38 @@ def main():
     jax.config.update("jax_compilation_cache_dir", cache)
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
     jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
+
+  # Fast Stage 3 decode-only path (loads only jax_vae, skips DiT and Qwen3.5-9B).
+  if args.decode_latents:
+    import jax.numpy as jnp
+    from PIL import Image
+    from diffusers_tpu.models.moss_image import jax_vae
+
+    devices = jax.devices()[:args.chips or None]
+    n_dev = len(devices)
+    cfg = 2 if n_dev % 2 == 0 else 1
+    mesh = Mesh(mesh_utils.create_device_mesh((cfg, n_dev // cfg), devices), ("cfg", "tensor"))
+    lat_np = np.load(args.decode_latents).astype(np.float32)
+    dtype_name = args.vae_dtype
+    if dtype_name == "auto":
+      pixels = lat_np.shape[-1] * lat_np.shape[-2] * 256 / n_dev
+      dtype_name = "bf16" if pixels > 2 * 1024 * 1024 else "fp32"
+    t0 = time.perf_counter()
+    params, dec_fn = jax_vae.make_decoder(
+        remote.component(args.repo, "vae"),
+        mesh=mesh,
+        dtype=jnp.bfloat16 if dtype_name == "bf16" else jnp.float32,
+    )
+    x = jax.device_put(lat_np, NamedSharding(mesh, P()))
+    img = np.asarray(jax.block_until_ready(dec_fn(params, x)))[0]
+    dt_cold = time.perf_counter() - t0
+    t1 = time.perf_counter()
+    img = np.asarray(jax.block_until_ready(dec_fn(params, x)))[0]
+    dt_warm = time.perf_counter() - t1
+    Image.fromarray(img).save(args.output)
+    print(f"[stage3] decoded {lat_np.shape} ({dtype_name}) cold={dt_cold:.2f}s warm={dt_warm:.3f}s -> {args.output}", flush=True)
+    return
+
   height, width = (int(x) for x in (args.size.split("x") * 2)[:2])
   if args.dmd:
     from diffusers_tpu.models.moss_image import dmd as dmd_mod
@@ -938,15 +1069,31 @@ def main():
     mesh = Mesh(mesh_utils.create_device_mesh((cfg, per // cfg), group), ("cfg", "tensor"))
     print(f"replica {r}: chips {[d.id for d in group]}, mesh cfg={cfg} x tensor={per // cfg}, "
           f"{devices[0].device_kind}")
-    gen = build_pipeline(args.repo, env, mesh, args.text_bucket, args.vae_eager,
-                         not args.fused_ffn, args.attention, args.fixed_m, args.loop,
-                         args.dmd, args.dit)
-    if args.vae == "jax" and args.loop == "ours":
+    gen = build_pipeline(
+        args.repo, env, mesh, args.text_bucket, args.vae_eager,
+        not args.fused_ffn, args.attention, args.fixed_m, args.loop,
+        args.dmd, args.dit,
+        fp8=args.fp8,
+        qk_fp8=args.qk_fp8,
+        step_cache_thresh=args.step_cache_thresh,
+        cache_start=args.cache_start,
+        skip_dit_vae=bool(args.encode_only),
+    )
+    if args.vae == "jax" and args.loop == "ours" and not args.encode_only:
       gen.jax_decoder = remote.component(args.repo, "vae")
       gen.vae_dtype = args.vae_dtype
     gens.append(gen)
   gen = gens[0]
   print(f"load: {time.perf_counter() - t0:.1f}s", flush=True)
+  if args.encode_only:
+    skip = [int(x) for x in args.uncond_skip_layers.split(",") if x.strip()]
+    gen.export_stage0(
+        args.encode_only, args.prompt, negative_prompt=args.negative_prompt,
+        height=height, width=width, steps=args.steps,
+        guidance_scale=args.guidance_scale, uncond_skip_layers=skip,
+        seed=args.seed,
+    )
+    return
   if args.replicas > 1:
     if not args.requests:
       raise SystemExit("--replicas needs --requests")
@@ -968,7 +1115,8 @@ def main():
       image = gen(args.prompt, negative_prompt=args.negative_prompt, height=height,
                   width=width, steps=args.steps, guidance_scale=args.guidance_scale,
                   uncond_skip_layers=skip, seed=args.seed)
-      split = " (" + ", ".join(f"{k} {v:.2f}" for k, v in gen.times.items()) + ")"
+      cached_tag = f", cached {gen.last_cached_steps}/{args.steps}" if gen.last_cached_steps else ""
+      split = " (" + ", ".join(f"{k} {v:.2f}" for k, v in gen.times.items()) + cached_tag + ")"
     else:
       out = gen(args.prompt, height=height, width=width,
                 num_inference_steps=args.steps, guidance_scale=args.guidance_scale,
