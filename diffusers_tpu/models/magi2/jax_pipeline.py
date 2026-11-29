@@ -121,6 +121,17 @@ DEFAULT_LIBTPU_INIT_ARGS = (
 # ---------------------------------------------------------------------------
 
 
+
+def _scan_layers():
+  env = os.environ.get("DT_MAGI2_SCAN")
+  if env is not None:
+    return env != "0"
+  try:
+    import jax
+    return jax.devices()[0].memory_stats().get("bytes_limit", 0) >= 64 * 2**30
+  except Exception:  # noqa: BLE001
+    return True
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   ap = argparse.ArgumentParser(
       description="End-to-end native JAX inference for Sand.ai MAGI-2-preview on TPU.",
@@ -958,7 +969,9 @@ def _make_preview_step_fn(
       use_splash=use_splash,
       moe_mode=moe_mode,
       capacity_factor=capacity_factor,
-      scan_layers=True,
+      # Scanned layers need a stacked copy of every layer's weights at load; under 64 GB a chip (v6e) that
+      # peak does not fit beside the fp8 experts, so the layers stay unrolled. DT_MAGI2_SCAN=0/1 overrides.
+      scan_layers=_scan_layers(),
       release_model_moe=True,
   )
   state = (pre_st, core_state)
