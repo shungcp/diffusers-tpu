@@ -117,6 +117,261 @@ def shard_transformer(transformer, rank, world, all_reduce, all_gather=None):
   return done
 
 
+_H3_FP8_OPS: dict[str, object] = {}
+
+
+def get_h3_fp8_linear_op(mode: str = "w8a8"):
+  """Register and return ``pallas::h3_fp8_linear_...`` ``jax_op`` for TPU FP8 MXU.
+
+  Matches :mod:`diffusers_tpu.models.minimax_h3.jax_dit` ``Linear`` W8A8 E4M3
+  exact formula: dynamic per-row activation scale ``max(|x|)/448`` and static
+  per-output-channel weight scale, accumulated in FP32 and cast back to ``x.dtype``.
+  """
+  mode = mode.strip().lower()
+  if mode in _H3_FP8_OPS:
+    return _H3_FP8_OPS[mode]
+
+  import jax
+  import jax.numpy as jnp
+
+  if mode == "w8a16":
+    def fn(x: jax.Array, w_q_t: jax.Array, w_scale: jax.Array) -> jax.Array:
+      acc = jax.lax.dot_general(
+          x,
+          w_q_t.astype(x.dtype),
+          (((2,), (0,)), ((), ())),
+          preferred_element_type=jnp.float32,
+      )
+      return (acc * w_scale).astype(x.dtype)
+    op_name = "pallas::h3_fp8_linear_w8a16_v1"
+  else:
+    def fn(x: jax.Array, w_q_t: jax.Array, w_scale: jax.Array) -> jax.Array:
+      f8_max = jnp.float32(448.0)
+      x32 = x.astype(jnp.float32)
+      row_max = jnp.maximum(
+          jnp.max(jnp.abs(x32), axis=-1, keepdims=True), jnp.float32(1e-12)
+      )
+      x_scale = row_max / f8_max
+      q_x = jnp.clip(x32 / x_scale, -f8_max, f8_max).astype(jnp.float8_e4m3fn)
+      acc = jax.lax.dot_general(
+          q_x,
+          w_q_t,
+          (((2,), (0,)), ((), ())),
+          preferred_element_type=jnp.float32,
+      )
+      return (acc * x_scale * w_scale).astype(x.dtype)
+    op_name = "pallas::h3_fp8_linear_w8a8_v1"
+
+  op = torch.tpu.pallas.jax_op(op_name, fn)
+
+  @op.register_fake
+  def _fake(x, w_q_t, w_scale):
+    del w_scale
+    return torch.empty(
+        (x.shape[0], x.shape[1], w_q_t.shape[1]),
+        dtype=x.dtype,
+        device=x.device,
+        memory_format=torch.contiguous_format,
+    )
+
+  _H3_FP8_OPS[mode] = op
+  if mode == "w8a16":
+    global _FP8_OP_W8A16
+    _FP8_OP_W8A16 = op
+  else:
+    global _FP8_OP_W8A8
+    _FP8_OP_W8A8 = op
+  return op
+
+
+_FP8_OP_W8A8 = None
+_FP8_OP_W8A16 = None
+
+
+def _quantize_linear_fp8_t(weight_oi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+  """Quantize ``(out, in)`` weight to pre-transposed ``(in, out)`` E4M3 + ``(out,)`` f32 scale."""
+  w32 = weight_oi.detach().float()
+  scale = w32.abs().amax(dim=1).clamp(min=1e-12) / 448.0  # (out,)
+  qw = (w32 / scale.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+  return qw.transpose(0, 1).contiguous(), scale.contiguous()
+
+
+class TpuFastLinear(torch.nn.Module):
+  """TPU-optimized linear supporting pre-transposed BF16 and W8A8/W8A16 FP8.
+
+  Exposes :meth:`forward_local` (matmul + bias without TP collective) so
+  ``segmented_mod_tt``'s 2-Slab ``DT_POST_ATTN_PIPE=1`` pipeline composes
+  seamlessly with both BF16 pre-transposed and FP8 weights.
+  """
+
+  def __init__(
+      self,
+      linear: torch.nn.Linear,
+      *,
+      fp8: bool = False,
+      fp8_op=None,
+      fp8_mode: str = "w8a8",
+      post_fn=None,
+  ) -> None:
+    super().__init__()
+    del fp8_op  # native torch._scaled_mm / cast needs no opaque jax_op
+    self.in_features = int(linear.in_features)
+    self.out_features = int(linear.out_features)
+    self._fp8 = bool(fp8)
+    self._fp8_mode = fp8_mode
+    self._post_fn = post_fn
+    if fp8:
+      qw_t, w_scale = _quantize_linear_fp8_t(linear.weight)
+      self.weight_q_t = torch.nn.Parameter(qw_t, requires_grad=False)
+      # Keep (1, out) so torch._scaled_mm takes scale_b directly with zero reshape.
+      self.weight_scale = torch.nn.Parameter(
+          w_scale.reshape(1, -1).contiguous(), requires_grad=False
+      )
+      self.register_parameter("weight_t", None)
+    else:
+      wt = linear.weight.detach().transpose(0, 1).contiguous()
+      self.weight_t = torch.nn.Parameter(wt, requires_grad=False)
+      self.register_parameter("weight_q_t", None)
+      self.register_parameter("weight_scale", None)
+    if linear.bias is not None:
+      self.bias = torch.nn.Parameter(linear.bias.detach().clone(), requires_grad=False)
+    else:
+      self.register_parameter("bias", None)
+
+  def forward_local(self, x: torch.Tensor) -> torch.Tensor:
+    if self.weight_q_t is not None:
+      orig_shape = x.shape
+      if self._fp8_mode == "w8a16":
+        if x.device.type != "cpu":
+          y = (
+              torch.matmul(x, self.weight_q_t.to(x.dtype)).float()
+              * self.weight_scale
+          ).to(x.dtype)
+        else:
+          acc = torch.matmul(x.float(), self.weight_q_t.float())
+          y = (acc * self.weight_scale).to(x.dtype)
+      else:
+        if x.device.type != "cpu":
+          # Native PyTorch/XLA E4M3 W8A8 MXU matmul via torch._scaled_mm:
+          # unlike an opaque jax_op custom_call, XLA fuses norm/SwiGLU with
+          # activation quantization and overlaps DT_POST_ATTN_PIPE all-reduce
+          # with the FP8 MXU matmul via Latency Hiding Scheduler!
+          x2 = x.reshape(-1, self.in_features)
+          x32 = x2.float()
+          row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+          x_scale = row_max / 448.0
+          qx = (x32 / x_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+          y2 = torch._scaled_mm(
+              qx,
+              self.weight_q_t,
+              scale_a=x_scale,
+              scale_b=self.weight_scale,
+              out_dtype=x.dtype,
+          )
+          y = y2.reshape(*orig_shape[:-1], self.out_features)
+        else:
+          x32 = x.float()
+          row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+          x_scale = row_max / 448.0
+          qx = (x32 / x_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+          acc = torch.matmul(qx, self.weight_q_t.float())
+          y = (acc * x_scale * self.weight_scale).to(x.dtype)
+    else:
+      y = torch.matmul(x, self.weight_t)
+    return y + self.bias if self.bias is not None else y
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    y = self.forward_local(x)
+    return self._post_fn(y) if self._post_fn is not None else y
+
+
+def convert_block_linears(
+    block,
+    *,
+    fp8: bool = False,
+    pretranspose: bool = True,
+    all_reduce=None,
+    all_gather=None,
+    fp8_op=None,
+    fp8_mode: str = "w8a8",
+) -> int:
+  """Replace a block's 6 main linears (+ optional adaln_proj) with :class:`TpuFastLinear`.
+
+  Leaves ``adaln_proj.linear`` in BF16 (matching ``jax_dit.quantize_transformer_fp8``),
+  pre-transposing it only when ``pretranspose=True``.
+  """
+  if not fp8 and not pretranspose:
+    return 0
+  n = 0
+  attn = block.attn
+  for name in ("to_q", "to_k", "to_v"):
+    mod = getattr(attn, name, None)
+    if isinstance(mod, torch.nn.Linear):
+      setattr(attn, name, TpuFastLinear(mod, fp8=fp8, fp8_op=fp8_op, fp8_mode=fp8_mode))
+      n += 1
+  if isinstance(attn.to_out[0], torch.nn.Linear):
+    attn.to_out[0] = TpuFastLinear(
+        attn.to_out[0], fp8=fp8, fp8_op=fp8_op, fp8_mode=fp8_mode, post_fn=all_reduce
+    )
+    n += 1
+  act = block.ff.net[0]
+  proj = getattr(act, "proj", None)
+  if isinstance(proj, torch.nn.Linear):
+    act.proj = TpuFastLinear(proj, fp8=fp8, fp8_op=fp8_op, fp8_mode=fp8_mode)
+    n += 1
+  if isinstance(block.ff.net[2], torch.nn.Linear):
+    block.ff.net[2] = TpuFastLinear(
+        block.ff.net[2], fp8=fp8, fp8_op=fp8_op, fp8_mode=fp8_mode, post_fn=all_reduce
+    )
+    n += 1
+  adaln = getattr(block, "adaln_proj", None)
+  if pretranspose and adaln is not None and isinstance(getattr(adaln, "linear", None), torch.nn.Linear):
+    # Preserve AdaLN in BF16 (fp8 error accumulates across 50 blocks), keeping its all_gather hook.
+    ag_fn = (lambda out, _ag=all_gather: _ag(out, dim=-1)) if all_gather is not None else None
+    adaln.linear = TpuFastLinear(adaln.linear, fp8=False, post_fn=ag_fn)
+    n += 1
+  return n
+
+
+def convert_transformer_linears(
+    transformer,
+    *,
+    fp8: bool = False,
+    pretranspose: bool = True,
+    all_reduce=None,
+    all_gather=None,
+    device=None,
+    fp8_mode: str = "w8a8",
+    verbose=print,
+) -> int:
+  """Convert all transformer blocks' linears to :class:`TpuFastLinear` (optionally moving to ``device`` per block)."""
+  if not fp8 and not pretranspose:
+    if device is not None:
+      for blk in transformer.transformer_blocks:
+        blk.to(device)
+    return 0
+  fp8_op = None
+  total = 0
+  for blk in transformer.transformer_blocks:
+    if device is not None:
+      blk.to(device)
+    total += convert_block_linears(
+        blk,
+        fp8=fp8,
+        pretranspose=pretranspose,
+        all_reduce=all_reduce,
+        all_gather=all_gather,
+        fp8_op=fp8_op,
+        fp8_mode=fp8_mode,
+    )
+  verbose(
+      f"  [tp-h3] converted {total} block linears across {len(transformer.transformer_blocks)} blocks "
+      f"(fp8={fp8}{'/' + fp8_mode if fp8 else ''}, pretranspose={pretranspose})",
+      flush=True,
+  )
+  return total
+
+
 def init_parallel():
   """Brings up the distributed group. Returns (rank, world, all_reduce).
 

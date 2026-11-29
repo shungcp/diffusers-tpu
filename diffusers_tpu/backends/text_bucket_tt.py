@@ -146,25 +146,32 @@ def _install_block(transformer, verbose):
       to_out_lin = self.attn.to_out[0]
       ff_in_act = self.ff.net[0]
       ff_out_lin = self.ff.net[2]
+
+      def _lin_local(mod, x):
+        fn = getattr(mod, "forward_local", None)
+        if fn is not None:
+          return fn(x)
+        return F_linear(x, mod.weight, mod.bias)
+
       a0, a1 = attn_out[:, :S0], attn_out[:, S0:]
       r0, r1 = hidden_states[:, :S0], hidden_states[:, S0:]
 
-      u0 = F_linear(a0, to_out_lin.weight, to_out_lin.bias)
+      u0 = _lin_local(to_out_lin, a0)
       ar1_0 = torch.ops._c10d_functional.all_reduce(u0, "sum", group_name)
 
-      u1 = F_linear(a1, to_out_lin.weight, to_out_lin.bias)
+      u1 = _lin_local(to_out_lin, a1)
       ar1_1 = torch.ops._c10d_functional.all_reduce(u1, "sum", group_name)
 
       u0 = torch.ops._c10d_functional.wait_tensor(ar1_0)
       h0 = res0(r0, gate_msa, u0)
       n0 = mod0(self.norm2(h0), scale_mlp, shift_mlp)
-      f0 = F_linear(ff_in_act(n0), ff_out_lin.weight, ff_out_lin.bias)
+      f0 = _lin_local(ff_out_lin, ff_in_act(n0))
       ar2_0 = torch.ops._c10d_functional.all_reduce(f0, "sum", group_name)
 
       u1 = torch.ops._c10d_functional.wait_tensor(ar1_1)
       h1 = res1(r1, gate_msa, u1)
       n1 = mod1(self.norm2(h1), scale_mlp, shift_mlp)
-      f1 = F_linear(ff_in_act(n1), ff_out_lin.weight, ff_out_lin.bias)
+      f1 = _lin_local(ff_out_lin, ff_in_act(n1))
       ar2_1 = torch.ops._c10d_functional.all_reduce(f1, "sum", group_name)
 
       f0 = torch.ops._c10d_functional.wait_tensor(ar2_0)

@@ -197,13 +197,18 @@ def install(transformer, verbose=print) -> bool:
       ff_out_lin = self.ff.net[2]
       F_linear = torch.nn.functional.linear
 
+      def _lin_local(mod, x):
+        if hasattr(mod, "forward_local"):
+          return mod.forward_local(x)
+        return F_linear(x, mod.weight, mod.bias)
+
       a0, a1 = attn_output[:, :S0], attn_output[:, S0:]
       r0, r1 = residual[:, :S0], residual[:, S0:]
 
-      u0 = F_linear(a0, to_out_lin.weight, to_out_lin.bias)
+      u0 = _lin_local(to_out_lin, a0)
       ar1_0 = torch.ops._c10d_functional.all_reduce(u0, "sum", group_name)
 
-      u1 = F_linear(a1, to_out_lin.weight, to_out_lin.bias)
+      u1 = _lin_local(to_out_lin, a1)
       ar1_1 = torch.ops._c10d_functional.all_reduce(u1, "sum", group_name)
 
       u0 = torch.ops._c10d_functional.wait_tensor(ar1_0)
@@ -211,13 +216,13 @@ def install(transformer, verbose=print) -> bool:
             if head_idx is not None else (r0 + gate_msa[bulk] * u0))
       n0 = by_runs(self.norm2(h0), runs_0,
                    lambda x, i: x * (1.0 + scale_mlp[i]) + shift_mlp[i])
-      f0 = F_linear(ff_in_act(n0), ff_out_lin.weight, ff_out_lin.bias)
+      f0 = _lin_local(ff_out_lin, ff_in_act(n0))
       ar2_0 = torch.ops._c10d_functional.all_reduce(f0, "sum", group_name)
 
       u1 = torch.ops._c10d_functional.wait_tensor(ar1_1)
       h1 = r1 + gate_msa[bulk] * u1
       n1 = self.norm2(h1) * (1.0 + scale_mlp[bulk]) + shift_mlp[bulk]
-      f1 = F_linear(ff_in_act(n1), ff_out_lin.weight, ff_out_lin.bias)
+      f1 = _lin_local(ff_out_lin, ff_in_act(n1))
       ar2_1 = torch.ops._c10d_functional.all_reduce(f1, "sum", group_name)
 
       f0 = torch.ops._c10d_functional.wait_tensor(ar2_0)

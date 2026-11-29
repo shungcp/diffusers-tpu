@@ -343,6 +343,15 @@ def parse_args():
                       "malloc_trim after every shape, to measure how "
                       "much host memory eviction actually returns.")
   p.add_argument("--no-auto-env", action="store_true")
+  p.add_argument("--fp8", action="store_true",
+                 help="Quantize the 6 big DiT block linears to W8A8 float8_e4m3fn "
+                      "(matches JAX --fp8; native fp8 MXU on v7x; leaves adaln_proj in bf16)")
+  p.add_argument("--fp8-mode", default="w8a8", choices=("w8a8", "w8a16"),
+                 help="FP8 linear mode when --fp8 is set (default: w8a8)")
+  p.add_argument("--pretranspose", action=argparse.BooleanOptionalAction,
+                 default=None,
+                 help="Store BF16 DiT block weights pre-transposed (in, out) for zero-transpose "
+                      "TPU matmul (DT_H3_PRETRANSPOSE; default: on for v7x)")
   p.add_argument("--qk-fp8", action="store_true",
                  help="Cast Q and K to float8_e4m3fn inside Pallas splash attention (DT_OURS_QK_FP8=1)")
   p.add_argument("--runs", type=int, default=1)
@@ -371,8 +380,14 @@ def main():
   if args.post_attn_pipe is None:
     env = os.environ.get("DT_POST_ATTN_PIPE")
     args.post_attn_pipe = v7x if env is None else env == "1"
-  # The flags win over anything inherited from the environment.
+  if args.pretranspose is None:
+    env = os.environ.get("DT_H3_PRETRANSPOSE")
+    args.pretranspose = v7x if env is None else env == "1"
+  # The flags win over anything inherited from the environment (also hashed by DT_AOT_PERSIST).
   os.environ["DT_POST_ATTN_PIPE"] = "1" if args.post_attn_pipe else "0"
+  os.environ["DT_H3_PRETRANSPOSE"] = "1" if args.pretranspose else "0"
+  os.environ["DT_H3_FP8"] = "1" if args.fp8 else "0"
+  os.environ["DT_H3_FP8_MODE"] = args.fp8_mode
   os.environ["DT_VAE_ENC_NO_TILE"] = "0" if args.vae_enc_tile else "1"
   print(args, flush=True)
   # `kill -USR1 <pid>` dumps every thread's Python stack for this rank, for
@@ -498,8 +513,23 @@ def main():
                                         backend="tpu", dynamic=False)
     print("DiT via torch.compile(backend='tpu', dynamic=False)", flush=True)
 
+  from diffusers_tpu.backends.tp_h3 import convert_transformer_linears
+  _ar_for_lin = all_reduce if world > 1 else None
+  _ag_for_lin = (getattr(init_parallel, "all_gather", None)
+                 if (world > 1 and args.shard_adaln) else None)
+
   manager = None
   if not args.no_offload:
+    if args.fp8 or args.pretranspose:
+      convert_transformer_linears(
+          transformer,
+          fp8=args.fp8,
+          pretranspose=args.pretranspose,
+          all_reduce=_ar_for_lin,
+          all_gather=_ag_for_lin,
+          device=None,
+          fp8_mode=args.fp8_mode,
+      )
     # Only the blocks are host-resident; the rest of the transformer
     # (projections, time embedder, refiner, `norm_out`) is small and stays
     # on the chip.
@@ -525,9 +555,17 @@ def main():
           f"prefetch {args.prefetch}", flush=True)
   else:
     # `_move_non_block_modules` moves everything except the blocks, so
-    # the blocks must be moved explicitly here.
-    for blk in blocks:
-      blk.to(dev)
+    # the blocks must be moved explicitly here. Moving + converting per block
+    # avoids holding both BF16 and FP8 copies of all 50 blocks in HBM at once.
+    convert_transformer_linears(
+        transformer,
+        fp8=args.fp8,
+        pretranspose=args.pretranspose,
+        all_reduce=_ar_for_lin,
+        all_gather=_ag_for_lin,
+        device=dev,
+        fp8_mode=args.fp8_mode,
+    )
     print(f"{len(blocks)} blocks resident on chip (no offload)",
           flush=True)
 

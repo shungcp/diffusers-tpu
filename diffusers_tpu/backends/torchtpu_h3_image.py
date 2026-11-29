@@ -96,15 +96,41 @@ def parse_args():
                       "(rank 0 only unless DT_PROFILE_ALL_RANKS=1)")
   p.add_argument("--out", "--output", dest="out", default="out")
   p.add_argument("--tag", default="h3_image_torchtpu")
+  p.add_argument("--fp8", action="store_true",
+                 help="Quantize the 50 DiT block linears to E4M3 FP8 (per-channel "
+                      "weight scale, per-row activation scale for w8a8; adaln_proj "
+                      "stays BF16).")
+  p.add_argument("--fp8-mode", choices=("w8a8", "w8a16"), default="w8a8",
+                 help="FP8 dot mode when --fp8 is set (default: w8a8).")
+  p.add_argument("--qk-fp8", action="store_true",
+                 help="Quantize Q and K to E4M3 inside Pallas SplashAttention "
+                      "(sets DT_OURS_QK_FP8=1).")
+  p.add_argument("--pretranspose", action=argparse.BooleanOptionalAction,
+                 default=None,
+                 help="Store DiT BF16 weights pre-transposed as (in, out) for "
+                      "dot_general without per-step RHS transpose (default: on "
+                      "on TPU v7x).")
+  p.add_argument("--post-attn-pipe", action="store_true",
+                 help="Enable 2-slab post-attention pipeline overlapping all-reduce "
+                      "with MXU work (triggers when S >= 16384, e.g. 4K images).")
   args = p.parse_args()
   if args.size:
     w_str, h_str = args.size.lower().split("x")
     args.width, args.height = int(w_str), int(h_str)
+  if args.pretranspose is None:
+    args.pretranspose = os.environ.get("DT_H3_PRETRANSPOSE", "1") != "0"
   return args
 
 
 def main():
   args = parse_args()
+  if args.qk_fp8:
+    os.environ["DT_OURS_QK_FP8"] = "1"
+  if args.post_attn_pipe:
+    os.environ["DT_POST_ATTN_PIPE"] = "1"
+  os.environ["DT_H3_FP8"] = "1" if args.fp8 else "0"
+  os.environ["DT_H3_FP8_MODE"] = args.fp8_mode if args.fp8 else "bf16"
+  os.environ["DT_H3_PRETRANSPOSE"] = "1" if (args.pretranspose or args.fp8) else "0"
 
   import numpy as np
   import torch
@@ -179,13 +205,32 @@ def main():
       img_snap, subfolder=dit_sub, torch_dtype=dtype, low_cpu_mem_usage=True
   ).eval()
   transformer.requires_grad_(False)
+  all_gather = getattr(tp_h3.init_parallel, "all_gather", None)
   tp_h3.shard_transformer(
       transformer, rank, world, all_reduce,
-      all_gather=getattr(tp_h3.init_parallel, "all_gather", None),
+      all_gather=all_gather,
   )
   segmented_mod_tt.install(transformer, verbose=say)
   ours_splash_tt.install(verbose=say)
-  transformer.to(device)
+  if args.fp8 or args.pretranspose:
+    n_conv = 0
+    for block in transformer.transformer_blocks:
+      block.to(device)
+      n_conv += tp_h3.convert_block_linears(
+          block,
+          fp8=args.fp8,
+          fp8_mode=args.fp8_mode,
+          pretranspose=args.pretranspose,
+          all_reduce=all_reduce if world > 1 else None,
+          all_gather=all_gather if world > 1 else None,
+      )
+    transformer.to(device)
+    say(f"  [tp-h3-image] converted {n_conv} block linears across "
+        f"{len(transformer.transformer_blocks)} blocks "
+        f"(fp8={args.fp8}{'/' + args.fp8_mode if args.fp8 else ''}, "
+        f"pretranspose={args.pretranspose})", flush=True)
+  else:
+    transformer.to(device)
   dit_aot = aot_dit.AotBlocks(
       transformer.transformer_blocks, dynamic=False, group=args.aot_group, verbose=say
   ).install()
