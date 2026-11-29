@@ -345,8 +345,9 @@ def parse_args():
                  help="SplashAttention block_q (default: 1024 with --ours-attn, or DT_OURS_BQ)")
   p.add_argument("--block-kv", type=int, default=None,
                  help="SplashAttention block_kv (default: 512 with --ours-attn, or DT_OURS_BKV)")
-  p.add_argument("--no-fused-qkv-a2a", action="store_true",
-                 help="disable single packed Q/K/V Ulysses all-to-all (use 3 separate all-to-alls)")
+  p.add_argument("--fused-qkv-a2a", action=argparse.BooleanOptionalAction, default=None,
+                 help="Pack Q/K/V into one Ulysses all-to-all (default: on for v7x; off on v6e, "
+                      "where the packed collective is slower: 0.82 vs 0.69 s for 20 steps on a v6e-8)")
   p.add_argument("--no_auto_env", action="store_true",
                  help="Do not fill in the TORCH_TPU_* variables")
   return p.parse_args()
@@ -365,7 +366,9 @@ def main():
   # Propagate optimization flags into DT_* env vars BEFORE importing
   # ours_splash_tt or compiling AOT graphs so aot_dit._persist_salt() hashes
   # each variant into its own cached .bin entry.
-  fused_qkv_a2a = not args.no_fused_qkv_a2a
+  fused_qkv_a2a = args.fused_qkv_a2a
+  if fused_qkv_a2a is None:
+    fused_qkv_a2a = os.environ.get("TORCH_TPU_TOPOLOGY") == "2,2,1,2"  # v7x
   if args.block_q is not None:
     os.environ["DT_OURS_BQ"] = str(args.block_q)
   else:
