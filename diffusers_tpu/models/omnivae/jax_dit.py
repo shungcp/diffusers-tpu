@@ -71,12 +71,55 @@ def load(ckpt_dir, dtype=jnp.bfloat16):
   return vp, ap, bridges, vc, ac
 
 
+def quantize_fp8_params(params, min_dim=512):
+  """Quantize 2D linear weights with ``min(shape) >= min_dim`` to E4M3 W8A8.
+
+  Expects ``params`` already on TPU (or host) after ``permute_rope``; replaces
+  ``foo.weight`` with ``foo.weight_q`` (``float8_e4m3fn``, ``[in, out]``) and
+  ``foo.weight_scale`` (``float32``, ``[1, out]``). Automatically skips small
+  projections (``t_embedder``, ``all_x_embedder``, ``all_final_layer``,
+  ``adaLN_modulation``).
+  """
+  f8_max = jnp.float32(448.0)
+
+  @jax.jit
+  def _q(w):
+    w32 = w.astype(jnp.float32)
+    scale = jnp.maximum(jnp.max(jnp.abs(w32), axis=0, keepdims=True), jnp.float32(1e-12)) / f8_max
+    wq = jnp.clip(w32 / scale, -f8_max, f8_max).astype(jnp.float8_e4m3fn)
+    return wq, scale
+
+  out = {}
+  n_q = 0
+  for name, v in params.items():
+    if (name.endswith(".weight") and v.ndim == 2
+        and min(v.shape) >= min_dim and not name.startswith("t_embedder.")):
+      base = name[:-len(".weight")]
+      wq, sc = _q(v)
+      out[base + ".weight_q"] = wq
+      out[base + ".weight_scale"] = sc
+      n_q += 1
+    else:
+      out[name] = v
+  return out, n_q
+
+
 # ---------------------------------------------------------------------------
 # primitives
 # ---------------------------------------------------------------------------
 
 
 def _linear(x, params, name):
+  wq = params.get(name + ".weight_q")
+  if wq is not None:
+    f8_max = jnp.float32(448.0)
+    x32 = x.astype(jnp.float32)
+    x_scale = jnp.maximum(jnp.max(jnp.abs(x32), axis=-1, keepdims=True), jnp.float32(1e-12)) / f8_max
+    qx = jnp.clip(x32 / x_scale, -f8_max, f8_max).astype(jnp.float8_e4m3fn)
+    y = (jnp.dot(qx, wq, preferred_element_type=jnp.float32)
+         * x_scale * params[name + ".weight_scale"]).astype(x.dtype)
+    b = params.get(name + ".bias")
+    return y if b is None else y + b.astype(x.dtype)
   w = params[name + ".weight"]
   y = jnp.dot(x.astype(w.dtype), w, preferred_element_type=w.dtype)
   b = params.get(name + ".bias")
@@ -201,7 +244,7 @@ def embed_time(params, t):
   e = time_sinusoid(t * 1000.0)
   e = _linear(e, params, "t_embedder.mlp.0")
   e = _linear(jax.nn.silu(e), params, "t_embedder.mlp.2")
-  return e.astype(params["layers.0.attention.to_q.weight"].dtype)
+  return e.astype(params["layers.0.attention_norm1.weight"].dtype)
 
 
 def prepare(params, config, x_tokens, cap, cap_mask, t, x_pos, cap_pos, attention, half=False, parts=1):
@@ -348,7 +391,7 @@ def joint_forward(vp, ap, bp, vconf, aconf, video, audio, t, cap, cap_mask, v_po
   ``bridge_rope`` tables."""
   b, cv, f, h, w = video.shape
   ta = audio.shape[-1]
-  dtype = vp["layers.0.attention.to_q.weight"].dtype
+  dtype = vp["layers.0.attention_norm1.weight"].dtype
   vx = video.astype(dtype).transpose(0, 2, 3, 4, 1).reshape(b, f * h * w, cv)
   ax = audio.astype(dtype).transpose(0, 2, 1)
   nv, na = vx.shape[1], ax.shape[1]
@@ -372,4 +415,163 @@ def joint_forward(vp, ap, bp, vconf, aconf, video, audio, t, cap, cap_mask, v_po
     au = au.at[:, :na].add(da)
   vout = final(vp, vu, vt, nv, parts).astype(jnp.float32).reshape(b, f, h, w, cv).transpose(0, 4, 1, 2, 3)
   aout = final(ap, au, at, na).astype(jnp.float32).transpose(0, 2, 1)
+  return vout, aout
+
+
+def joint_forward_sp(
+    vp, ap, bp, vconf, aconf,
+    video, audio, t, cap, cap_mask,
+    v_pos, v_cap_pos, a_pos, a_cap_pos,
+    vrope, arope,
+    gate=None,
+    *,
+    sp_axis="tensor",
+    sp_size=1,
+    video_attn_fn=None,
+    half=True,
+):
+  """Single-``shard_map`` sequence-parallel forward for ``B_local`` CFG slots.
+
+  Runs inside a single ``shard_map`` over ``("cfg", "tensor")`` (e.g. ``2x4``
+  CFG-parallel with ``B_local=1`` or ``1x8`` for late-step ``cond-only``):
+  - Slices video tokens ``[B, Nv, 48]`` into ``m = Nv // sp_size`` local rows
+    per ``sp_axis`` core (at ``121x256x256``, ``2x4`` gives ``m + Lc = 2048``,
+    exact ``8x256`` MXU alignment).
+  - Video self-attention gathers *only* the ``m`` video K/V rows per core and
+    appends the local caption K/V (4x less caption ICI than ``unify``).
+  - ``a2v`` runs locally with zero communication; ``v2a`` merges per-core
+    partial softmaxes via ``pmax`` + ``psum`` over ``sp_axis``.
+  - ``video_attn_fn(q, k, v, kv_len, q_mask)`` executes Pallas SplashAttention
+    (or falls back to ``dense_attention`` on CPU when ``None``).
+  """
+  b, cv, f, h, w = video.shape
+  ta = audio.shape[-1]
+  nv, na = f * h * w, ta
+  lc = cap.shape[1]
+  assert nv % sp_size == 0, f"Nv={nv} must divide sp_size={sp_size}"
+  m = nv // sp_size
+  dtype = vp["layers.0.attention_norm1.weight"].dtype
+  vx_full = video.astype(dtype).transpose(0, 2, 3, 4, 1).reshape(b, nv, cv)
+  ax = audio.astype(dtype).transpose(0, 2, 1)
+  cap = cap.astype(dtype)
+
+  vrope_c_all = jnp.asarray(vrope[0])
+  vrope_s_all = jnp.asarray(vrope[1])
+  arope_c = jnp.asarray(arope[0])
+  arope_s = jnp.asarray(arope[1])
+
+  if sp_size > 1:
+    tid = jax.lax.axis_index(sp_axis)
+    vx = jax.lax.dynamic_slice(vx_full, (0, tid * m, 0), (b, m, cv))
+    v_pos_l = jax.lax.dynamic_slice(v_pos, (0, tid * m, 0), (b, m, 3))
+    vrope_l = (
+        jax.lax.dynamic_slice(vrope_c_all, (tid * m, 0), (m, vrope_c_all.shape[-1])),
+        jax.lax.dynamic_slice(vrope_s_all, (tid * m, 0), (m, vrope_s_all.shape[-1])),
+    )
+  else:
+    vx = vx_full
+    v_pos_l = v_pos
+    vrope_l = (vrope_c_all, vrope_s_all)
+  arope_l = (arope_c, arope_s)
+
+  if video_attn_fn is None:
+    def _default_vattn(q, k, v, kv_len=None, q_mask=None):
+      del q_mask
+      if kv_len is None:
+        return dense_attention(q, k, v, None)
+      km = jnp.arange(k.shape[1])[None] < kv_len[:, None]
+      return dense_attention(q, k, v, km)
+    video_attn_fn = _default_vattn
+
+  def _sp_refiner_attn(q, k, v, mask=None):
+    del mask
+    if sp_size > 1:
+      k_all = jax.lax.all_gather(k, sp_axis, axis=1, tiled=True)
+      v_all = jax.lax.all_gather(v, sp_axis, axis=1, tiled=True)
+    else:
+      k_all, v_all = k, v
+    return video_attn_fn(q, k_all, v_all, None, None)
+
+  v_kv_len = nv + cap_mask.sum(-1).astype(jnp.int32)
+  v_q_mask = jnp.concatenate([jnp.ones((b, m), bool), cap_mask], axis=1)
+
+  def _sp_video_attn(q, k, v, mask=None):
+    del mask
+    if sp_size > 1:
+      k_x = jax.lax.all_gather(k[:, :m], sp_axis, axis=1, tiled=True)
+      v_x = jax.lax.all_gather(v[:, :m], sp_axis, axis=1, tiled=True)
+      k_all = jnp.concatenate([k_x, k[:, m:]], axis=1)
+      v_all = jnp.concatenate([v_x, v[:, m:]], axis=1)
+    else:
+      k_all, v_all = k, v
+    return video_attn_fn(q, k_all, v_all, v_kv_len, v_q_mask)
+
+  def _sp_v2a_attn(q, k, v, mask=None):
+    del mask
+    if sp_size == 1:
+      return dense_attention(q, k, v, None)
+    s = jnp.einsum("bqhd,bkhd->bhqk", q, k, preferred_element_type=jnp.float32) / np.sqrt(q.shape[-1])
+    mx = jax.lax.pmax(jnp.max(s, -1, keepdims=True), sp_axis)
+    e = jnp.exp(s - mx)
+    l = jax.lax.psum(jnp.sum(e, -1, keepdims=True), sp_axis)
+    o = jax.lax.psum(
+        jnp.einsum("bhqk,bkhd->bqhd", e.astype(v.dtype), v, preferred_element_type=jnp.float32),
+        sp_axis,
+    )
+    return (o / jnp.transpose(l, (0, 2, 1, 3))).astype(v.dtype)
+
+  # Embed + Refiners (context_refiner & audio noise_refiner use local dense_attention)
+  vh, veps = vconf["n_heads"], vconf["norm_eps"]
+  ah, aeps = aconf["n_heads"], aconf["norm_eps"]
+  vtables = rope_tables(vconf["axes_dims"], vconf["axes_lens"], vconf["rope_theta"])
+  atables = rope_tables(aconf["axes_dims"], aconf["axes_lens"], aconf["rope_theta"])
+
+  vt = embed_time(vp, t)
+  vx_h = _linear(vx, vp, "all_x_embedder.1-1")
+  vc_h = _linear(_rms(cap, vp["cap_embedder.0.weight"], veps), vp, "cap_embedder.1")
+  vccos, vcsin = rope_lookup(vtables, v_cap_pos)
+  for i in range(vconf["n_refiner_layers"]):
+    vc_h = _block(vp, f"context_refiner.{i}", vc_h, cap_mask, vccos, vcsin, vh, dense_attention, eps=veps, half=half)
+  vxcos, vxsin = rope_lookup(vtables, v_pos_l)
+  for i in range(vconf["n_refiner_layers"]):
+    vx_h = _block(vp, f"noise_refiner.{i}", vx_h, None, vxcos, vxsin, vh, _sp_refiner_attn, vt, veps, half)
+  vu = jnp.concatenate([vx_h, vc_h], axis=1)
+  vcos = jnp.concatenate([vxcos, vccos], axis=1)
+  vsin = jnp.concatenate([vxsin, vcsin], axis=1)
+
+  at = embed_time(ap, t)
+  ax_h = _linear(ax, ap, "all_x_embedder.1-1")
+  ac_h = _linear(_rms(cap, ap["cap_embedder.0.weight"], aeps), ap, "cap_embedder.1")
+  accos, acsin = rope_lookup(atables, a_cap_pos)
+  for i in range(aconf["n_refiner_layers"]):
+    ac_h = _block(ap, f"context_refiner.{i}", ac_h, cap_mask, accos, acsin, ah, dense_attention, eps=aeps, half=half)
+  axcos, axsin = rope_lookup(atables, a_pos)
+  for i in range(aconf["n_refiner_layers"]):
+    ax_h = _block(ap, f"noise_refiner.{i}", ax_h, None, axcos, axsin, ah, dense_attention, at, aeps, half)
+  au = jnp.concatenate([ax_h, ac_h], axis=1)
+  amask = jnp.concatenate([jnp.ones((b, na), bool), cap_mask], axis=1)
+  acos = jnp.concatenate([axcos, accos], axis=1)
+  asin = jnp.concatenate([axsin, acsin], axis=1)
+
+  # Helper for bridge with zero-comm local dense a2v + SP partial-softmax v2a
+  class _BridgeAttn:
+    def __call__(self, q, k, v, mask=None):
+      return dense_attention(q, k, v, mask)
+    kv_rows = staticmethod(_sp_v2a_attn)
+  battn = _BridgeAttn()
+
+  for i in range(vconf["n_layers"]):
+    vu = _block(vp, f"layers.{i}", vu, None, vcos, vsin, vh, _sp_video_attn, vt, veps, half)
+    au = _block(ap, f"layers.{i}", au, amask, acos, asin, ah, dense_attention, at, aeps, half)
+    dv, da = bridge(bp, i, vu[:, :m], au[:, :na], vrope_l, arope_l, vt, at, vh, battn, gate, half=half)
+    vu = vu.at[:, :m].add(dv)
+    au = au.at[:, :na].add(da)
+
+  v_local = final(vp, vu, vt, m, parts=1)  # [B, m, 48]
+  if sp_size > 1:
+    v_full = jax.lax.all_gather(v_local, sp_axis, axis=1, tiled=True)
+  else:
+    v_full = v_local
+  vout = v_full.astype(jnp.float32).reshape(b, f, h, w, cv).transpose(0, 4, 1, 2, 3)
+  aout = final(ap, au, at, na, parts=1).astype(jnp.float32).transpose(0, 2, 1)
   return vout, aout

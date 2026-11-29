@@ -141,9 +141,9 @@ def _dup_up(x, out_c, ft, fs):
   return x[:, ft - 1:]
 
 
-def decode(params, config, latents, *, mesh=None, rows=("cfg", "tensor"), dtype=jnp.bfloat16):
+def decode(params, config, latents, *, mesh=None, rows=("cfg", "tensor"), dtype=jnp.bfloat16, to_uint8=False):
   """normalized latents [B, 48, T, h, w] -> video [B, 3, 1 + 4(T-1), 16h, 16w] in [-1, 1]
-  (not clamped, as the official decode)."""
+  (not clamped, as the official decode), or [B, T, H, W, 3] uint8 when ``to_uint8=True``."""
   if mesh is None:
     constrain = lambda t: t
   else:
@@ -173,15 +173,17 @@ def decode(params, config, latents, *, mesh=None, rows=("cfg", "tensor"), dtype=
   b, t, hh, ww, _ = x.shape
   x = x.reshape(b, t, hh, ww, 3, 2, 2).transpose(0, 1, 2, 6, 3, 5, 4)  # (c r q): r = w, q = h
   x = x.reshape(b, t, 2 * hh, 2 * ww, 3)
+  if to_uint8:
+    return jnp.round((jnp.clip(x.astype(jnp.float32), -1.0, 1.0) + 1.0) * 127.5).astype(jnp.uint8)
   return x.astype(jnp.float32).transpose(0, 4, 1, 2, 3)
 
 
-def make(path, mesh=None, dtype=jnp.bfloat16):
+def make(path, mesh=None, dtype=jnp.bfloat16, to_uint8=False):
   """(params on ``mesh``, config, jitted ``latents -> video``)."""
   params, config = load_omnivae(path, dtype)
   if mesh is not None:
     params = jax.device_put(params, NamedSharding(mesh, P()))
-  fn = jax.jit(lambda p, z: decode(p, config, z, mesh=mesh, dtype=dtype))
+  fn = jax.jit(lambda p, z: decode(p, config, z, mesh=mesh, dtype=dtype, to_uint8=to_uint8))
   return params, config, fn
 
 

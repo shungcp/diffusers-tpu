@@ -279,4 +279,32 @@ Verified on `v7x-8` (`jax 0.12.0.1`, `libtpu 0.0.52`, `94.74 GiB` HBM/device) ag
   5. **Native 8-rank `torch_tpu` backend (`torchtpu_mova.py` + `mova/torch_dit.py` + `scripts/run_mova_torchtpu.sh`)**: Runs `2×4` (`cfg=2 × sp=4`) across 8 `torchrun` ranks with fused Q/K/V Ulysses `all_to_all` (1 collective vs 3/block), packed 1-collective `v2a` `all_gather` (saving 60 collectives/step), `AbstractDevice('TPU7x', 1, 'tpu')` Pallas `splash` & `5888×2048` `sparse_splash` `jax_op`, on-TPU patchified sharded latent tokens across all 50 steps (11 MB `cfg_pg` gather only), per-`cfg_rank` `DT_AOT_PERSIST` (`2.39 s` warm load across all 8 `.bin` graphs), and direct streaming safetensors + on-TPU W8A8 FP8 load in **`15.8–16.7 s`** (`2.5×` faster than JAX).
   6. **Local checkpoint directory support**: `mova/pipeline.py` accepts both HuggingFace repo IDs and local directory paths via `--repo`, plus `--encode-only` / `--decode-latents` lightweight Stage 0/3 entrypoints.
 
+---
+
+## 11. `OmniVAE T2AV` (2.6B Bridged Z-Image Audio-Video DiT) on TPU `v7x-8` / `OmniVAE T2AV` 三框架优化台账
+
+Verified on `v7x-8` (`jax 0.12.0.1`, `libtpu 0.0.52`, `torch_tpu`) at official `256×256×121 @ 24 fps` (`5.04 s` video + `48 kHz` audio, 50 steps, `dual` CFG `4.0`, seed `42`, prompt `"A dog barks twice at a passing bicycle on a quiet street."`) against both the `v6e-8` baseline (`3.73 s`, `72 ms/step`) and the original `v7x-8` `1×8` 3-slot baseline (`3.09 s`, `59.2 ms/step`, `decode 0.13 s`).
+
+### 11.1 End-to-End 3-Framework Parity & Optimization Matrix (`v7x-8`)
+
+| Backend & Configuration | Warm E2E (s) | Denoise (s) | Decode (s) | Speedup vs `v7x-8` / `v6e-8` | Video PSNR (vs `O1` BF16) | Audio RMS / 50 ms `env_corr` | Notes / Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `v6e-8` baseline (`1×8`, 3-slot `dual`, BF16) | `3.73 s` | `~3.60 s` (`72 ms/step`) | — | `0.83×` / `1.00×` | — | — | Reference (`README`) |
+| `v7x-8` original baseline (`1×8`, 3-slot `dual`, BF16) | `3.09 s` | `2.96 s` (`59.2 ms/step`) | `0.13 s` | `1.00×` / `1.21×` | `35.49 dB` *(via MP4)* | `0.1725` / `0.9606` | `simple` baseline: `2.10 s` (`39.2 ms/step`) |
+| **`O1` Native JAX Lossless BF16 (`2×4` auto default)**: exact 3->2 `dual` CFG reduction + single fused 18L `shard_map` + `fixed_m` Splash + on-TPU `uint8` Wan2.2 VAE | **`1.52 s`** | **`1.42 s`** (`28.4 ms/step`) | **`0.09 s`** | **`2.03×`** / **`2.45×`** | Ref (`O1`) | `0.1224` / `1.0000` | CPU FP32 `joint_forward_sp`: **`dv=0.0, da=0.0`**; 3->2 identity `5.2e-6`; `simple` also `1.52 s` |
+| **`O1q` Native JAX BF16 + `--qk-fp8`** | **`1.47 s`** | **`1.38 s`** (`27.6 ms/step`) | **`0.09 s`** | **`2.10×`** / **`2.54×`** | `25.52 dB` | `0.1229` / **`1.0000`** | Zero-overhead E4M3 Splash Q/K |
+| **`O2` Native JAX `--fp8 --qk-fp8`** (454 W8A8 E4M3 linears) | `1.59 s` | `1.49 s` (`29.8 ms/step`) | `0.09 s` | `1.94×` / `2.35×` | `20.45 dB` | `0.1241` / `0.9981` | Halves DiT weight HBM; BF16 faster on small 2.6B linears |
+| **`O3c` Native JAX `--lossy`** (default: BF16 + `--qk-fp8` + zero-sync on-TPU `lax.cond` TeaCache `0.10` from step 10 + `1×8` `cond-only` tail `0.72`) | **`1.21 s`** | **`1.11 s`** (`22.2 ms/step` eff., `6` cached) | **`0.09 s`** | **`2.55×`** / **`3.08×`** | `22.62 dB` | `0.1058` / **`0.9993`** | Zero D2H host sync across all 50 steps (`100 FPS` E2E) |
+| **`O3a` / `O3b` Native JAX fast `--lossy`** (`thresh=0.12, skip=0.65` / `thresh=0.18, skip=0.60`, `i>=5`) | **`0.91 s`** / **`0.76 s`** | **`0.82 s`** / **`0.66 s`** (`16` / `22` cached) | **`0.09 s`** | **`3.40×–4.07×`** / **`4.10×–4.91×`** | `22.74` / `23.88 dB` | `0.0960` / `0.0899` (`0.9977` / `0.9954`) | Sub-1 s (`133–159 FPS` E2E); softer early-frame detail than `O3c` |
+| **`O4` `torchax` Lossless BF16 (`run_omnivae_torchax.sh`)** | **`1.51 s`** | **`1.41 s`** (`28.2 ms/step`) | **`0.09 s`** | **`2.05×`** / **`2.47×`** (**`0.0%`** vs JAX) | **`37.12 dB`** | `0.1228` / **`1.0000`** | CPU FP32 `dv=1.31e-6, da=1.13e-6`; `--lossy` **`1.24 s`** (`PSNR 26.26 dB`, `env_corr 0.9994`, crisp bicycle verified); `--fp8` `1.64 s` |
+| **`O6` Native 8-rank `torch_tpu` BF16 (`2×4`, `aot-group=6`, `run_omnivae_torchtpu.sh`)** | **`1.327 s`** denoise *(+`0.09 s` decode)* | **`1.327 s`** (**`26.54 ms/step`**) | `0.09 s` *(5.87 s cold S3)* | **`2.23×` denoise** (**`-6.5%`** faster than JAX!) | **`33.65 dB`** | `0.1222` / **`1.0000`** | CPU FP32 `dv=8.35e-6, da=6.39e-6`; load `12.02 s`; cold compile `34.45 s`; pixel-matched 5-frame strip |
+| **`O7` Native 8-rank `torch_tpu` `--fp8 --qk-fp8`** (native `torch._scaled_mm`, `DT_AOT_PERSIST`) | **`1.300 s`** denoise *(+`0.09 s` decode)* | **`1.300 s`** (**`25.99 ms/step`**) | `0.09 s` | **`2.28×` denoise** (**`-14.6%`** faster than JAX FP8!) | `19.19 dB` | `0.1219` / **`0.9984`** | Single-layer W8A8 `4.77e-7`; warm `DT_AOT_PERSIST` `run 0 = 10.31 s`, cold vs warm **`max\|d\|=0` (`exact=True`)** |
+
+- **Key Findings**:
+  1. **Exact Algebraic `dual` CFG Reduction (`n=3 -> n=2`)**: In `pipeline.py`'s `dual` CFG (`p[0] + g*(p[1]-p[0]) + g*(p[2]-p[1])`), whenever `modality_guidance == guidance` (default), the middle branch `p[1]` cancels identically to `p[0] + g*(p[2]-p[0])`, cutting DiT compute by `1.5×` with zero quality loss (`max|d| = 5.2e-6` FP32) and mapping cleanly onto a **`2×4` (`cfg=2, tensor=4`)** mesh where `Nv/4 + Lc = 1984 + 64 = 2048` hits exact `8×256` MXU alignment. (Distinct `--modality-guidance` automatically falls back to 3-slot `4×2`.)
+  2. **Single Fused 18-Layer `shard_map` + Zero-Caption-Waste Gather**: Replacing ~56 per-attention `shard_map` calls with one `joint_forward_sp` gathers only the `m` video K/V rows per core (4× less caption ICI), runs `a2v` locally with zero communication, and merges `v2a` via 4-way partial-softmax `pmax`/`psum`.
+  3. **Zero-Host-Sync On-TPU `jax.lax.cond` TeaCache**: A host `float(_rel_diff(...))` sync inside a 28 ms/step loop stalled the TPU by `+0.30 s` (`1.71 s` slower than lossless `1.52 s`!); moving the TeaCache state machine 100% onto TPU via `jax.lax.cond` eliminated every D2H sync and cut `--lossy` to **`1.21 s`** (calibrated `i>=10`, `PSNR 22.6–26.3 dB`, `env_corr 0.9994`) and **`0.76–0.91 s`** (`133–159 FPS` E2E) at aggressive thresholds.
+  4. **Native 8-rank `torch_tpu` beats Native JAX on both BF16 (`26.54` vs `28.4 ms/step`, `PSNR 33.65 dB`, `env_corr 1.0000`) and FP8 (`25.99` vs `29.8 ms/step` via native XLA-fusable `torch._scaled_mm`, bit-exact warm `DT_AOT_PERSIST`)**.
+
+
 
