@@ -542,7 +542,11 @@ class Server:
         else:
           emb = r2v.encode_text_with_vision(enc, vis, pres_in, pos_in, self.cfg_text,
                                             self.dtype, TEXT_ENCODER_LAYER, jit=True)
-        emb = jax.block_until_ready(emb)[:, :n_real]
+        emb = jax.block_until_ready(emb)
+        if b and not self.a.ref_pad_buckets:
+          emb = self._zero_tail(emb, n_real)  # keep the bucket length: no per-length slice program
+        else:
+          emb = emb[:, :n_real]
         if not resident:
           r2v.release_text_jit()   # the towers go back to host after this
         del vis
@@ -572,7 +576,8 @@ class Server:
               lambda m, i, c, s: m(i, c, s, stop_at_layer=TEXT_ENCODER_LAYER))
         emb = jax.block_until_ready(self._t2v_text_jit(
             enc, jnp.asarray(ids), jnp.asarray(cos, self.dtype),
-            jnp.asarray(sin, self.dtype)))[:, :n_real]
+            jnp.asarray(sin, self.dtype)))
+        emb = self._zero_tail(emb, n_real) if b else emb[:, :n_real]
         tags, extra = np.ones(n_real, np.int64), None
     if os.environ.get("DT_EMB_NOISE"):
       # Diagnosis only: multiply the text embedding by (1 + eps * N(0,1)) to
@@ -592,6 +597,14 @@ class Server:
       print(f"  [server] DiT parked on host {self._park_s:.1f}s, moved back "
             f"{time.perf_counter() - t_back:.1f}s (to make room for the ref2va text program)", flush=True)
     return emb, tags, extra
+
+  def _zero_tail(self, emb, n_real):
+    """Text rows past ``n_real`` set to zero (as the bucket padding below would), keeping the
+    bucket length: slicing to the real length and padding back ran per-length eager programs,
+    compiled anew for every prompt length (15 small compiles, ~0.8 s a new ref2va prompt)."""
+    jnp = self.jnp
+    keep = jnp.asarray((np.arange(emb.shape[1]) < n_real)[None, :, None])
+    return jnp.where(keep, emb, jnp.zeros((), emb.dtype))
 
   def _pad_ref_rows(self, position_ids, token_tags, video_idx, seq, n_ref):
     """`--ref-pad-buckets`: reference rows padded to `--ref-row-bucket`. The
@@ -854,34 +867,37 @@ class Server:
           latent_height=latent_h, latent_width=latent_w,
           num_audio_latents=audio_latent_num_frames(num_frames), patch_size=(1, 2, 2),
           audio_channels=MINIMAX_H3_AUDIO_CHANNELS, audio_tag=2, video_tag=0)
-    position_ids = jnp.asarray(np.asarray(layout[0])).astype(jnp.float32)
-    token_tags = jnp.asarray(np.asarray(layout[1])).astype(jnp.int32)
-    video_idx, audio_idx, text_idx = (jnp.asarray(np.asarray(x)).astype(jnp.int32)
-                                      for x in layout[2:5])
+    # Built and padded on the host, then one transfer each: eager device ops here have
+    # length-dependent shapes and compiled anew for every prompt length.
+    position_ids = np.asarray(layout[0]).astype(np.float32)
+    token_tags = np.asarray(layout[1]).astype(np.int32)
+    video_idx, audio_idx, text_idx = (np.asarray(x).astype(np.int32) for x in layout[2:5])
     seq = int(position_ids.shape[0])
     # Text bucketing: padded text rows go at the end of the packed sequence and
     # attention masks to the real length, so output is unchanged while prompts
     # in the same bucket share a shape and a compilation.
-    n_txt = int(emb.shape[1])   # not `T`: that is the timing dict
+    n_txt = int(len(text_tags))   # not `T`: that is the timing dict
     bucket = a.text_bucket_ref if (n_ref and a.ref_pad_buckets) else a.text_bucket
     Tb = -(-n_txt // bucket) * bucket if bucket else n_txt
     extra = Tb - n_txt
     seq_len_arg, text_len_arg = None, None
     if bucket:
       if extra:
-        fill = jnp.zeros((1, extra, emb.shape[2]), emb.dtype)
         if os.environ.get("DT_PAD_ROW_FILL") == "randn":
           # Diagnosis only: if the pad rows are truly masked, their content
           # cannot reach the real rows and the output must be bit-identical.
-          fill = (3.0 * self.jax.random.normal(self.jax.random.PRNGKey(7), fill.shape)).astype(emb.dtype)
+          fill = (3.0 * self.jax.random.normal(self.jax.random.PRNGKey(7), (1, extra, emb.shape[2]))
+                  ).astype(emb.dtype)
+          emb = jnp.concatenate([emb[:, :n_txt], fill], axis=1)
           print(f"  [pad-fill] {extra} text pad rows filled with randn*3", flush=True)
-        emb = jnp.concatenate([emb, fill], axis=1)
-        position_ids = jnp.concatenate(
-            [position_ids, jnp.repeat(position_ids[-1:], extra, axis=0)])
-        token_tags = jnp.concatenate([token_tags, jnp.ones((extra,), jnp.int32)])
-        text_idx = jnp.concatenate(
-            [text_idx, jnp.arange(seq, seq + extra, dtype=jnp.int32)])
+        elif emb.shape[1] != Tb:  # not already padded (zeroed) to the bucket by the text stage
+          emb = jnp.concatenate([emb[:, :n_txt], jnp.zeros((1, extra, emb.shape[2]), emb.dtype)], axis=1)
+        position_ids = np.concatenate([position_ids, np.repeat(position_ids[-1:], extra, axis=0)])
+        token_tags = np.concatenate([token_tags, np.ones((extra,), np.int32)])
+        text_idx = np.concatenate([text_idx, np.arange(seq, seq + extra, dtype=np.int32)])
       seq_len_arg, text_len_arg = jnp.int32(seq), jnp.int32(n_txt)
+    position_ids, token_tags, video_idx, audio_idx, text_idx = (
+        jnp.asarray(x) for x in (position_ids, token_tags, video_idx, audio_idx, text_idx))
     seq_real, seq = seq, seq + extra
     n_ref_real = n_ref
     position_ids, token_tags, video_idx, seq, n_ref = self._pad_ref_rows(
