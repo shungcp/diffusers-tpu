@@ -520,7 +520,8 @@ class Server:
           if resident:
             self._vis_dev = vis
         t_prep = time.perf_counter()
-        pres = r2v.presentation(self.snapshot, prompt, reference_image)
+        pres = r2v.presentation(self.snapshot, prompt, reference_image,
+                                vision_cache=self._ref_entry(reference_image))
         pos3 = r2v.text_positions(self.snapshot, pres["ids"], pres["grid_thw"],
                                   pres["mm_token_type_ids"])
         t_prep = time.perf_counter() - t_prep
@@ -731,6 +732,34 @@ class Server:
     return r2v._finish_condition(moments, self.vae_cfg["latents_mean"],
                                  self.vae_cfg["latents_std"])
 
+  def _reference(self, ref_path):
+    """The resized reference, cached by (path, mtime, size, aspect buckets) with the
+    image-only work derived from it (image processor output, VAE condition): a repeated
+    reference skips ~0.3-0.4 s of host resize / processing and the 0.5 s encode.
+    DT_SERVER_REF_CACHE=0 disables; the last 4 references are kept."""
+    from . import jax_ref2va as r2v
+    buckets = self.a.ref_aspect_buckets
+    if os.environ.get("DT_SERVER_REF_CACHE", "1") == "0":
+      return r2v.load_reference(ref_path, aspect_buckets=r2v.parse_aspect_buckets(buckets))
+    st = os.stat(ref_path)
+    key = (os.path.abspath(ref_path), st.st_mtime_ns, st.st_size, buckets)
+    cache = self.__dict__.setdefault("_ref_cache", {})
+    if key not in cache:
+      image = r2v.load_reference(ref_path, aspect_buckets=r2v.parse_aspect_buckets(buckets))
+      while len(cache) >= 4:
+        cache.pop(next(iter(cache)))
+      cache[key] = {"image": image}
+    else:
+      cache[key] = cache.pop(key)  # most recently used last
+    return cache[key]["image"]
+
+  def _ref_entry(self, image):
+    """The cache entry holding this (cached) reference image, or None."""
+    for ent in self.__dict__.get("_ref_cache", {}).values():
+      if ent["image"] is image:
+        return ent
+    return None
+
   def _encode_reference(self, image):
     if self.a.ref_pad_buckets and self.a.enc_tile_bucket:
       return self._encode_reference_tiles(image)
@@ -783,9 +812,7 @@ class Server:
 
     # Text (+ vision)
     t = time.perf_counter()
-    image = (r2v.load_reference(ref_path,
-                                aspect_buckets=r2v.parse_aspect_buckets(a.ref_aspect_buckets))
-             if ref_path else None)
+    image = self._reference(ref_path) if ref_path else None
     # DT_SERVER_TEXT_PROFILE=<dir>: profile the text stage of the 2nd request
     # (the 1st includes compilation).
     _tp = os.environ.get("DT_SERVER_TEXT_PROFILE")
@@ -847,7 +874,13 @@ class Server:
     if image is not None:
       if enc_th is not None:
         enc_th.join()
-      cond = self._encode_reference(image)
+      ent = self._ref_entry(image)
+      if ent is not None and "cond" in ent:
+        cond = ent["cond"]
+      else:
+        cond = self._encode_reference(image)
+        if ent is not None:
+          ent["cond"] = cond
       if self.pika is not None:
         # Pika's anchor noise: seed + 7919, frame-major [B, F, C, H, W].
         c_ = cond.shape

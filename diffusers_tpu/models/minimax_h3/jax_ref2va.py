@@ -129,7 +129,7 @@ def _rope_shim(snapshot):
   return shim
 
 
-def presentation(snapshot, prompt, image):
+def presentation(snapshot, prompt, image, vision_cache=None):
   """Tokens, tags, vision tower inputs, and mRoPE inputs.
 
   Calls two `MiniMaxH3Ref2VATextEncoderStep` methods directly:
@@ -146,8 +146,15 @@ def presentation(snapshot, prompt, image):
   tokenizer, processor = _tok_proc(snapshot)
   refs = [MiniMaxH3ImageReference(image=image)]
   step = MiniMaxH3Ref2VATextEncoderStep.__new__(MiniMaxH3Ref2VATextEncoderStep)
-  vision, img_counts, vid_counts, vid_ts = step._gather_vision_features(
-      processor, refs, 24.0)
+  # The image processor's output depends on the image only: `vision_cache` (a dict the
+  # caller keeps per reference) skips it for a repeated reference.
+  if vision_cache is not None and "vision" in vision_cache:
+    vision, img_counts, vid_counts, vid_ts = vision_cache["vision"]
+  else:
+    vision, img_counts, vid_counts, vid_ts = step._gather_vision_features(
+        processor, refs, 24.0)
+    if vision_cache is not None:
+      vision_cache["vision"] = (vision, img_counts, vid_counts, vid_ts)
   ids, tags = MiniMaxH3Ref2VATextEncoderStep._build_presentation(
       tokenizer, prompt, refs, img_counts, vid_counts, vid_ts,
       text_tag=TEXT_TAG, video_tag=VIDEO_TAG)
