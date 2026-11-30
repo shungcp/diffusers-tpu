@@ -999,6 +999,9 @@ def make_torchax_preview_step_fn(
   _step_fn.core_fn = core_fn
 
   if sparse_window > 0:
+    from .jax_preview_dit import resolve_magi2_sparse_blocks
+
+    _, bkv_cond, _ = resolve_magi2_sparse_blocks(s_cond)
     tbl_cond = build_magi2_sparse_kv_table(s_cond, n_vid, rpf, sparse_window)
     tbl_uncond = build_magi2_sparse_kv_table(s_uncond, n_vid, rpf, sparse_window)
     core_sp_full = core_fn.bind_sample_lens(seg_lens, sparse_kv_tables=(tbl_cond, tbl_uncond))
@@ -1007,7 +1010,7 @@ def make_torchax_preview_step_fn(
     _step_fn.sparse_step_with_delta_fn = _make_full_step(core_sp_full, return_delta=True)
     _step_fn.sparse_cond_step_fn = _make_cond_step(core_sp_cond)
     kept = sum(len(r) for r in tbl_cond)
-    tot = len(tbl_cond) * (-(-s_cond // min(1024, s_cond)))
+    tot = len(tbl_cond) * (-(-s_cond // bkv_cond))
     _step_fn.sparse_density = kept / max(1, tot)
   else:
     _step_fn.sparse_step_fn = None

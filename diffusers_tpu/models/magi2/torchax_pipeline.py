@@ -22,6 +22,8 @@ def main(argv: list[str] | None = None) -> None:
   raw = list(sys.argv[1:] if argv is None else argv)
   if "--preview-backend" not in raw:
     raw = ["--preview-backend", "torchax", *raw]
+  if "--refiner-backend" not in raw:
+    raw = ["--refiner-backend", "torchax", *raw]
   from .jax_pipeline import main as jax_pipeline_main
 
   jax_pipeline_main(raw)

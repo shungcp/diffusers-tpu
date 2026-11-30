@@ -213,13 +213,23 @@ class CompiledMagi2PreviewTT:
       rank_str = os.environ.get("RANK", "0")
       world_str = os.environ.get("WORLD_SIZE", "1")
       first_moe = getattr(self.model.layers[2], "mlp", None) if len(self.model.layers) > 2 else None
+      first_attn = getattr(self.model.layers[2], "attention", None) if len(self.model.layers) > 2 else None
       model_fp8 = bool(getattr(first_moe, "fp8_moe", False))
       model_pret = (
           first_moe is not None
           and not isinstance(getattr(first_moe, "split_linear", None), torch.nn.Linear)
       )
+      attn_pret = bool(
+          first_attn is not None
+          and getattr(getattr(first_attn, "linear_qkv", None), "_pretransposed", False)
+      )
+      sparse_blocks: tuple[int, int, int] | None = None
+      if self.sparse_spec is not None and self.sample_lens:
+        from ..models.magi2.jax_preview_dit import resolve_magi2_sparse_blocks
+
+        sparse_blocks = resolve_magi2_sparse_blocks(self.sample_lens[0])
       salt = (
-          "v2_async_ep",
+          "v3_async_ep_pret_sp",
           prog_tag,
           self.sample_lens,
           self.aot_group,
@@ -228,11 +238,13 @@ class CompiledMagi2PreviewTT:
           os.environ.get("DT_MAGI2_AG_CAP_FACTOR", ""),
           model_fp8,
           model_pret,
+          attn_pret,
           bool(getattr(self.hooks, "ulysses_s2h_qkv_async", None) is not None),
           bool(getattr(self.hooks, "ep_all_gather_async", None) is not None),
           int(getattr(self.hooks, "ep_head_group", 1)),
           bool(getattr(self.hooks, "ep_pack_idx_probs", True)),
           self.sparse_spec,
+          sparse_blocks,
       )
       h = hashlib.sha1(repr(salt).encode("utf-8")).hexdigest()[:16]
       os.makedirs(persist_dir, exist_ok=True)
@@ -1210,34 +1222,45 @@ def main(argv: list[str] | None = None) -> None:
         else:
           pad_cond_emb = torch.empty((0, cfg.stream_hidden_size), device=device, dtype=torch.bfloat16)
 
-    def _make_time_local(raw_t: float, tk_loc: torch.Tensor) -> torch.Tensor:
-      emb_noisy = sinusoidal_embedding_1d_torch(torch.tensor(raw_t, device=device, dtype=torch.float32), dim=cfg.time_channel_dim)
-      emb_clean = sinusoidal_embedding_1d_torch(torch.tensor(0.0, device=device, dtype=torch.float32), dim=cfg.time_channel_dim)
-      emb_zero = torch.zeros((cfg.time_channel_dim,), device=device, dtype=torch.float32)
-      return torch.where(
-          (tk_loc == 2).unsqueeze(-1),
-          emb_noisy.unsqueeze(0),
-          torch.where((tk_loc == 1).unsqueeze(-1), emb_clean.unsqueeze(0), emb_zero.unsqueeze(0)),
-      )
+    emb_clean = sinusoidal_embedding_1d_torch(
+        torch.tensor(0.0, device=device, dtype=torch.float32), dim=cfg.time_channel_dim
+    ).unsqueeze(0)
+    emb_zero = torch.zeros((1, cfg.time_channel_dim), device=device, dtype=torch.float32)
+    tk_mask_noisy_full = (time_kind_local == 2).unsqueeze(-1)
+    tk_base_full = torch.where((time_kind_local == 1).unsqueeze(-1), emb_clean, emb_zero)
+    if cond_runner is not None or sp_cond_runner is not None:
+      tk_mask_noisy_cond = (time_kind_local_c == 2).unsqueeze(-1)
+      tk_base_cond = torch.where((time_kind_local_c == 1).unsqueeze(-1), emb_clean, emb_zero)
+    else:
+      tk_mask_noisy_cond = None
+      tk_base_cond = None
+
+    def _make_time_local(
+        raw_t: float, tk_mask_noisy: torch.Tensor, tk_base: torch.Tensor
+    ) -> torch.Tensor:
+      emb_noisy = sinusoidal_embedding_1d_torch(
+          torch.tensor(raw_t, device=device, dtype=torch.float32), dim=cfg.time_channel_dim
+      ).unsqueeze(0)
+      return torch.where(tk_mask_noisy, emb_noisy, tk_base)
 
     def _run_step(
-        latent_v_cpu: np.ndarray,
-        latent_a_cpu: np.ndarray,
+        latent_v_tpu: torch.Tensor,
+        latent_a_tpu: torch.Tensor,
         raw_t: float,
         *,
         return_delta: bool = False,
         use_sparse: bool = False,
     ):
       with torch.no_grad():
-        v_flat = np.transpose(latent_v_cpu[0], (1, 2, 3, 0)).reshape(n_vid, cfg.video_in_channels)
-        v_emb = _fp32_linear(model.pre_adapter.video_embedder, torch.from_numpy(np.ascontiguousarray(v_flat)).to(device)).to(torch.bfloat16)
-        a_emb = _fp32_linear(model.pre_adapter.audio_embedder, torch.from_numpy(np.ascontiguousarray(latent_a_cpu[0])).to(device)).to(torch.bfloat16)
+        v_flat = latent_v_tpu[0].permute(1, 2, 3, 0).reshape(n_vid, cfg.video_in_channels)
+        v_emb = _fp32_linear(model.pre_adapter.video_embedder, v_flat).to(torch.bfloat16)
+        a_emb = _fp32_linear(model.pre_adapter.audio_embedder, latent_a_tpu[0]).to(torch.bfloat16)
 
         parts = [v_emb, a_emb, txt_cond_emb, v_emb, a_emb, txt_uncond_emb]
         if pad_sz > 0:
           parts.append(pad_emb)
         x_emb_local = torch.cat(parts, dim=0)[lo:hi].clone()
-        time_local = _make_time_local(raw_t, time_kind_local)
+        time_local = _make_time_local(raw_t, tk_mask_noisy_full, tk_base_full)
 
         active_r = sp_runner if (use_sparse and sp_runner is not None) else runner
         out_local = active_r.forward_embedded_local(
@@ -1258,32 +1281,33 @@ def main(argv: list[str] | None = None) -> None:
 
         dv = (cond_v - uncond_v).float()
         da = (cond_a - uncond_a).float()
-        v_cfg = (uncond_v.float() + args.video_cfg * dv).cpu().numpy()
-        a_cfg = (uncond_a.float() + args.audio_cfg * da).cpu().numpy()
+        v_cfg = uncond_v.float() + float(args.video_cfg) * dv
+        a_cfg = uncond_a.float() + float(args.audio_cfg) * da
         if return_delta:
-          return v_cfg, a_cfg, dv.cpu().numpy(), da.cpu().numpy()
+          return v_cfg, a_cfg, dv, da
         return v_cfg, a_cfg
 
     def _run_cond_step(
-        latent_v_cpu: np.ndarray,
-        latent_a_cpu: np.ndarray,
+        latent_v_tpu: torch.Tensor,
+        latent_a_tpu: torch.Tensor,
         raw_t: float,
         decay_val: float,
-        cached_dv_cpu: np.ndarray,
-        cached_da_cpu: np.ndarray,
+        cached_dv_tpu: torch.Tensor,
+        cached_da_tpu: torch.Tensor,
         *,
         use_sparse: bool = False,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
       with torch.no_grad():
-        v_flat = np.transpose(latent_v_cpu[0], (1, 2, 3, 0)).reshape(n_vid, cfg.video_in_channels)
-        v_emb = _fp32_linear(model.pre_adapter.video_embedder, torch.from_numpy(np.ascontiguousarray(v_flat)).to(device)).to(torch.bfloat16)
-        a_emb = _fp32_linear(model.pre_adapter.audio_embedder, torch.from_numpy(np.ascontiguousarray(latent_a_cpu[0])).to(device)).to(torch.bfloat16)
+        v_flat = latent_v_tpu[0].permute(1, 2, 3, 0).reshape(n_vid, cfg.video_in_channels)
+        v_emb = _fp32_linear(model.pre_adapter.video_embedder, v_flat).to(torch.bfloat16)
+        a_emb = _fp32_linear(model.pre_adapter.audio_embedder, latent_a_tpu[0]).to(torch.bfloat16)
 
         parts = [v_emb, a_emb, txt_cond_emb]
         if pad_cond_len > 0:
           parts.append(pad_cond_emb)
         x_emb_local = torch.cat(parts, dim=0)[lo_c:hi_c].clone()
-        time_local_c = _make_time_local(raw_t, time_kind_local_c)
+        assert tk_mask_noisy_cond is not None and tk_base_cond is not None
+        time_local_c = _make_time_local(raw_t, tk_mask_noisy_cond, tk_base_cond)
 
         active_cr = sp_cond_runner if (use_sparse and sp_cond_runner is not None) else cond_runner
         assert active_cr is not None
@@ -1298,35 +1322,42 @@ def main(argv: list[str] | None = None) -> None:
         else:
           out_all = out_local
 
-        cond_v = out_all[0:n_vid, : cfg.video_in_channels].reshape(vid_t, lat_h, lat_w, cfg.video_in_channels).permute(3, 0, 1, 2).unsqueeze(0).float().cpu().numpy()
-        cond_a = out_all[n_vid : n_vid + aud_t, : cfg.audio_in_channels].unsqueeze(0).float().cpu().numpy()
-        v_cfg = cond_v + (args.video_cfg - 1.0) * decay_val * cached_dv_cpu
-        a_cfg = cond_a + (args.audio_cfg - 1.0) * decay_val * cached_da_cpu
+        cond_v = out_all[0:n_vid, : cfg.video_in_channels].reshape(vid_t, lat_h, lat_w, cfg.video_in_channels).permute(3, 0, 1, 2).unsqueeze(0).float()
+        cond_a = out_all[n_vid : n_vid + aud_t, : cfg.audio_in_channels].unsqueeze(0).float()
+        v_cfg = cond_v + (float(args.video_cfg) - 1.0) * float(decay_val) * cached_dv_tpu
+        a_cfg = cond_a + (float(args.audio_cfg) - 1.0) * float(decay_val) * cached_da_tpu
         return v_cfg, a_cfg
+
+    init_v_tpu = torch.from_numpy(np.ascontiguousarray(init_v)).to(device=device, dtype=torch.float32)
+    init_a_tpu = torch.from_numpy(np.ascontiguousarray(init_a)).to(device=device, dtype=torch.float32)
 
     if args.mode == "bench":
       bench_sparse = use_sparse_attn
       say(f"[torchtpu_magi2] Running {args.warmup} warmup step(s) (includes AOT compile, sparse={bench_sparse}) ...")
       t_w = time.perf_counter()
-      v_out, a_out = _run_step(init_v, init_a, 0.999, use_sparse=bench_sparse)
+      v_out_t, a_out_t = _run_step(init_v_tpu, init_a_tpu, 0.999, use_sparse=bench_sparse)
       _sync()
       t_compile = time.perf_counter() - t_w
+      v_out = v_out_t.cpu().numpy()
+      a_out = a_out_t.cpu().numpy()
       say(
           f"[torchtpu_magi2] Warmup/compile done in {t_compile:.2f}s | "
           f"v_out std={float(v_out.std()):.4f} a_out std={float(a_out.std()):.4f}"
       )
       for _ in range(max(0, args.warmup - 1)):
-        v_out, a_out = _run_step(init_v, init_a, 0.999, use_sparse=bench_sparse)
+        v_out_t, a_out_t = _run_step(init_v_tpu, init_a_tpu, 0.999, use_sparse=bench_sparse)
         _sync()
 
       ts: list[float] = []
       for it in range(args.bench_iters):
         ts0 = time.perf_counter()
-        v_out, a_out = _run_step(init_v, init_a, 0.999, use_sparse=bench_sparse)
+        v_out_t, a_out_t = _run_step(init_v_tpu, init_a_tpu, 0.999, use_sparse=bench_sparse)
         _sync()
         dt_s = time.perf_counter() - ts0
         ts.append(dt_s)
         say(f"  [iter {it}] {dt_s:.3f} s/step")
+      v_out = v_out_t.cpu().numpy()
+      a_out = a_out_t.cpu().numpy()
       med = float(np.median(ts))
       say(
           f"[torchtpu_magi2] SUMMARY res={args.resolution} fp8={args.fp8} sparse_w={args.sparse_window}: "
@@ -1369,30 +1400,57 @@ def main(argv: list[str] | None = None) -> None:
       v_sched.set_timesteps(args.steps, shift=args.shift)
       a_sched.set_timesteps(args.steps, shift=args.shift)
 
-      lat_v = init_v.copy()
-      lat_a = init_a.copy()
+      lat_v = init_v_tpu.clone()
+      lat_a = init_a_tpu.clone()
       n_steps_tot = len(v_sched.timesteps)
       cache_start = int(round(n_steps_tot * cache_warmup_frac))
       cache_end = n_steps_tot - int(round(n_steps_tot * cache_tail_frac))
       cfg_skip_step = int(round(n_steps_tot * cfg_skip_after))
       max_consec_skip = max(0, int(args.step_cache_max_skip))
 
-      def _vel_rel_np(v_cur: np.ndarray, v_prev: np.ndarray, a_cur: np.ndarray, a_prev: np.ndarray) -> tuple[float, float]:
-        rv = float(np.sum(np.abs(v_cur - v_prev)) / max(float(np.sum(np.abs(v_cur))), 1e-6))
-        ra = float(np.sum(np.abs(a_cur - a_prev)) / max(float(np.sum(np.abs(a_cur))), 1e-6))
-        return rv, ra
+      def _vel_rel_tpu(
+          v_cur: torch.Tensor,
+          v_prev: torch.Tensor,
+          a_cur: torch.Tensor,
+          a_prev: torch.Tensor,
+      ) -> tuple[float, float]:
+        with torch.no_grad():
+          rv = (v_cur - v_prev).abs().sum() / v_cur.abs().sum().clamp(min=1e-6)
+          ra = (a_cur - a_prev).abs().sum() / a_cur.abs().sum().clamp(min=1e-6)
+          vals = torch.stack([rv, ra]).cpu().tolist()
+        return float(vals[0]), float(vals[1])
 
-      # Warmup compile step (dense full)
+      # Warmup/load ALL active AOT runners before t_den so .bin loads are never billed to denoise.
       t_w = time.perf_counter()
-      _run_step(lat_v, lat_a, 0.999)
+      need_dense_full = (not use_sparse_attn) or (sparse_dense_steps > 0)
+      need_sparse_full = use_sparse_attn and (sp_runner is not None) and (sparse_dense_steps < (cfg_skip_step if use_cfg_skip else n_steps_tot))
+      need_dense_cond = use_cfg_skip and (cond_runner is not None) and ((not use_sparse_attn) or (cfg_skip_step < sparse_dense_steps))
+      need_sparse_cond = use_cfg_skip and use_sparse_attn and (sp_cond_runner is not None) and (n_steps_tot > max(cfg_skip_step, sparse_dense_steps))
+      if need_dense_full:
+        _run_step(lat_v, lat_a, 0.999, return_delta=use_cfg_skip, use_sparse=False)
+      if need_sparse_full:
+        _run_step(lat_v, lat_a, 0.999, return_delta=use_cfg_skip, use_sparse=True)
+      if need_dense_cond or need_sparse_cond:
+        z_dv = torch.zeros_like(lat_v)
+        z_da = torch.zeros_like(lat_a)
+        if need_dense_cond:
+          _run_cond_step(lat_v, lat_a, 0.999, 1.0, z_dv, z_da, use_sparse=False)
+        if need_sparse_cond:
+          _run_cond_step(lat_v, lat_a, 0.999, 1.0, z_dv, z_da, use_sparse=True)
+        del z_dv, z_da
       _sync()
       t_compile = time.perf_counter() - t_w
-      say(f"[torchtpu_magi2] Denoise compile done in {t_compile:.2f}s. Running {n_steps_tot} steps ...")
+      say(
+          f"[torchtpu_magi2] Denoise compile/load done in {t_compile:.2f}s "
+          f"(warmed: dense_full={need_dense_full}, sparse_full={need_sparse_full}, "
+          f"dense_cond={need_dense_cond}, sparse_cond={need_sparse_cond}). "
+          f"Running {n_steps_tot} steps ..."
+      )
 
-      prev_v_cfg: np.ndarray | None = None
-      prev_a_cfg: np.ndarray | None = None
-      cached_dv: np.ndarray | None = None
-      cached_da: np.ndarray | None = None
+      prev_v_cfg: torch.Tensor | None = None
+      prev_a_cfg: torch.Tensor | None = None
+      cached_dv: torch.Tensor | None = None
+      cached_da: torch.Tensor | None = None
       accum_rel_err = 0.0
       last_rel_rate = 1.0
       consec_skips = 0
@@ -1414,6 +1472,7 @@ def main(argv: list[str] | None = None) -> None:
             and (accum_rel_err + last_rel_rate) < cache_thresh
         )
         if can_cache:
+          assert prev_v_cfg is not None and prev_a_cfg is not None
           v_cfg, a_cfg = prev_v_cfg, prev_a_cfg
           accum_rel_err += last_rel_rate
           consec_skips += 1
@@ -1427,7 +1486,7 @@ def main(argv: list[str] | None = None) -> None:
           )
           n_cond_only += 1
           if use_step_cache and prev_v_cfg is not None and prev_a_cfg is not None:
-            rv_f, ra_f = _vel_rel_np(v_cfg, prev_v_cfg, a_cfg, prev_a_cfg)
+            rv_f, ra_f = _vel_rel_tpu(v_cfg, prev_v_cfg, a_cfg, prev_a_cfg)
             last_rel_rate = max(rv_f, 0.7 * ra_f) / float(consec_skips + 1)
           accum_rel_err = 0.0
           consec_skips = 0
@@ -1439,7 +1498,7 @@ def main(argv: list[str] | None = None) -> None:
           )
           n_full_cfg += 1
           if use_step_cache and prev_v_cfg is not None and prev_a_cfg is not None:
-            rv_f, ra_f = _vel_rel_np(v_cfg, prev_v_cfg, a_cfg, prev_a_cfg)
+            rv_f, ra_f = _vel_rel_tpu(v_cfg, prev_v_cfg, a_cfg, prev_a_cfg)
             last_rel_rate = max(rv_f, 0.7 * ra_f) / float(consec_skips + 1)
           accum_rel_err = 0.0
           consec_skips = 0
@@ -1450,36 +1509,40 @@ def main(argv: list[str] | None = None) -> None:
           n_full_cfg += 1
           if use_step_cache:
             if prev_v_cfg is not None and prev_a_cfg is not None:
-              rv_f, ra_f = _vel_rel_np(v_cfg, prev_v_cfg, a_cfg, prev_a_cfg)
+              rv_f, ra_f = _vel_rel_tpu(v_cfg, prev_v_cfg, a_cfg, prev_a_cfg)
               last_rel_rate = max(rv_f, 0.7 * ra_f) / float(consec_skips + 1)
             accum_rel_err = 0.0
             consec_skips = 0
             prev_v_cfg, prev_a_cfg = v_cfg, a_cfg
           tag_s = "full_sp" if step_is_sparse else "full"
 
-        lat_v = np.asarray(v_sched.step(v_cfg, t_int, lat_v, return_dict=False)[0], dtype=np.float32)
-        lat_a = np.asarray(a_sched.step(a_cfg, t_int, lat_a, return_dict=False)[0], dtype=np.float32)
+        with torch.no_grad():
+          lat_v = v_sched.step(v_cfg, t_int, lat_v, return_dict=False)[0]
+          lat_a = a_sched.step(a_cfg, t_int, lat_a, return_dict=False)[0]
         dt_s = time.perf_counter() - ts0
         step_times.append(dt_s)
         if si < 3 or (si + 1) % 10 == 0 or si == n_steps_tot - 1:
           say(f"  step {si + 1:3d}/{n_steps_tot} [{tag_s:7s}] t={raw_t:.3f} ({dt_s:.3f}s)")
 
+      _sync()
       total_den = time.perf_counter() - t_den
+      lat_v_np = np.asarray(lat_v.cpu().numpy(), dtype=np.float32)
+      lat_a_np = np.asarray(lat_a.cpu().numpy(), dtype=np.float32)
       say(
           f"[torchtpu_magi2] Stage 1 Denoise finished: {n_steps_tot} steps in {total_den:.2f}s "
           f"(eff={total_den / max(1, n_steps_tot):.3f} s/step; full={n_full_cfg}, cond={n_cond_only}, cached={n_cached}) | "
-          f"video std={float(lat_v.std()):.4f} audio std={float(lat_a.std()):.4f}"
+          f"video std={float(lat_v_np.std()):.4f} audio std={float(lat_a_np.std()):.4f}"
       )
-      stage1_video_np = lat_v
-      stage1_audio_np = lat_a
+      stage1_video_np = lat_v_np
+      stage1_audio_np = lat_a_np
       if rank == 0:
         out_dir = Path(args.out)
         out_dir.mkdir(parents=True, exist_ok=True)
         lat_path = out_dir / f"{args.tag}_stage1_latents.npz"
         np.savez(
             lat_path,
-            video_latent=lat_v,
-            audio_latent=lat_a,
+            video_latent=lat_v_np,
+            audio_latent=lat_a_np,
             resolution=np.array(args.resolution),
             seed=np.array(args.seed, dtype=np.int64),
         )

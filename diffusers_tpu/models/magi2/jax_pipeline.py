@@ -351,6 +351,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
       help="Stage 1 Preview DiT execution backend ('jax' native NNX or 'torchax' PyTorch-on-JAX).",
   )
   ap.add_argument(
+      "--refiner-backend",
+      default="jax",
+      choices=("jax", "torchax"),
+      help="Stage 2 1080p Refiner DiT execution backend ('jax' native NNX or 'torchax' PyTorch-on-JAX).",
+  )
+  ap.add_argument(
       "--moe-mode",
       default="auto",
       choices=("auto", "ag", "ep", "ref"),
@@ -1146,6 +1152,9 @@ def _make_preview_step_fn(
   _step_fn.core_fn = core_fn
 
   if sparse_window > 0 and hasattr(core_fn, "bind_sample_lens"):
+    from .jax_preview_dit import resolve_magi2_sparse_blocks
+
+    _, bkv_cond, _ = resolve_magi2_sparse_blocks(s_cond)
     tbl_cond = build_magi2_sparse_kv_table(s_cond, n_vid, rpf, sparse_window)
     tbl_uncond = build_magi2_sparse_kv_table(s_uncond, n_vid, rpf, sparse_window)
     core_sp_full = core_fn.bind_sample_lens(seg_lens, sparse_kv_tables=(tbl_cond, tbl_uncond))
@@ -1154,7 +1163,7 @@ def _make_preview_step_fn(
     _step_fn.sparse_step_with_delta_fn = _make_full_step(core_sp_full, return_delta=True)
     _step_fn.sparse_cond_step_fn = _make_cond_step(core_sp_cond)
     kept = sum(len(r) for r in tbl_cond)
-    tot = len(tbl_cond) * (-(-s_cond // min(1024, s_cond)))
+    tot = len(tbl_cond) * (-(-s_cond // bkv_cond))
     _step_fn.sparse_density = kept / max(1, tot)
   else:
     _step_fn.sparse_step_fn = None
@@ -2389,12 +2398,21 @@ def main(argv: Sequence[str] | None = None) -> None:
       )
     from .jax_refiner_dit import (
         build_refiner_attention_layout,
-        load_refiner,
-        make_jitted_cfg_forward as make_refiner_cfg_jitted_forward,
-        make_jitted_forward as make_refiner_jitted_forward,
         pack_refiner_inputs_np,
         unpack_refiner_video_jax,
     )
+    if args.refiner_backend == "torchax":
+      from .torchax_refiner_dit import (
+          load_torchax_refiner as load_refiner,
+          make_torchax_refiner_cfg_jitted_forward as make_refiner_cfg_jitted_forward,
+          make_torchax_refiner_jitted_forward as make_refiner_jitted_forward,
+      )
+    else:
+      from .jax_refiner_dit import (
+          load_refiner,
+          make_jitted_cfg_forward as make_refiner_cfg_jitted_forward,
+          make_jitted_forward as make_refiner_jitted_forward,
+      )
 
     target_thw = (refiner_lat_t, refiner_lat_h, refiner_lat_w)
     print(
@@ -2438,7 +2456,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ref_cp_axis = "cp" if use_cfg_parallel else "tp"
 
     print(
-        f"[magi2] Stage 2: Loading 6.72B Refiner DiT from {refiner_dir} "
+        f"[magi2] Stage 2: Loading 6.72B Refiner DiT ({args.refiner_backend}) from {refiner_dir} "
         f"(sharding={args.refiner_sharding}, "
         f"{f'DP=2xCP={ref_cp} CFG-parallel' if use_cfg_parallel else f'CP={ref_cp}'}, "
         f"attn={ref_attn_impl or 'auto'}) ...",
@@ -2670,6 +2688,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Explicitly free 6.72B Refiner DiT before Stage 3 VAEs!
     _free_device_arrays(
         refiner_model,
+        getattr(refiner_model, "__dict__", None),
         refiner_state,
         latent_ref,
         *ref_aux_arrays,

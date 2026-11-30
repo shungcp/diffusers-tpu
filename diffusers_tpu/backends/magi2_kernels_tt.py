@@ -163,14 +163,25 @@ def get_sparse_splash_sink_op(
     rows_per_frame: int,
     window: int,
     *,
-    block_q: int = 1024,
-    block_kv: int = 1024,
+    block_q: int | None = None,
+    block_kv: int | None = None,
+    block_kv_compute: int | None = None,
     anchor_first_frame: bool = True,
 ):
   """Register and return ``pallas::magi2_sparse_splash_sink_...`` with exact Attention Sink."""
-  bq = min(int(block_q), int(seq_len))
-  bkv = min(int(block_kv), int(seq_len))
-  bkv_c = min(512, bkv)
+  from ..kernels import sparse_splash as _sparse_splash
+  from ..models.magi2.jax_preview_dit import (
+      apply_residual_attention_sink,
+      build_magi2_sparse_kv_table,
+      resolve_magi2_sparse_blocks,
+  )
+
+  bq, bkv, bkv_c = resolve_magi2_sparse_blocks(
+      int(seq_len),
+      block_q=block_q,
+      block_kv=block_kv,
+      block_kv_compute=block_kv_compute,
+  )
   key = (
       "sparse_splash_sink",
       int(seq_len),
@@ -179,16 +190,11 @@ def get_sparse_splash_sink_op(
       int(window),
       bq,
       bkv,
+      bkv_c,
       bool(anchor_first_frame),
   )
   if key in _REG:
     return _REG[key]
-
-  from ..kernels import sparse_splash as _sparse_splash
-  from ..models.magi2.jax_preview_dit import (
-      apply_residual_attention_sink,
-      build_magi2_sparse_kv_table,
-  )
 
   kv_table = build_magi2_sparse_kv_table(
       int(seq_len),
@@ -228,7 +234,7 @@ def get_sparse_splash_sink_op(
   aff = 1 if anchor_first_frame else 0
   op_name = (
       f"pallas::magi2_sparse_splash_sink_s{int(seq_len)}_v{int(n_vid)}"
-      f"_r{int(rows_per_frame)}_w{int(window)}_a{aff}_q{bq}_kv{bkv}"
+      f"_r{int(rows_per_frame)}_w{int(window)}_a{aff}_q{bq}_kv{bkv}_kvc{bkv_c}"
   )
   op = torch.tpu.pallas.jax_op(op_name, fn)
 

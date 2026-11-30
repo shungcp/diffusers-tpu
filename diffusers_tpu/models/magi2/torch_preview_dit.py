@@ -340,6 +340,16 @@ class GroupedLinearTorch(nn.Module):
           torch.empty((num_modality, in_features, out_features), dtype=dtype),
           requires_grad=False,
       )
+    self._pretransposed: bool = False
+
+  def pretranspose_in_place(self) -> bool:
+    """Convert ``num_modality == 1`` weight from ``(out, in)`` to ``(in, out)`` once."""
+    if self.num_modality != 1 or self._pretransposed:
+      return False
+    wt = self.weight.detach().transpose(0, 1).contiguous()
+    self.weight = nn.Parameter(wt, requires_grad=False)
+    self._pretransposed = True
+    return True
 
   def forward(
       self,
@@ -349,6 +359,8 @@ class GroupedLinearTorch(nn.Module):
       hooks: Magi2TpuHooks | None = None,
   ) -> torch.Tensor:
     if self.num_modality == 1:
+      if self._pretransposed:
+        return torch.matmul(x, self.weight)
       return F.linear(x, self.weight)
     h = hooks if hooks is not None else get_tpu_hooks()
     if h.grouped_linear is not None and group_sizes is not None:
@@ -886,9 +898,15 @@ class _PreTransposedLinearTorch(nn.Module):
 
 
 def pretranspose_magi2_dense_linears(model: nn.Module) -> int:
-  """In-place replace no-bias MoE ``nn.Linear`` layers with ``(in, out)`` ``_PreTransposedLinearTorch``."""
+  """In-place pre-transpose no-bias dense linears (MoE + m=1 Attention) to ``(in, out)``."""
   n = 0
   for layer in getattr(model, "layers", ()):
+    attn = getattr(layer, "attention", None)
+    if attn is not None:
+      for attr in ("linear_qkv", "linear_g", "linear_proj"):
+        mod = getattr(attn, attr, None)
+        if isinstance(mod, GroupedLinearTorch) and mod.pretranspose_in_place():
+          n += 1
     mlp = getattr(layer, "mlp", None)
     if mlp is None:
       continue

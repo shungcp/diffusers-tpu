@@ -70,6 +70,10 @@ def _is_jax_array(x: Any) -> bool:
   return jax is not None and isinstance(x, jax.Array)
 
 
+def _is_torch_tensor(x: Any) -> bool:
+  return hasattr(x, "detach") and hasattr(x, "device") and type(x).__module__.startswith("torch")
+
+
 def _require_jax(fn_name: str) -> None:
   if jax is None or jnp is None:
     raise ImportError(f"{fn_name} requires JAX to be installed.")
@@ -1221,6 +1225,16 @@ class FlowUniPCMultistepScheduler:
     self._begin_index = None
 
   def _threshold_sample(self, sample: Any) -> Any:
+    if _is_torch_tensor(sample):
+      import torch
+
+      dtype = sample.dtype
+      batch_size = sample.shape[0]
+      flat = sample.to(torch.float32).reshape(batch_size, -1)
+      s = torch.quantile(flat.abs(), float(self.dynamic_thresholding_ratio), dim=1)
+      s = torch.clamp(s, 1.0, float(self.sample_max_value)).unsqueeze(1)
+      flat = torch.clamp(flat, -s, s) / s
+      return flat.reshape(sample.shape).to(dtype)
     xp = jnp if _is_jax_array(sample) else np
     dtype = sample.dtype
     batch_size = sample.shape[0]
@@ -1259,15 +1273,22 @@ class FlowUniPCMultistepScheduler:
           f"Unsupported prediction_type={self.prediction_type!r}; expected 'flow_prediction'."
       )
 
+    is_pt = _is_torch_tensor(sample)
+    s_t = float(sigma_t) if is_pt else sigma_t
     if self.predict_x0:
-      x0_pred = sample - sigma_t * model_output
+      x0_pred = sample - s_t * model_output
       if self.thresholding:
         x0_pred = self._threshold_sample(x0_pred)
       return x0_pred
 
-    epsilon = sample - np.float32(np.float32(1.0) - sigma_t) * model_output
+    one_minus_s = (
+        float(np.float32(np.float32(1.0) - sigma_t))
+        if is_pt
+        else np.float32(np.float32(1.0) - sigma_t)
+    )
+    epsilon = sample - one_minus_s * model_output
     if self.thresholding:
-      x0_pred = self._threshold_sample(sample - sigma_t * model_output)
+      x0_pred = self._threshold_sample(sample - s_t * model_output)
       epsilon = model_output + x0_pred
     return epsilon
 
@@ -1295,6 +1316,7 @@ class FlowUniPCMultistepScheduler:
     m0 = self.model_outputs[-1]
     x = sample
     x_dtype = x.dtype
+    is_pt = _is_torch_tensor(x)
 
     alpha_t, sigma_t = self._sigma_to_alpha_sigma_t(self.sigmas[self._step_index + 1])
     alpha_s0, sigma_s0 = self._sigma_to_alpha_sigma_t(self.sigmas[self._step_index])
@@ -1313,7 +1335,7 @@ class FlowUniPCMultistepScheduler:
         lambda_si = np.float32(np.log(alpha_si) - np.log(sigma_si))
         rk = np.float32((lambda_si - lambda_s0) / h)
         rks_list.append(rk)
-        d1s.append((mi - m0) / rk)
+        d1s.append((mi - m0) / (float(rk) if is_pt else rk))
 
       rks_list.append(np.float32(1.0))
       rks = np.array(rks_list, dtype=np.float32)
@@ -1341,31 +1363,39 @@ class FlowUniPCMultistepScheduler:
       R = np.stack(R_rows, axis=0).astype(np.float32)
       b = np.array(b_vals, dtype=np.float32)
 
-    xp = jnp if _is_jax_array(x) else np
     if len(d1s) > 0:
       if order == 2:
         rhos_p = np.array([0.5], dtype=np.float32)
       else:
         rhos_p = np.linalg.solve(R[:-1, :-1], b[:-1]).astype(np.float32)
-      pred_res = xp.asarray(rhos_p[0], dtype=x_dtype) * d1s[0]
-      for k in range(1, len(d1s)):
-        pred_res = pred_res + xp.asarray(rhos_p[k], dtype=x_dtype) * d1s[k]
+      if is_pt:
+        pred_res = float(rhos_p[0]) * d1s[0]
+        for k in range(1, len(d1s)):
+          pred_res = pred_res + float(rhos_p[k]) * d1s[k]
+      else:
+        xp = jnp if _is_jax_array(x) else np
+        pred_res = xp.asarray(rhos_p[0], dtype=x_dtype) * d1s[0]
+        for k in range(1, len(d1s)):
+          pred_res = pred_res + xp.asarray(rhos_p[k], dtype=x_dtype) * d1s[k]
     else:
       pred_res = None
 
     if self.predict_x0:
-      x_t_ = np.float32(sigma_t / sigma_s0) * x - np.float32(alpha_t * h_phi_1) * m0
-      if pred_res is not None:
-        x_t = x_t_ - np.float32(alpha_t * B_h) * pred_res
-      else:
-        x_t = x_t_
+      c_x = np.float32(sigma_t / sigma_s0)
+      c_m = np.float32(alpha_t * h_phi_1)
+      c_r = np.float32(alpha_t * B_h)
     else:
-      x_t_ = np.float32(alpha_t / alpha_s0) * x - np.float32(sigma_t * h_phi_1) * m0
-      if pred_res is not None:
-        x_t = x_t_ - np.float32(sigma_t * B_h) * pred_res
-      else:
-        x_t = x_t_
+      c_x = np.float32(alpha_t / alpha_s0)
+      c_m = np.float32(sigma_t * h_phi_1)
+      c_r = np.float32(sigma_t * B_h)
 
+    if is_pt:
+      x_t_ = float(c_x) * x - float(c_m) * m0
+      x_t = x_t_ - float(c_r) * pred_res if pred_res is not None else x_t_
+      return x_t.to(x_dtype)
+
+    x_t_ = c_x * x - c_m * m0
+    x_t = x_t_ - c_r * pred_res if pred_res is not None else x_t_
     return x_t.astype(x_dtype)
 
   def multistep_uni_c_bh_update(
@@ -1393,6 +1423,7 @@ class FlowUniPCMultistepScheduler:
     m0 = self.model_outputs[-1]
     x = last_sample
     x_dtype = x.dtype
+    is_pt = _is_torch_tensor(x)
     model_t = this_model_output
 
     alpha_t, sigma_t = self._sigma_to_alpha_sigma_t(self.sigmas[self._step_index])
@@ -1412,7 +1443,7 @@ class FlowUniPCMultistepScheduler:
         lambda_si = np.float32(np.log(alpha_si) - np.log(sigma_si))
         rk = np.float32((lambda_si - lambda_s0) / h)
         rks_list.append(rk)
-        d1s.append((mi - m0) / rk)
+        d1s.append((mi - m0) / (float(rk) if is_pt else rk))
 
       rks_list.append(np.float32(1.0))
       rks = np.array(rks_list, dtype=np.float32)
@@ -1445,23 +1476,41 @@ class FlowUniPCMultistepScheduler:
     else:
       rhos_c = np.linalg.solve(R, b).astype(np.float32)
 
-    xp = jnp if _is_jax_array(x) else np
     d1_t = model_t - m0
-    if len(d1s) > 0:
-      corr_res = xp.asarray(rhos_c[0], dtype=x_dtype) * d1s[0]
-      for k in range(1, len(d1s)):
-        corr_res = corr_res + xp.asarray(rhos_c[k], dtype=x_dtype) * d1s[k]
-      corr_term = corr_res + xp.asarray(rhos_c[-1], dtype=x_dtype) * d1_t
+    if is_pt:
+      if len(d1s) > 0:
+        corr_res = float(rhos_c[0]) * d1s[0]
+        for k in range(1, len(d1s)):
+          corr_res = corr_res + float(rhos_c[k]) * d1s[k]
+        corr_term = corr_res + float(rhos_c[-1]) * d1_t
+      else:
+        corr_term = float(rhos_c[-1]) * d1_t
     else:
-      corr_term = xp.asarray(rhos_c[-1], dtype=x_dtype) * d1_t
+      xp = jnp if _is_jax_array(x) else np
+      if len(d1s) > 0:
+        corr_res = xp.asarray(rhos_c[0], dtype=x_dtype) * d1s[0]
+        for k in range(1, len(d1s)):
+          corr_res = corr_res + xp.asarray(rhos_c[k], dtype=x_dtype) * d1s[k]
+        corr_term = corr_res + xp.asarray(rhos_c[-1], dtype=x_dtype) * d1_t
+      else:
+        corr_term = xp.asarray(rhos_c[-1], dtype=x_dtype) * d1_t
 
     if self.predict_x0:
-      x_t_ = np.float32(sigma_t / sigma_s0) * x - np.float32(alpha_t * h_phi_1) * m0
-      x_t = x_t_ - np.float32(alpha_t * B_h) * corr_term
+      c_x = np.float32(sigma_t / sigma_s0)
+      c_m = np.float32(alpha_t * h_phi_1)
+      c_r = np.float32(alpha_t * B_h)
     else:
-      x_t_ = np.float32(alpha_t / alpha_s0) * x - np.float32(sigma_t * h_phi_1) * m0
-      x_t = x_t_ - np.float32(sigma_t * B_h) * corr_term
+      c_x = np.float32(alpha_t / alpha_s0)
+      c_m = np.float32(sigma_t * h_phi_1)
+      c_r = np.float32(sigma_t * B_h)
 
+    if is_pt:
+      x_t_ = float(c_x) * x - float(c_m) * m0
+      x_t = x_t_ - float(c_r) * corr_term
+      return x_t.to(x_dtype)
+
+    x_t_ = c_x * x - c_m * m0
+    x_t = x_t_ - c_r * corr_term
     return x_t.astype(x_dtype)
 
   def index_for_timestep(
@@ -1562,7 +1611,12 @@ class FlowUniPCMultistepScheduler:
 
     sigma = self.sigmas[step_indices].reshape((-1,) + (1,) * (original_samples.ndim - 1))
     alpha_t = np.float32(1.0) - sigma
-    if _is_jax_array(original_samples):
+    if _is_torch_tensor(original_samples):
+      import torch
+
+      alpha_t = torch.as_tensor(alpha_t, device=original_samples.device, dtype=original_samples.dtype)
+      sigma = torch.as_tensor(sigma, device=original_samples.device, dtype=original_samples.dtype)
+    elif _is_jax_array(original_samples):
       alpha_t = jnp.asarray(alpha_t, dtype=original_samples.dtype)
       sigma = jnp.asarray(sigma, dtype=original_samples.dtype)
     else:

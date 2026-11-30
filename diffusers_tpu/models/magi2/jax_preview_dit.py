@@ -182,14 +182,68 @@ def apply_residual_attention_sink(
   return (o_unnorm * alpha) / (l * alpha + sink_w)
 
 
+def resolve_magi2_sparse_blocks(
+    seq_len: int,
+    *,
+    block_q: int | None = None,
+    block_kv: int | None = None,
+    block_kv_compute: int | None = None,
+) -> tuple[int, int, int]:
+  """Resolve ``(block_q, block_kv, block_kv_compute)`` for MAGI-2 sparse Splash+Sink.
+
+  On TPU ``v7x`` (64 MiB VMEM), ``2048x2048x2048`` aligns with 540p latent frame
+  boundaries (``rows_per_frame=2040``) and eliminates the 1024x1024x512 VMEM/DMA
+  underutilization where 45.6%-sparse attention previously tied 100%-dense Splash
+  (measured 2.431 s/step vs 2.449 s/step for bkvc=1024 and 2.778 s/step for 1024x1024x512).
+  On TPU ``v6e`` (32 MiB VMEM), keeps ``1024x1024x512`` intact.
+
+  Override with ``DT_MAGI2_SPARSE_BQ``, ``DT_MAGI2_SPARSE_BKV``, ``DT_MAGI2_SPARSE_BKVC``.
+  """
+  env_bq = os.environ.get("DT_MAGI2_SPARSE_BQ", "").strip()
+  env_bkv = os.environ.get("DT_MAGI2_SPARSE_BKV", "").strip()
+  env_bkvc = os.environ.get("DT_MAGI2_SPARSE_BKVC", "").strip()
+
+  is_v7x = False
+  topo = os.environ.get("TORCH_TPU_TOPOLOGY", "").strip()
+  accel = os.environ.get("TPU_ACCELERATOR_TYPE", "").strip().lower()
+  if topo:
+    # v7x dual-core topologies are 4D (e.g. "2,2,1,2"); v6e single-core are 3D ("2,4,1").
+    is_v7x = topo.count(",") == 3
+  elif accel:
+    is_v7x = "7" in accel
+  elif _block_sizes is not None:
+    try:
+      is_v7x = int(_block_sizes.detect_spec().vmem_bytes) >= 64 * 2**20
+    except Exception:
+      is_v7x = False
+
+  def_bq = 2048 if is_v7x else 1024
+  def_bkv = 2048 if is_v7x else 1024
+  def_bkvc = 2048 if is_v7x else 512
+
+  bq_raw = int(block_q) if block_q is not None else (int(env_bq) if env_bq else def_bq)
+  bkv_raw = int(block_kv) if block_kv is not None else (int(env_bkv) if env_bkv else def_bkv)
+  bkvc_raw = (
+      int(block_kv_compute)
+      if block_kv_compute is not None
+      else (int(env_bkvc) if env_bkvc else def_bkvc)
+  )
+
+  s = max(1, int(seq_len))
+  bq = min(bq_raw, s)
+  bkv = min(bkv_raw, s)
+  bkvc = min(bkvc_raw, bkv)
+  return bq, bkv, bkvc
+
+
 def build_magi2_sparse_kv_table(
     seq_len: int,
     n_vid: int,
     rows_per_frame: int,
     window: int,
     *,
-    block_q: int = 1024,
-    block_kv: int = 1024,
+    block_q: int | None = None,
+    block_kv: int | None = None,
     anchor_first_frame: bool = True,
 ) -> list[list[int]]:
   """Build a per-Q-block sorted KV block table for one MAGI-2 packed segment.
@@ -203,8 +257,9 @@ def build_magi2_sparse_kv_table(
   if within ``±window`` latent frames (plus optional frame-0 anchor for global
   temporal/I2V consistency).
   """
-  bq = min(int(block_q), int(seq_len))
-  bkv = min(int(block_kv), int(seq_len))
+  bq, bkv, _ = resolve_magi2_sparse_blocks(
+      int(seq_len), block_q=block_q, block_kv=block_kv
+  )
   num_q = -(-int(seq_len) // bq)
   num_kv = -(-int(seq_len) // bkv)
   reach = int(window) * int(rows_per_frame)
@@ -237,8 +292,9 @@ def _sdpa_with_sink_single_segment(
     *,
     use_splash: bool,
     kv_table: list[list[int]] | None = None,
-    sparse_block_q: int = 1024,
-    sparse_block_kv: int = 1024,
+    sparse_block_q: int | None = None,
+    sparse_block_kv: int | None = None,
+    sparse_block_kv_compute: int | None = None,
 ) -> Any:
   """Single-sample bidirectional SDPA + optional Attention Sink & block-sparsity.
 
@@ -266,9 +322,12 @@ def _sdpa_with_sink_single_segment(
     if hq % hkv != 0:
       raise ValueError(f"num_heads_q={hq} must be divisible by num_heads_kv={hkv}")
     if kv_table is not None and _sparse_splash is not None:
-      bq = min(int(sparse_block_q), seq_len)
-      bkv = min(int(sparse_block_kv), seq_len)
-      bkvc = min(512, bkv)
+      bq, bkv, bkvc = resolve_magi2_sparse_blocks(
+          seq_len,
+          block_q=sparse_block_q,
+          block_kv=sparse_block_kv,
+          block_kv_compute=sparse_block_kv_compute,
+      )
       # IMPORTANT: Do NOT subtract mean(k) and keep use_fixed_m=False for sink.
       o_unnorm, m, l = _sparse_splash.residual_attention(
           q_seg.astype(jnp.bfloat16),
