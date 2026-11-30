@@ -128,6 +128,8 @@ def _flash_attention_kernel(
     dynamic_kv: bool = False,
     kv_mask_all: bool = False,
     unroll: bool | None = None,
+    pv_fp8: bool = False,
+    pv_recenter: float = fixed_m_bound.FIXED_M_RECENTER_E5M2,
 ) -> None:
   """Hybrid fixed-m / online-softmax flash attention over one (h, i) tile.
 
@@ -143,10 +145,14 @@ def _flash_attention_kernel(
   onto the fixed-m fast path (``m`` = integral CS bound, no reduce_max /
   alpha-rescale); outliers keep online softmax. Under ``emit_residuals`` a
   fixed head's ``m`` is an upper BOUND not the rowmax, so the merge must be
-  m-invariant (LSE space). Matmuls: bf16 x bf16, f32 accumulate.
+  m-invariant (LSE space). Matmuls: bf16 x bf16 (or fp8 when ``qk_fp8`` /
+  ``pv_fp8`` are set), f32 accumulate.
   """
   float32 = jnp.float32
   unroll = UNROLL if unroll is None else unroll
+  recenter = pv_recenter if pv_fp8 else fixed_m_bound.FIXED_M_RECENTER
+  c_online = fixed_m_bound.FIXED_M_RECENTER_E5M2 if pv_fp8 else 0.0
+  v_scale_row = 3 if dynamic_kv else 2
   # Pallas passes inputs then outputs positionally. The first three
   # "outputs" are the cross-j (m, l, o) scratch, declared as outputs with
   # constant index maps so they persist across the j sweep; the rest are
@@ -182,10 +188,14 @@ def _flash_attention_kernel(
         # eligibility gate already bounds it inside the no-flush window
         # (see FIXED_M_SAFE_BOUND), and m is a common scale that
         # cancels in o/l. Stored as (m - C) so the hot loop stays
-        # exp2(qk - m).
-        m_scratch_ref[...] = jnp.full_like(
-            m_scratch_ref, mk_ref[0, h] - fixed_m_bound.FIXED_M_RECENTER
+        # exp2(qk - m), or (m + c_online - recenter) for pv_fp8 so the
+        # online last-block transition aligns scales identically.
+        m_init = (
+            mk_ref[0, h] + (c_online - recenter)
+            if pv_fp8
+            else mk_ref[0, h] - fixed_m_bound.FIXED_M_RECENTER
         )
+        m_scratch_ref[...] = jnp.full_like(m_scratch_ref, m_init)
 
       @pl.when(jnp.logical_not(is_fixed))
       def init_online():
@@ -205,10 +215,10 @@ def _flash_attention_kernel(
     ``mask_value``, so a padded sequence attends exactly like the
     unpadded one.
     """
-    q = q_ref[...]  # (bq, head_dim) bf16
-    k_chunk = k_ref[slice_k, :]  # (bkv_compute, head_dim) bf16
-    v_chunk = v_ref[slice_k, :]  # (bkv_compute, head_dim_v) bf16
-    # QK matmul: bf16 x bf16 -> f32 accumulate, (bkv_compute, bq).
+    q = q_ref[...]  # (bq, head_dim) bf16 or e4m3
+    k_chunk = k_ref[slice_k, :]  # (bkv_compute, head_dim) bf16 or e4m3
+    v_chunk = v_ref[slice_k, :]  # (bkv_compute, head_dim_v) bf16 or e4m3
+    # QK matmul: bf16/e4m3 -> f32 accumulate, (bkv_compute, bq).
     qk = lax.dot_general(
         k_chunk, q, NT_DIM_NUMBERS, preferred_element_type=float32
     )
@@ -221,8 +231,8 @@ def _flash_attention_kernel(
       # rescale — plain accumulate at scale 2^-m. Read it from scalar
       # prefetch, not m_scratch: the scratch tile is (NUM_SUBLANES, bq)
       # f32 and only row 0 carries information.
-      s_curr = _exp2(qk - (mk_ref[0, h] - fixed_m_bound.FIXED_M_RECENTER))
-      s_cast = s_curr.astype(jnp.bfloat16)
+      s_curr = _exp2(qk - (mk_ref[0, h] - recenter))
+      s_cast = s_curr.astype(jnp.float8_e5m2 if pv_fp8 else jnp.bfloat16)
       # l comes from an f32 VPU reduce, not the textbook "append a ones
       # row to V and read l out of the PV matmul": s never leaves VREGs,
       # so the reduce is register work rather than a pass over the tile,
@@ -242,9 +252,13 @@ def _flash_attention_kernel(
     m_prev, l_prev = m_scratch_ref[...], l_scratch_ref[...]
     m_curr = qk.max(axis=0)[None, :]
     m_next = jnp.maximum(m_prev, m_curr)
-    s_curr = _exp2(qk - m_next[0:1])
-    # bf16 explicitly: the q ref may be e4m3, but PV stays bf16.
-    s_cast = s_curr.astype(jnp.bfloat16)
+    s_curr = (
+        _exp2(qk - (m_next[0:1] - c_online))
+        if pv_fp8
+        else _exp2(qk - m_next[0:1])
+    )
+    # Explicit cast: E5M2 P x E4M3 V when pv_fp8, else BF16 PV.
+    s_cast = s_curr.astype(jnp.float8_e5m2 if pv_fp8 else jnp.bfloat16)
     l_curr = s_curr.sum(axis=0, keepdims=True)
     alpha = jnp.exp2(m_prev - m_next)
     o_curr = lax.dot_general(
@@ -352,8 +366,12 @@ def _flash_attention_kernel(
     if emit_residuals:
       # Emit unnormalized o and running (m, l); caller slices m/l row 0.
       o_out_ref, m_out_ref, l_out_ref = out_refs
-      o_out_ref[...] = o_scratch_ref[...]
-      m_out_ref[...] = m_scratch_ref[...]
+      if pv_fp8:
+        o_out_ref[...] = o_scratch_ref[...] * mk_ref[v_scale_row, h]
+        m_out_ref[...] = m_scratch_ref[...] - c_online
+      else:
+        o_out_ref[...] = o_scratch_ref[...]
+        m_out_ref[...] = m_scratch_ref[...]
       l_out_ref[...] = l_scratch_ref[...]
     else:
       # Normalize by l. The scratch tile is (NUM_SUBLANES, bq) and the
@@ -362,7 +380,8 @@ def _flash_attention_kernel(
       # 0.11; a concatenate of the same copies is what it lowered to.
       (o_ref,) = out_refs
       l = l_scratch_ref[...]
-      l_inv = jnp.concatenate([1.0 / l] * head_dim_v_repeats, axis=0)
+      num = mk_ref[v_scale_row, h] if pv_fp8 else 1.0
+      l_inv = jnp.concatenate([num / l] * head_dim_v_repeats, axis=0)
       o_ref[...] = (o_scratch_ref[...] * l_inv).astype(o_ref.dtype)
 
 
@@ -380,6 +399,8 @@ def _splash_attention_forward(
     use_fixed_m: bool = False,
     emit_residuals: bool = False,
     qk_fp8: bool = False,
+    pv_fp8: bool = False,
+    pv_recenter: float = fixed_m_bound.FIXED_M_RECENTER_E5M2,
     unroll: bool | None = None,
 ):
   """Runs the fused splash kernel over ``(heads, seq, dim)`` q/k/v.
@@ -498,6 +519,8 @@ def _splash_attention_forward(
           dynamic_kv=dynamic_kv,
           kv_mask_all=kv_mask_all,
           unroll=unroll,
+          pv_fp8=pv_fp8,
+          pv_recenter=pv_recenter,
       ),
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=1,
@@ -565,6 +588,7 @@ def attention(
     block_kv_compute: int,
     use_fixed_m: bool = False,
     qk_fp8: bool = False,
+    pv_fp8: bool = False,
     kv_len: jax.Array | None = None,
     kv_mask_all: bool = False,
     unroll: bool | None = None,
@@ -588,6 +612,7 @@ def attention(
       ``fixed_m_bound.FIXED_M_SAFE_BOUND`` over this call's Q and K, whose
       no-flush guarantee presumes the caller k-smoothed ``key``.
     qk_fp8: E4M3 Q/K into the QK dot.
+    pv_fp8: E5M2 P x E4M3 V into the PV dot (per-head scaled E4M3 V).
     kv_mask_all: With ``kv_len``, mask every KV block in one body rather
       than branching to a masked body where the padding starts; much
       faster when the padding can start anywhere (see the kernel).
@@ -600,15 +625,25 @@ def attention(
   query = query * scale_factor * fixed_m_bound.LOG2_E
 
   # Per-head fixed-m operands over the local shard. Computed
-  # unconditionally; XLA drops it when unused.
-  mk_arr = fixed_m_bound.fixed_m_operands(
-      query, key, gate=fixed_m_bound.FIXED_M_SAFE_BOUND
+  # unconditionally; XLA drops it when unused. For pv_fp8, the exact CS
+  # gate is tightened to FIXED_M_SAFE_BOUND_E5M2 (29.0) so E5M2 P neither
+  # overflows 57344 nor flushes below 2^-14; heads above 29.0 fall back
+  # cleanly to exact online softmax.
+  pv_recenter = fixed_m_bound.FIXED_M_RECENTER_E5M2
+  gate = (
+      fixed_m_bound.FIXED_M_SAFE_BOUND_E5M2
+      if pv_fp8
+      else fixed_m_bound.FIXED_M_SAFE_BOUND
   )
+  mk_arr = fixed_m_bound.fixed_m_operands(query, key, gate=gate)
   if kv_len is not None:
     # Row 2 of the scalar-prefetch operand carries the runtime kv length
     # (float32 holds every length below 2^24 exactly).
     mk_arr = jnp.concatenate(
         [mk_arr, jnp.full((1, mk_arr.shape[1]), kv_len, mk_arr.dtype)], axis=0)
+  if pv_fp8:
+    value, v_scale_q = fp8_cast.quantize_v_per_head(value, query.shape[1])
+    mk_arr = jnp.concatenate([mk_arr, v_scale_q[None, :]], axis=0)
 
   def _kernel_3d(q_3d, k_3d, v_3d):
     # vmap strips the batch axis: q_3d is (heads, seq, dim), shape[1]=seq.
@@ -617,9 +652,9 @@ def attention(
     bsizes = _local_blocks(
         q_orig_len, kv_orig_len, block_q, block_kv, block_kv_compute
     )
-    # Q cast back to bf16 for the 2x MXU path (K/V already bf16; kernel
-    # accumulates f32). mk_arr is closed over, so it stays unmapped
-    # under the vmap — matching the kernel's (2, heads) prefetch operand.
+    # Q cast back to bf16 for the 2x MXU path (K/V already bf16 or e4m3;
+    # kernel accumulates f32). mk_arr is closed over, so it stays unmapped
+    # under the vmap — matching the kernel's prefetch operand.
     out = _splash_attention_forward(
         q_3d.astype(jnp.bfloat16),
         k_3d,
@@ -630,6 +665,8 @@ def attention(
         kv_seq_len=kv_orig_len,
         use_fixed_m=use_fixed_m,
         qk_fp8=qk_fp8,
+        pv_fp8=pv_fp8,
+        pv_recenter=pv_recenter,
         dynamic_kv=kv_len is not None,
         kv_mask_all=kv_mask_all,
         unroll=unroll,
@@ -664,6 +701,7 @@ def residual_attention(
     block_kv_compute: int,
     use_fixed_m: bool = False,
     qk_fp8: bool = False,
+    pv_fp8: bool = False,
     mk: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   """Device-local residual attention over one KV shard for ring merge.
@@ -681,6 +719,7 @@ def residual_attention(
       returned ``m`` is the CS upper bound, not the rowmax, so callers
       must merge in LSE space (``lse = m + log2(l)`` is m-invariant).
     qk_fp8: E4M3 Q/K into the QK dot.
+    pv_fp8: E5M2 P x E4M3 V into the PV dot (per-head scaled E4M3 V).
     mk: The ``(2, heads)`` prefetch operand, required with
       ``use_fixed_m``: a CALIBRATED operand that arrives as a graph input
       (``fixed_m_bound.static_fixed_m_operands``) or the per-step runtime
@@ -699,11 +738,14 @@ def residual_attention(
   scale_factor = 1.0 / math.sqrt(query.shape[-1]) if scale is None else scale
 
   if not use_fixed_m:
-    mk_arr = jnp.zeros((2, 1), jnp.float32)  # unused placeholder
+    mk_arr = jnp.zeros((2, query.shape[1] if pv_fp8 else 1), jnp.float32)
   elif mk is None:
     raise ValueError("use_fixed_m needs the (2, heads) operand mk.")
   else:
     mk_arr = mk
+  if pv_fp8:
+    value, v_scale_q = fp8_cast.quantize_v_per_head(value, query.shape[1])
+    mk_arr = jnp.concatenate([mk_arr, v_scale_q[None, :]], axis=0)
 
   def _kernel_3d(q_3d, k_3d, v_3d):
     q_orig_len = q_3d.shape[1]
@@ -723,6 +765,7 @@ def residual_attention(
         use_fixed_m=use_fixed_m,
         emit_residuals=True,
         qk_fp8=qk_fp8,
+        pv_fp8=pv_fp8,
     )
     # o_un (h, dim, seq) -> (h, seq, dim); m, l (h, NUM_SUBLANES, seq) -> row 0.
     o_un = jnp.swapaxes(o_un, 1, 2)[:, :q_orig_len, :]

@@ -37,3 +37,32 @@ def quantize_saturating(x: "jnp.ndarray") -> "jnp.ndarray":
   return jnp.clip(x.astype(jnp.float32), -e4m3.E4M3_MAX, e4m3.E4M3_MAX).astype(
       jnp.float8_e4m3fn
   )
+
+
+def quantize_v_per_head(
+    value: "jnp.ndarray", num_q_heads: int
+) -> "tuple[jnp.ndarray, jnp.ndarray]":
+  """Per-KV-head dynamic absmax E4M3 quantization for attention values.
+
+  Computed outside ``jax.vmap`` over batch so the ``(num_q_heads,)`` scale
+  vector stays unmapped in the Pallas scalar-prefetch operand.
+
+  Args:
+    value: ``(B, num_kv_heads, seq_kv, head_dim_v)`` real-dtype array.
+    num_q_heads: Query head count (for GQA scale broadcast).
+
+  Returns:
+    ``(v_e4m3, v_scale_q)`` where ``v_e4m3`` is ``float8_e4m3fn`` with
+    ``value``'s shape and ``v_scale_q`` is ``(num_q_heads,)`` float32.
+  """
+  v32 = value.astype(jnp.float32)
+  v_scale = jnp.maximum(
+      jnp.max(jnp.abs(v32), axis=(0, 2, 3)) / e4m3.E4M3_MAX,
+      e4m3.EPS,
+  )
+  v_q = jnp.clip(
+      v32 / v_scale[None, :, None, None], -e4m3.E4M3_MAX, e4m3.E4M3_MAX
+  ).astype(jnp.float8_e4m3fn)
+  repeats = num_q_heads // value.shape[1]
+  v_scale_q = jnp.repeat(v_scale, repeats) if repeats > 1 else v_scale
+  return v_q, v_scale_q

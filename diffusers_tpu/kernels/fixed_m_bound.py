@@ -53,6 +53,12 @@ FIXED_M_SAFE_BOUND = 213.0
 # that step must survive.
 FIXED_M_RING_SAFE_BOUND = FIXED_M_SAFE_BOUND / 2.0
 
+# E5M2 PV-FP8 fixed-m constants (E5M2 max=57344 ~ 2^15.81, min normal=2^-14).
+# With C=15.0 (2^15=32768 < 57344), exact CS upper bound m guarantees zero
+# overflow, and k-smoothing (rowmax >= 0) keeps peak normal up to m <= 29.0.
+FIXED_M_RECENTER_E5M2 = 15.0
+FIXED_M_SAFE_BOUND_E5M2 = 29.0
+
 
 def max_row_norm_per_head(x: jax.Array, *, seq_axis: int = 2) -> jax.Array:
   """Max L2 row norm per head over the device-local batch.
@@ -112,6 +118,10 @@ def fixed_m_operands(
   """
   qn_max = max_row_norm_per_head(query_scaled, seq_axis=seq_axis)
   mk_h = max_row_norm_per_head(key, seq_axis=seq_axis)
+  q_heads = query_scaled.shape[1 if seq_axis == 2 else 2]
+  kv_heads = key.shape[1 if seq_axis == 2 else 2]
+  if q_heads != kv_heads:
+    mk_h = jnp.repeat(mk_h, q_heads // kv_heads)
   bound = qn_max * mk_h
   # Row 0 is the integral bound the kernel uses as m directly; integral
   # so exp2(m) is exact.

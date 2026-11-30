@@ -187,6 +187,8 @@ def parse_args():
                        "DINO 0.9709 -> 0.9377")
   ap.add_argument("--qk-fp8", action="store_true",
                   help="Cast Q and K to float8_e4m3fn inside Pallas splash attention.")
+  ap.add_argument("--pv-fp8", action="store_true",
+                  help="Use E5M2 P x E4M3 V FP8 PV matmul inside Pallas splash attention.")
   ap.add_argument("--cache-only", action="store_true",
                   help="With DT_WEIGHT_CACHE: build the text tower and DiT caches "
                        "and exit. Runs on the CPU too (JAX_PLATFORMS=cpu), so the "
@@ -914,14 +916,16 @@ def main():
 
     # Attention dominates the step (~69% on the 345-frame t2va layout), so
     # block sizes are configurable rather than hardcoded.
+    _pv_fp8 = args.pv_fp8 or os.environ.get("DT_PV_FP8") == "1"
     local = functools.partial(csa.attention, scale=None,
                               block_q=args.block_q,
                               block_kv=args.block_kv,
                               block_kv_compute=args.block_kv_compute
                               or args.block_kv,
                               use_fixed_m=True,
-                              # lossy: Q/K enter the QK matmul as e4m3.
-                              qk_fp8=args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1")
+                              # lossy: Q/K enter the QK matmul as e4m3; P/V as e5m2/e4m3.
+                              qk_fp8=args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1",
+                              pv_fp8=_pv_fp8)
 
     def sdpa(q, k, v):                                    # noqa: F811
       # The decode runs under `default_matmul_precision("highest")`, which
@@ -977,7 +981,9 @@ def main():
           sparse_splash.attention, scale=None, block_q=args.block_q,
           block_kv=args.block_kv,
           block_kv_compute=args.block_kv_compute or args.block_kv,
-          use_fixed_m=True, qk_fp8=args.qk_fp8, kv_table=_table)
+          use_fixed_m=True,
+          qk_fp8=args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1",
+          pv_fp8=_pv_fp8, kv_table=_table)
 
       def sdpa_sparse(q, k, v):
         # The token refiner also calls `sdpa`, over the text alone; the

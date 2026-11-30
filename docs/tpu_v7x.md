@@ -356,3 +356,23 @@ Verified on `v7x-8` (`jax 0.12.0.1`, `libtpu 0.0.52`, `torch_tpu`) on `OpenMOSS-
   2. **Why `torch_tpu` FP8 Crushes Naive GSPMD FP8 (`2.43` vs `3.31 s` at 1K, `11.83` vs `18.60 s` at 2K)**: For row-parallel `o` and `ffn_down` (`[B, S, 768]` and `[B, S, 2048]` per chip), GSPMD dynamic per-token `max(abs)` across the full hidden dim injects `84` extra `all_reduce(max)` collectives/step, whereas `torch_tpu` quantizes each TP shard locally (zero collective!) and sums BF16 outputs — making `torch_tpu` FP8 `27–36%` faster than JAX FP8 while halving DiT weight HBM. (BF16 remains fastest on 4-way TP 5B weights, so `--lossy` defaults to BF16 + `--qk-fp8 --fixed-m` + TeaCache.)
   3. **FP32 Key-Centering Prevents 2K Late-Step `NaN`**: At `2048×2048` (`seq=16448`), coherent denoised keys at steps `41..49` overflow/drift a BF16 `kh.sum(dim=2)`, causing `fixed_m` Splash to hit `NaN`; accumulating `k_mean` in `float32` (`kh.float().sum(dim=2) / kv_len`) completely eliminates all `NaN`s (`nan=0`) at zero runtime cost.
 
+---
+
+## 14. Pallas `QK+PV` Full FP8 SplashAttention (`pv_fp8`) Roofline & Verification on TPU `v7x-8`
+
+Implemented opt-in `pv_fp8: bool = False` across [`diffusers_tpu/kernels/splash.py`](../diffusers_tpu/kernels/splash.py), [`sparse_splash.py`](../diffusers_tpu/kernels/sparse_splash.py), [`fp8_cast.py`](../diffusers_tpu/kernels/fp8_cast.py) (`quantize_v_per_head`), [`fixed_m_bound.py`](../diffusers_tpu/kernels/fixed_m_bound.py) (`FIXED_M_RECENTER_E5M2 = 15.0`, `FIXED_M_SAFE_BOUND_E5M2 = 29.0`), `ours_splash_tt.py` / `sparse_attn_tt.py` (`DT_OURS_PV_FP8=1`), and `--pv-fp8` flags on `MiniMax-H3` and `MOVA`.
+
+- **Architecture**: Per-KV-head dynamic absmax E4M3 quantization of `V` outside `jax.vmap` (halving V HBM→VMEM DMA bytes, scale appended to the unmapped scalar-prefetch `mk_arr` so `dynamic_kv` row 2 is untouched and GQA broadcasts cleanly), paired with **`E5M2` `P` × `E4M3` `V` → `f32` MXU** (`s_curr = exp2(qk - (m - 15.0))`, zero extra full-tile VPU multiply; `2^15` cancels identically in `o / l` and is subtracted from `m_out` in `residual_attention` LSE merges).
+- **Functional verification on TPU `v7x-8`** (6/6 modes `nan/inf = 0`, `cos = 0.9930–0.9994` vs BF16 reference): mixed `3 fixed-m + 3 online` dense (`cos=0.999285`), pure online dense (`0.999285`), `dynamic_kv=6000` (`0.999252`), block-sparse (`0.999350`), 2-shard LSE `residual_attention` merge (`0.999289`), and GQA `6Q/2KV` (`0.992952`).
+
+| Shape (`B=1, H=6, D=128`, `2048×4096`, `v7x-8` 1 core) | `BF16` `fixed_m` | `QK-FP8` `fixed_m` | **`QK+PV-FP8` `fixed_m` (`CS <= 29`)** | `QK+PV-FP8` `online` (`CS > 29`) | Notes |
+|---|---:|---:|---:|---:|---|
+| **MOVA-720p (`S=65,536`)** | `23.22 ms` (`1.00×`) | `22.29 ms` (`1.04×`) | **`19.22 ms` (`1.21×` vs BF16, `1.16×` vs QK-8)** | `26.81 ms` (`0.87×`) | `nan/inf=0`, `cos=0.9927` |
+| **MiniMax-H3 (`S=103,976`)** | `57.07 ms` (`1.00×`) | `54.38 ms` (`1.05×`) | **`46.52 ms` (`1.23×` vs BF16, `1.17×` vs QK-8)** | `65.83 ms` (`0.87×`) | `nan/inf=0`, `cos=0.9946` |
+
+- **Key `v7x` Roofline & Real-Model Finding (Why `QK-FP8 + BF16 fixed_m` Remains Default on High-Norm Video DiTs)**:
+  1. **Single-pass `fixed_m` unlocks genuine `1.16–1.17×` FP8 PV speedup (`1.21–1.23×` vs BF16)**: Without online `reduce_max`/`alpha` VPU work, BF16 PV MXU is on the critical path, so `E5M2 P × E4M3 V` cuts `22.29 -> 19.22 ms` (`65k`) and `54.38 -> 46.52 ms` (`104k`).
+  2. **Online softmax at `D = 128` is VPU-bound**: Adding `f32 -> e5m2` (`~4 ms` at `104k`) to online softmax makes `QK+PV-FP8 online` (`26.81` / `65.83 ms`) slower than `QK-FP8 fixed_m` (`22.29` / `54.38 ms`).
+  3. **Exact Cauchy-Schwarz gate (`<= 29.0`) is mandatory for zero-NaN safety**: `E5M2` covers `29.0` normal log2 units (`[2^-14, 2^15]`, vs BF16's `213.0`). Sampling-based tighter `m` heuristics fail on real RoPE video diffusion where unsampled collinear cross-frame patches exceed sampled `max(qk)` and overflow `E5M2` (`57344`) to `+Inf -> NaN`. On uncalibrated real checkpoints, `86%` of `MOVA-720p` heads (`CS = 31–498`) and `83%` of `MiniMax-H3` heads (`CS = 49–5658`) exceed `29.0` and safely route to exact online fallback (`MiniMax-H3` Pika `768p 345f` `t2va` exact-CS `--pv-fp8`: **Native JAX `28.1 s`**, **`torch_tpu` `34.3 s`**, both `nan=0`, `audio_nan=0`, crisp 5-frame QA strips passed, vs `24.6 s` / `29.8 s` `QK-FP8` BF16 `fixed_m`). Thus `--pv-fp8` is strictly opt-in (ideal for low-norm `CS <= 29` or offline-calibrated heads and future `D >= 256` models).
+
+

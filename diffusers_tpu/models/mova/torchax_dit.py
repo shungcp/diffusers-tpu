@@ -73,6 +73,7 @@ def make_torchax_dual_blocks_fn(
     *,
     resident: bool = False,
     qk_fp8: bool = False,
+    pv_fp8: bool = False,
     block_kv: int | None = None,
     sparse_kv_table: Any = None,
 ):
@@ -135,6 +136,7 @@ def make_torchax_dual_blocks_fn(
     out = jax_dit._splash_local(
         *(z.transpose(0, 2, 1, 3) for z in (q, k, v)),
         qk_fp8=qk_fp8,
+        pv_fp8=pv_fp8,
         block_kv=block_kv,
         kv_table=sparse_kv_table,
     ).transpose(0, 2, 1, 3)

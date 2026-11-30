@@ -37,6 +37,7 @@ MIN_SEQ = 2048
 # reporting shapes and tracing state. Debug aid to confirm the op is used.
 TRIPWIRE = os.environ.get("DT_OURS_TRIPWIRE") == "1"
 QK_FP8 = os.environ.get("DT_OURS_QK_FP8") == "1"
+PV_FP8 = os.environ.get("DT_OURS_PV_FP8") == "1"
 # Sparse op to use, or None for dense. Set by sparse_attn_tt before each DiT call.
 SPARSE_OP = None
 SPARSE_SEQ: int = 0
@@ -49,7 +50,7 @@ def _op_for(bq: int, bkv: int, fixed_m: bool):
   wrapped in a function with exactly (query, key, value); a functools.partial
   would leave csa.attention's kwarg-only `kv_len` and raise NotImplementedError.
   """
-  key = (bq, bkv, fixed_m, QK_FP8)
+  key = (bq, bkv, fixed_m, QK_FP8, PV_FP8)
   if key in _REGISTERED:
     return _REGISTERED[key]
   import torch
@@ -59,11 +60,12 @@ def _op_for(bq: int, bkv: int, fixed_m: bool):
     return csa.attention(
         query, key, value, scale=None, block_q=bq,
         block_kv=bkv, block_kv_compute=bkv,
-        use_fixed_m=fixed_m, qk_fp8=QK_FP8)
+        use_fixed_m=fixed_m, qk_fp8=QK_FP8, pv_fp8=PV_FP8)
 
   name = (f"pallas::h3_splash_q{bq}_kv{bkv}"
           + ("_fm" if fixed_m else "")
-          + ("_fp8" if QK_FP8 else ""))
+          + ("_fp8" if QK_FP8 else "")
+          + ("_pv8" if PV_FP8 else ""))
   op = torch.tpu.pallas.jax_op(name, fn)
   # Variant with a runtime key length (`text_bucket_tt`): keys at or past
   # `kv_len[0]` are masked inside the kernel, so one compiled program serves
@@ -84,7 +86,7 @@ def _op_for(bq: int, bkv: int, fixed_m: bool):
       return csa.attention(
           query, key, value, scale=None, block_q=bq,
           block_kv=bkv_kv, block_kv_compute=bkv_kv,
-          use_fixed_m=fixed_m, qk_fp8=QK_FP8, kv_len=kv_len[0])
+          use_fixed_m=fixed_m, qk_fp8=QK_FP8, pv_fp8=PV_FP8, kv_len=kv_len[0])
     return torch.tpu.pallas.jax_op(name + f"_kvlen{bkv_kv}", fn_kv)
   op_kv = mk_kv(2048)
   op_kv4 = mk_kv(4096)
@@ -125,8 +127,8 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
 
   try:
     op = _op_for(BQ, BKV, fixed_m)   # the only config used; register before compiling
-    op_kv = _REGISTERED[(BQ, BKV, fixed_m, QK_FP8, "kv")]
-    op_kv4 = _REGISTERED[(BQ, BKV, fixed_m, QK_FP8, "kv4")]
+    op_kv = _REGISTERED[(BQ, BKV, fixed_m, QK_FP8, PV_FP8, "kv")]
+    op_kv4 = _REGISTERED[(BQ, BKV, fixed_m, QK_FP8, PV_FP8, "kv4")]
   except Exception as exc:  # noqa: BLE001
     verbose(f"  [ours] registration failed: {type(exc).__name__}: "
             f"{' '.join(str(exc).split())[:160]}", flush=True)

@@ -222,7 +222,7 @@ class Generator:
 
   def __init__(self, repo=REPO, mesh=None, env=None, height=352, width=640, frames=193,
                video_fps=24.0, vae_chunk=None, seq_parallel=True, resident=None,
-               fp8=False, qk_fp8=False, block_kv=None, sparse_window=0,
+               fp8=False, qk_fp8=False, pv_fp8=False, block_kv=None, sparse_window=0,
                sparse_dense_steps=8, step_cache_thresh=0.0, step_cache_max_skip=2,
                cfg_skip_after=0.0, cfg_skip_refresh=0, dit_backend="jax",
                load_dit=True, load_text=True):
@@ -246,6 +246,7 @@ class Generator:
     self.resident = high_hbm if resident is None else bool(resident)
     self.fp8 = bool(fp8)
     self.qk_fp8 = bool(qk_fp8)
+    self.pv_fp8 = bool(pv_fp8)
     self.block_kv = block_kv
     self.sparse_window = max(0, int(sparse_window))
     self.sparse_dense_steps = max(0, int(sparse_dense_steps))
@@ -346,13 +347,13 @@ class Generator:
           and self.vconf["num_heads"] % mesh.size == 0
       )
       need_vel = self.step_cache_thresh > 0.0
-      attn = jax_dit.make_attention(mesh, qk_fp8=self.qk_fp8, block_kv=self.block_kv)
+      attn = jax_dit.make_attention(mesh, qk_fp8=self.qk_fp8, pv_fp8=self.pv_fp8, block_kv=self.block_kv)
       sp_table = None
       if use_sp:
         blocks_dense = blocks_builder(
             mesh, self.vconf, self.aconf, self.bconf,
             self.experts[0], self.audio, self.bridge,
-            resident=self.resident, qk_fp8=self.qk_fp8, block_kv=self.block_kv,
+            resident=self.resident, qk_fp8=self.qk_fp8, pv_fp8=self.pv_fp8, block_kv=self.block_kv,
         )
         self._step = make_step(self.vconf, self.aconf, self.bconf, video_fps,
                                attention=attn, blocks_fn=blocks_dense, ropes=self._ropes,
@@ -370,7 +371,7 @@ class Generator:
           blocks_sp = blocks_builder(
               mesh, self.vconf, self.aconf, self.bconf,
               self.experts[0], self.audio, self.bridge,
-              resident=self.resident, qk_fp8=self.qk_fp8, block_kv=self.block_kv,
+              resident=self.resident, qk_fp8=self.qk_fp8, pv_fp8=self.pv_fp8, block_kv=self.block_kv,
               sparse_kv_table=sp_table,
           )
           self._sparse_step = make_step(self.vconf, self.aconf, self.bconf, video_fps,
@@ -395,7 +396,7 @@ class Generator:
           blocks_cond = blocks_builder(
               mesh_1x8, self.vconf, self.aconf, self.bconf,
               self.experts[0], self.audio, self.bridge,
-              resident=True, qk_fp8=self.qk_fp8, block_kv=self.block_kv,
+              resident=True, qk_fp8=self.qk_fp8, pv_fp8=self.pv_fp8, block_kv=self.block_kv,
               sparse_kv_table=sp_table,
           )
           self._cond_step = make_cond_step(
@@ -671,6 +672,7 @@ def main():
                  help="Keep whole DiT weights resident on every device (default: auto = True on >=64 GiB v7x, False on v6e)")
   p.add_argument("--fp8", action="store_true", help="On-TPU W8A8 E4M3 FP8 DiT block linears (halves expert HBM)")
   p.add_argument("--qk-fp8", action="store_true", help="E4M3 FP8 QK^T inside video self-attention Pallas kernel")
+  p.add_argument("--pv-fp8", action="store_true", help="E5M2 P x E4M3 V FP8 PV matmul inside video self-attention Pallas kernel")
   p.add_argument("--block-kv", type=int, default=None, help="Override SplashAttention block_kv (e.g. 4096 on v7x)")
   p.add_argument("--sparse-window", type=int, default=0,
                  help="Temporal-window block-sparse video self-attention radius in latent frames (0 disables; e.g. 12)")
@@ -725,7 +727,8 @@ def main():
   gen = Generator(
       args.repo, mesh, height=args.height, width=args.width, frames=args.frames,
       video_fps=args.fps, vae_chunk=args.vae_chunk, seq_parallel=not args.tensor_parallel,
-      resident=args.resident, fp8=args.fp8, qk_fp8=args.qk_fp8, block_kv=args.block_kv,
+      resident=args.resident, fp8=args.fp8, qk_fp8=args.qk_fp8, pv_fp8=args.pv_fp8,
+      block_kv=args.block_kv,
       sparse_window=args.sparse_window, sparse_dense_steps=args.sparse_dense_steps,
       step_cache_thresh=args.step_cache_thresh, step_cache_max_skip=args.step_cache_max_skip,
       cfg_skip_after=args.cfg_skip_after, cfg_skip_refresh=args.cfg_skip_refresh,
@@ -733,7 +736,7 @@ def main():
   )
   print(
       f"load: {time.perf_counter() - t0:.1f}s (backend={gen.dit_backend}, resident={gen.resident}, "
-      f"fp8={gen.fp8}, qk_fp8={gen.qk_fp8}, sparse_w={gen.sparse_window} [{gen.sparse_density:.1%}], "
+      f"fp8={gen.fp8}, qk_fp8={gen.qk_fp8}, pv_fp8={gen.pv_fp8}, sparse_w={gen.sparse_window} [{gen.sparse_density:.1%}], "
       f"cache={gen.step_cache_thresh}, cfg_skip={gen.cfg_skip_after})",
       flush=True,
   )

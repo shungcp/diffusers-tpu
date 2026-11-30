@@ -121,12 +121,13 @@ def _get_or_register_mova_splash(
     head_dim: int,
     *,
     qk_fp8: bool = False,
+    pv_fp8: bool = False,
     block_kv: int | None = None,
     kv_table: list[list[int]] | None = None,
 ):
   sp_tag = f"sp{len(kv_table)}x{sum(len(r) for r in kv_table)}" if kv_table is not None else "dense"
   bq, bkv, bkvc = _resolve_v7_blocks(sq, sk, head_dim, block_kv=block_kv)
-  key = ("mova_splash", tag, int(sq), int(sk), int(heads_local), int(head_dim), bool(qk_fp8), bq, bkv, bkvc, sp_tag)
+  key = ("mova_splash", tag, int(sq), int(sk), int(heads_local), int(head_dim), bool(qk_fp8), bool(pv_fp8), bq, bkv, bkvc, sp_tag)
   if key in _REG:
     return _REG[key]
 
@@ -136,6 +137,7 @@ def _get_or_register_mova_splash(
       (1,), ("_tpu",), abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu")
   )
   _qk_fp8 = bool(qk_fp8)
+  _pv_fp8 = bool(pv_fp8)
   _kv_table = kv_table
 
   def fn(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
@@ -145,14 +147,15 @@ def _get_or_register_mova_splash(
       if _kv_table is not None:
         return sparse_splash.attention(
             q, k, v, scale=None, block_q=bq, block_kv=bkv, block_kv_compute=bkvc,
-            use_fixed_m=True, qk_fp8=_qk_fp8, kv_table=_kv_table,
+            use_fixed_m=True, qk_fp8=_qk_fp8, pv_fp8=_pv_fp8, kv_table=_kv_table,
         )
       return splash.attention(
           q, k, v, scale=None, block_q=bq, block_kv=bkv, block_kv_compute=bkvc,
-          use_fixed_m=True, qk_fp8=_qk_fp8,
+          use_fixed_m=True, qk_fp8=_qk_fp8, pv_fp8=_pv_fp8,
       )
 
-  op_name = f"pallas::mova_{tag}_{sp_tag}_{'fp8' if _qk_fp8 else 'bf16'}_q{sq}_k{sk}_h{heads_local}_bq{bq}_bkv{bkv}"
+  fp_tag = ("fp8" if _qk_fp8 else "bf16") + ("_pv8" if _pv_fp8 else "")
+  op_name = f"pallas::mova_{tag}_{sp_tag}_{fp_tag}_q{sq}_k{sk}_h{heads_local}_bq{bq}_bkv{bkv}"
   op = torch.tpu.pallas.jax_op(op_name, fn)
   _REG[key] = op
   return op
@@ -171,6 +174,7 @@ def build_mova_torchtpu_hooks(
     bvh: int,
     fp8: bool = False,
     qk_fp8: bool = False,
+    pv_fp8: bool = False,
     block_kv: int | None = None,
     sparse_kv_table: list[list[int]] | None = None,
 ) -> MovaTpuHooks:
@@ -181,7 +185,7 @@ def build_mova_torchtpu_hooks(
 
   vid_self_op = _get_or_register_mova_splash(
       "vself", n_vid, n_vid, h_loc, head_dim,
-      qk_fp8=qk_fp8, block_kv=block_kv, kv_table=sparse_kv_table,
+      qk_fp8=qk_fp8, pv_fp8=pv_fp8, block_kv=block_kv, kv_table=sparse_kv_table,
   )
   vid_cross_op = _get_or_register_mova_splash("vcross", s_loc, n_txt, vheads, head_dim, qk_fp8=False)
   a2v_op = _get_or_register_mova_splash("a2v", s_loc, n_aud, bvh, head_dim, qk_fp8=False)
@@ -190,7 +194,7 @@ def build_mova_torchtpu_hooks(
   if rank == 0:
     sp_desc = f"sparse({sum(len(r) for r in sparse_kv_table)} tiles)" if sparse_kv_table else "dense"
     print(f"[torchtpu_mova] hooks({sp_desc}): sp={sp_size} n_vid={n_vid} (s_loc={s_loc}, h_loc={h_loc}) "
-          f"fp8={fp8} qk_fp8={qk_fp8}", flush=True)
+          f"fp8={fp8} qk_fp8={qk_fp8} pv_fp8={pv_fp8}", flush=True)
 
   def _video_self_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     b, sl, h, d = q.shape
@@ -261,6 +265,7 @@ def build_mova_torchtpu_hooks(
       fp8_linear=_fp8_lin if fp8 else None,
       sp_size=sp_size,
       qk_fp8=qk_fp8,
+      pv_fp8=pv_fp8,
   )
 
 
@@ -514,6 +519,7 @@ class CompiledMovaRunnerTT:
         int(n_aud),
         bool(fp8),
         bool(hooks_dense.qk_fp8),
+        bool(hooks_dense.pv_fp8),
     )
 
     def _wrap_persist(tag: str, compiled_fn: Any, extra: str = "") -> Any:
@@ -610,6 +616,7 @@ def main() -> None:
   p.add_argument("--cfg-parallel", type=int, default=2, choices=(1, 2))
   p.add_argument("--fp8", action="store_true")
   p.add_argument("--qk-fp8", action="store_true")
+  p.add_argument("--pv-fp8", action="store_true")
   p.add_argument("--block-kv", type=int, default=None)
   p.add_argument("--sparse-window", type=int, default=0)
   p.add_argument("--sparse-dense-steps", type=int, default=8)
@@ -740,7 +747,7 @@ def main() -> None:
       rank=rank, sp_size=sp, sp_group_name=sp_group_name,
       n_vid=n_vid, n_aud=n_aud, n_txt=n_txt,
       vheads=vheads, head_dim=vhd, bvh=bvh,
-      fp8=args.fp8, qk_fp8=args.qk_fp8, block_kv=args.block_kv,
+      fp8=args.fp8, qk_fp8=args.qk_fp8, pv_fp8=args.pv_fp8, block_kv=args.block_kv,
       sparse_kv_table=None,
   )
   hooks_sparse = None
@@ -756,7 +763,7 @@ def main() -> None:
         rank=rank, sp_size=sp, sp_group_name=sp_group_name,
         n_vid=n_vid, n_aud=n_aud, n_txt=n_txt,
         vheads=vheads, head_dim=vhd, bvh=bvh,
-        fp8=args.fp8, qk_fp8=args.qk_fp8, block_kv=args.block_kv,
+        fp8=args.fp8, qk_fp8=args.qk_fp8, pv_fp8=args.pv_fp8, block_kv=args.block_kv,
         sparse_kv_table=sp_table,
     )
 

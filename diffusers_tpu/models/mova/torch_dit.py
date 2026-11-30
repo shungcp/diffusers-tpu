@@ -36,6 +36,7 @@ class MovaTpuHooks:
   fp8_linear: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None
   sp_size: int = 1
   qk_fp8: bool = False
+  pv_fp8: bool = False
 
 
 def _layer_norm_torch(

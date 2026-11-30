@@ -499,7 +499,7 @@ def resolve_mova_sparse_blocks(seq, head_dim=128, block_kv=None):
   return bq, bkv, bkvc
 
 
-def _splash_local(q, k, v, *, qk_fp8=False, block_kv=None, kv_table=None):
+def _splash_local(q, k, v, *, qk_fp8=False, pv_fp8=False, block_kv=None, kv_table=None):
   """Device-local splash attention, [B, H, S, D]. Fixed-m softmax with zero-mean keys."""
   if jax.devices()[0].platform != "tpu":
     sc = jnp.einsum("bhqd,bhkd->bhqk", q, k, preferred_element_type=jnp.float32) / np.sqrt(q.shape[-1])
@@ -523,24 +523,24 @@ def _splash_local(q, k, v, *, qk_fp8=False, block_kv=None, kv_table=None):
     bq, bkv, bkvc = resolve_mova_sparse_blocks(q.shape[2], q.shape[-1], block_kv=block_kv)
     return sparse_splash.attention(
         q, k, v, scale=None, block_q=bq, block_kv=bkv, block_kv_compute=bkvc,
-        use_fixed_m=True, qk_fp8=qk_fp8, kv_table=kv_table,
+        use_fixed_m=True, qk_fp8=qk_fp8, pv_fp8=pv_fp8, kv_table=kv_table,
     )
   blocks = block_sizes.resolve_block_sizes(q.shape[2], k.shape[2], q.shape[-1], {},
                                            "residual-fixedm", block_sizes.detect_spec())
   if block_kv is not None:
     bkv = min(int(block_kv), k.shape[2])
     blocks = dict(blocks, block_kv=bkv, block_kv_compute=min(int(blocks["block_kv_compute"]), bkv))
-  return splash.attention(q, k, v, scale=None, use_fixed_m=True, qk_fp8=qk_fp8, **blocks)
+  return splash.attention(q, k, v, scale=None, use_fixed_m=True, qk_fp8=qk_fp8, pv_fp8=pv_fp8, **blocks)
 
 
-def make_attention(mesh, *, qk_fp8=False, block_kv=None):
+def make_attention(mesh, *, qk_fp8=False, pv_fp8=False, block_kv=None):
   """[B, S, H, D] attention: the splash kernel per chip, heads over ``tensor``."""
   from jax.experimental.shard_map import shard_map
   from jax.sharding import PartitionSpec as P
 
   from diffusers_tpu.kernels import splash  # noqa: F401  (import outside any trace)
 
-  local = lambda q, k, v: _splash_local(q, k, v, qk_fp8=qk_fp8, block_kv=block_kv)
+  local = lambda q, k, v: _splash_local(q, k, v, qk_fp8=qk_fp8, pv_fp8=pv_fp8, block_kv=block_kv)
 
   def runner(spec):
     return shard_map(local, mesh=mesh, in_specs=(spec, spec, spec), out_specs=spec,
@@ -569,6 +569,7 @@ def make_dual_blocks_fn(
     *,
     resident=False,
     qk_fp8=False,
+    pv_fp8=False,
     block_kv=None,
     sparse_kv_table=None,
 ):
@@ -576,7 +577,7 @@ def make_dual_blocks_fn(
 
   Replaces 40 separate ``shard_map`` calls with one continuous XLA program:
     * When ``resident=True`` (TPU ``v7x`` 95 GiB): zero weight ``all_gather``s!
-    * Supports W8A8 E4M3 FP8 weights, ``qk_fp8`` Pallas SplashAttention,
+    * Supports W8A8 E4M3 FP8 weights, ``qk_fp8`` / ``pv_fp8`` Pallas SplashAttention,
       ``block_kv`` override, and temporal-window ``sparse_kv_table`` on the
       85.8%-dominant video self-attention!
   """
@@ -627,6 +628,7 @@ def make_dual_blocks_fn(
     out = _splash_local(
         *(t.transpose(0, 2, 1, 3) for t in (q, k, v)),
         qk_fp8=qk_fp8,
+        pv_fp8=pv_fp8,
         block_kv=block_kv,
         kv_table=sparse_kv_table,
     )

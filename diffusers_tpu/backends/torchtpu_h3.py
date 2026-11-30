@@ -354,6 +354,8 @@ def parse_args():
                       "TPU matmul (DT_H3_PRETRANSPOSE; default: on for v7x)")
   p.add_argument("--qk-fp8", action="store_true",
                  help="Cast Q and K to float8_e4m3fn inside Pallas splash attention (DT_OURS_QK_FP8=1)")
+  p.add_argument("--pv-fp8", action="store_true",
+                 help="Use E5M2 P x E4M3 V FP8 PV matmul inside Pallas splash attention (DT_OURS_PV_FP8=1)")
   p.add_argument("--runs", type=int, default=1)
   return p.parse_args()
 
@@ -373,6 +375,8 @@ def main():
       os.environ[env] = str(flag)
   if args.qk_fp8:
     os.environ["DT_OURS_QK_FP8"] = "1"
+  if args.pv_fp8:
+    os.environ["DT_OURS_PV_FP8"] = "1"
   if not args.no_auto_env:
     _auto_env()
   # Defaults that depend on the chip; set after `_auto_env` names the topology.

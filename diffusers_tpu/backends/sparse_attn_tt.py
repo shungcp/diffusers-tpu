@@ -80,6 +80,7 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
   from diffusers_tpu.kernels import sparse_splash
 
   qk_fp8 = os.environ.get("DT_OURS_QK_FP8") == "1"
+  pv_fp8 = os.environ.get("DT_OURS_PV_FP8") == "1"
   layout = STATE["layout"]
   if layout[0] == "tail":
     # c834: the runtime-length sparse kernel with a 4096 kv block was
@@ -87,7 +88,7 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
     # one was (c804); use the kv-length block size (`DT_OURS_KV_BKV`).
     from diffusers_tpu.backends.ours_splash_tt import kv_bkv
     bkv = kv_bkv(seq)
-  key = (seq, layout, bq, bkv, fixed_m, qk_fp8)
+  key = (seq, layout, bq, bkv, fixed_m, qk_fp8, pv_fp8)
   if key in _REGISTERED:
     STATE["op"], STATE["op_key"], STATE["seq"] = _REGISTERED[key], key, seq
     return
@@ -114,7 +115,7 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
       return sparse_splash.attention(
           query, key, value, scale=None, block_q=bq, block_kv=bkv,
           block_kv_compute=bkv, use_fixed_m=fixed_m, qk_fp8=qk_fp8,
-          kv_table=table, kv_len=kv_len[0])
+          pv_fp8=pv_fp8, kv_table=table, kv_len=kv_len[0])
     _, vs, rpf, win = layout
     tag = "_tail"
   else:
@@ -122,12 +123,13 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
       return sparse_splash.attention(
           query, key, value, scale=None, block_q=bq, block_kv=bkv,
           block_kv_compute=bkv, use_fixed_m=fixed_m, qk_fp8=qk_fp8,
-          kv_table=table)
+          pv_fp8=pv_fp8, kv_table=table)
     vs, rpf, win = layout
     tag = ""
   name = (f"pallas::h3_sparse_q{bq}_kv{bkv}_s{seq}_v{vs}_r{rpf}_w{win}{tag}"
           + ("_fm" if fixed_m else "")
-          + ("_fp8" if qk_fp8 else ""))
+          + ("_fp8" if qk_fp8 else "")
+          + ("_pv8" if pv_fp8 else ""))
   op = torch.tpu.pallas.jax_op(name, fn)
   _REGISTERED[key] = op
   STATE["op"], STATE["op_key"], STATE["seq"] = op, key, seq
