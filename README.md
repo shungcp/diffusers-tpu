@@ -906,9 +906,9 @@ bash scripts/run_magi2_torchtpu.sh --mode denoise --resolution 1080p --fp8 --los
 |---|---|---|---|
 | Stage 1 `272p BF16` (`113.93B`, `S=29,664`) | `0.960 s/step` | `0.960 s/step` | **`0.923 s/step`** |
 | Stage 1 `272p FP8` | — | `0.963 s/step` | **`0.717–0.829 s/step`** (`1.45 s` warm `DT_AOT_PERSIST`) |
-| Stage 1 `540p BF16` (`113.93B`, lossless, unrolled MoE default) | **`2.805 s/step`** (`+14.5%` bit-exact, `67.8 GiB` HBM) | `3.728 s/step` | **`2.781 s/step`** (`1.20×` vs v1, `22.1 s` cold compile) |
-| Stage 1 `540p FP8` (`w8a16` default, lossless) | **`2.789 s/step`** (`42.8 GiB` HBM, `-25 GiB`) | `3.745 s/step` | **`2.659 s/step`** (`252` pre-transposed linears, `rel_l2=1.97e-2` vs JAX) |
-| Stage 1 `540p --lossy` + `--sparse-window 6` (100 steps warm) | **`106.28 s`** (`1.063 s/step` eff., **`3.02×`**, FP8 `42.8 GiB`) | **`106.75 s`** (`1.068 s/step` eff., **`3.49×`**, `0.4%` vs JAX) | **`96.74 s`** (`0.967 s/step` eff., **`3.67×`**, `2.80 s` warm AOT load, `2048³` sparse Splash `2.431 s`) |
+| Stage 1 `540p BF16` (`113.93B`, lossless, unrolled MoE default) | **`2.805 s/step`** (`+14.5%` bit-exact, `67.8 GiB` HBM) | **`3.089 s/step`** (`1.21×` vs `3.728 s`, `52.1 GiB` HBM) | **`2.781 s/step`** (`1.20×` vs v1, `22.1 s` cold compile) |
+| Stage 1 `540p FP8` (`w8a16` default, lossless) | **`2.789 s/step`** (`42.8 GiB` HBM, `-25 GiB`) | **`3.089 s/step`** (`1.21×` vs `3.745 s`, **`31.2 GiB`** HBM) | **`2.659 s/step`** (`252` pre-transposed linears, `rel_l2=1.97e-2` vs JAX) |
+| Stage 1 `540p --lossy` + `--sparse-window 6` (100 steps warm) | **`106.28 s`** (`1.063 s/step` eff., **`3.02×`**, FP8 `42.8 GiB`; `112.61 s` warm `fox`) | **`106.75 s`** (`1.068 s/step` eff., **`3.49×`**; `113.06 s` warm `fox`, `0.4%` vs JAX) | **`96.74 s`** (`0.967 s/step` eff., **`3.67×`**, `2.80 s` warm AOT load, `2048³` sparse Splash `2.431 s`) |
 | Stage 2 `1080p` Refiner (`6.72B`, 5 steps, `DP=2×CP=4`, `r=2,2,2`) | **`10.56 s/step` BF16** / **`10.15–10.37 s/step` `qk_fp8`** | **`10.71 s/step` BF16** (`cos=0.999983` vs JAX, `nan=0`) | **`11.10 s/step`** (`57.10 s` warm / 5 steps, `qk_fp8`, `DT_AOT_PERSIST`) |
 | Stage 2 `1080p` Refiner (`--refiner-qk-fp8 --refiner-radius 1,2,2`) | **`8.51 s/step`** (`~42.5 s` warm, `cos=0.9973`) | **`8.44 s/step`** (`42.2 s` warm, `PSNR=27.70 dB` vs JAX BF16, `nan=0`) | **`9.00 s/step`** (`~46 s` warm, `cos=0.9970`) |
 | Stage 3a `TurboVAED` 8-chip sharded decode (`540p` / `1080p` warm) | **`0.72 s`** (`1.80×`) / **`3.88 s`** (`3.09×`, bit-exact `PSNR=∞`) | — | Uses JAX Stage 3 via `--decode-mp4` |
