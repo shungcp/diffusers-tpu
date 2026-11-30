@@ -188,101 +188,13 @@ _FP8_OP_W8A8 = None
 _FP8_OP_W8A16 = None
 
 
-def _quantize_linear_fp8_t(weight_oi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-  """Quantize ``(out, in)`` weight to pre-transposed ``(in, out)`` E4M3 + ``(out,)`` f32 scale."""
-  w32 = weight_oi.detach().float()
-  scale = w32.abs().amax(dim=1).clamp(min=1e-12) / 448.0  # (out,)
-  qw = (w32 / scale.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-  return qw.transpose(0, 1).contiguous(), scale.contiguous()
-
-
-class TpuFastLinear(torch.nn.Module):
-  """TPU-optimized linear supporting pre-transposed BF16 and W8A8/W8A16 FP8.
-
-  Exposes :meth:`forward_local` (matmul + bias without TP collective) so
-  ``segmented_mod_tt``'s 2-Slab ``DT_POST_ATTN_PIPE=1`` pipeline composes
-  seamlessly with both BF16 pre-transposed and FP8 weights.
-  """
-
-  def __init__(
-      self,
-      linear: torch.nn.Linear,
-      *,
-      fp8: bool = False,
-      fp8_op=None,
-      fp8_mode: str = "w8a8",
-      post_fn=None,
-  ) -> None:
-    super().__init__()
-    del fp8_op  # native torch._scaled_mm / cast needs no opaque jax_op
-    self.in_features = int(linear.in_features)
-    self.out_features = int(linear.out_features)
-    self._fp8 = bool(fp8)
-    self._fp8_mode = fp8_mode
-    self._post_fn = post_fn
-    if fp8:
-      qw_t, w_scale = _quantize_linear_fp8_t(linear.weight)
-      self.weight_q_t = torch.nn.Parameter(qw_t, requires_grad=False)
-      # Keep (1, out) so torch._scaled_mm takes scale_b directly with zero reshape.
-      self.weight_scale = torch.nn.Parameter(
-          w_scale.reshape(1, -1).contiguous(), requires_grad=False
-      )
-      self.register_parameter("weight_t", None)
-    else:
-      wt = linear.weight.detach().transpose(0, 1).contiguous()
-      self.weight_t = torch.nn.Parameter(wt, requires_grad=False)
-      self.register_parameter("weight_q_t", None)
-      self.register_parameter("weight_scale", None)
-    if linear.bias is not None:
-      self.bias = torch.nn.Parameter(linear.bias.detach().clone(), requires_grad=False)
-    else:
-      self.register_parameter("bias", None)
-
-  def forward_local(self, x: torch.Tensor) -> torch.Tensor:
-    if self.weight_q_t is not None:
-      orig_shape = x.shape
-      if self._fp8_mode == "w8a16":
-        if x.device.type != "cpu":
-          y = (
-              torch.matmul(x, self.weight_q_t.to(x.dtype)).float()
-              * self.weight_scale
-          ).to(x.dtype)
-        else:
-          acc = torch.matmul(x.float(), self.weight_q_t.float())
-          y = (acc * self.weight_scale).to(x.dtype)
-      else:
-        if x.device.type != "cpu":
-          # Native PyTorch/XLA E4M3 W8A8 MXU matmul via torch._scaled_mm:
-          # unlike an opaque jax_op custom_call, XLA fuses norm/SwiGLU with
-          # activation quantization and overlaps DT_POST_ATTN_PIPE all-reduce
-          # with the FP8 MXU matmul via Latency Hiding Scheduler!
-          x2 = x.reshape(-1, self.in_features)
-          x32 = x2.float()
-          row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
-          x_scale = row_max / 448.0
-          qx = (x32 / x_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-          y2 = torch._scaled_mm(
-              qx,
-              self.weight_q_t,
-              scale_a=x_scale,
-              scale_b=self.weight_scale,
-              out_dtype=x.dtype,
-          )
-          y = y2.reshape(*orig_shape[:-1], self.out_features)
-        else:
-          x32 = x.float()
-          row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
-          x_scale = row_max / 448.0
-          qx = (x32 / x_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
-          acc = torch.matmul(qx, self.weight_q_t.float())
-          y = (acc * x_scale * self.weight_scale).to(x.dtype)
-    else:
-      y = torch.matmul(x, self.weight_t)
-    return y + self.bias if self.bias is not None else y
-
-  def forward(self, x: torch.Tensor) -> torch.Tensor:
-    y = self.forward_local(x)
-    return self._post_fn(y) if self._post_fn is not None else y
+from .tt_common import (  # noqa: E402
+    TpuFastLinear,
+    all_gather_wait as _all_gather_wait,
+    all_reduce_sum as _all_reduce_sum,
+    init_tpu_dist_1d as _init_tpu_dist_1d,
+    quantize_linear_fp8_t as _quantize_linear_fp8_t,
+)
 
 
 def convert_block_linears(
@@ -378,32 +290,19 @@ def init_parallel():
   Falls back to one rank when the launcher did not start a group, so the
   single-chip path keeps working unchanged.
   """
-  import os
-
-  world = int(os.environ.get("WORLD_SIZE", 1))
-  rank = int(os.environ.get("RANK", 0))
+  rank, world, device_group, group_name = _init_tpu_dist_1d()
   if world == 1:
     init_parallel.all_gather = lambda t, dim=-1: t
     return 0, 1, lambda t: t
 
   import torch.distributed as dist
 
-  if not dist.is_initialized():
-    dist.init_process_group(
-        backend="tpu_dist",
-        init_method="env://",
-        world_size=world,
-        rank=rank,
-    )
-  device_group = dist.new_group(list(range(world)), backend="tpu_dist")
-  group_name = device_group.group_name
   init_parallel.group_name = group_name
   init_parallel.device_group = device_group
 
   def _all_reduce(input_: torch.Tensor) -> torch.Tensor:
     if torch.compiler.is_compiling():
-      t = torch.ops._c10d_functional.all_reduce(input_, "sum", group_name)
-      return torch.ops._c10d_functional.wait_tensor(t)
+      return _all_reduce_sum(input_, group_name)
     dist.all_reduce(input_, group=device_group)
     return input_
 
@@ -412,10 +311,7 @@ def init_parallel():
       dim += input_.dim()
     if torch.compiler.is_compiling():
       input_size = list(input_.size())
-      output = torch.ops._c10d_functional.all_gather_into_tensor(
-          input_.contiguous(), world, group_name
-      )
-      output = torch.ops._c10d_functional.wait_tensor(output)
+      output = _all_gather_wait(input_, world, group_name)
       if dim != 0:
         output = output.reshape([world] + input_size)
         output = output.movedim(0, dim)

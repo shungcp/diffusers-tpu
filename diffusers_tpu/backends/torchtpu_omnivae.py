@@ -26,78 +26,20 @@ import torch.distributed as dist
 import torch.nn as nn
 
 
-def _setup_env() -> None:
-  os.environ.setdefault("TORCH_TPU_TOPOLOGY", "2,2,1,2")
-  os.environ.setdefault("DT_SPMD_SAFE", "1")
-  os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "0")
-  os.environ.setdefault(
-      "LIBTPU_INIT_ARGS",
-      "--xla_tpu_dvfs_p_state=7 "
-      "--slicebuilder_use_insecure_grpc=true "
-      "--xla_tpu_enable_latency_hiding_scheduler=true "
-      "--xla_tpu_spmd_rng_bit_generator_unsafe=true "
-      "--xla_tpu_enable_dot_strength_reduction=true",
-  )
-
+from diffusers_tpu.backends.tt_common import (
+    all_gather_wait as _all_gather_wait,
+    all_reduce_op as _all_reduce_op,
+    all_reduce_sum as _all_reduce_sum,
+    init_tpu_dist_2d as _init_tpu_dist_2d_common,
+    setup_v7x_env as _setup_env,
+    tpu_sync as _sync,
+)
 
 _setup_env()
 
 
-def _sync() -> None:
-  if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "synchronize"):
-    torch.accelerator.synchronize()
-  elif hasattr(torch, "tpu") and hasattr(torch.tpu, "synchronize"):
-    torch.tpu.synchronize()
-
-
 def _init_tpu_dist_2d(cfg_parallel: int = 2) -> dict[str, Any]:
-  import torch_tpu  # noqa: F401
-
-  rank = int(os.environ.get("RANK", "0"))
-  world = int(os.environ.get("WORLD_SIZE", "1"))
-  if world > 1:
-    dist.init_process_group(backend="tpu_dist", init_method="env://", rank=rank, world_size=world)
-
-  device = torch.device("tpu", 0) if world > 1 else torch.device("tpu")
-  cp = max(1, min(int(cfg_parallel), world))
-  assert world % cp == 0, f"cfg_parallel={cp} must divide world={world}"
-  sp = world // cp
-  cfg_rank = rank // sp
-  sp_rank = rank % sp
-
-  my_sp_pg = None
-  my_sp_name = ""
-  my_cfg_pg = None
-  my_cfg_name = ""
-  if world > 1:
-    if sp > 1:
-      for cr in range(cp):
-        members = [cr * sp + sr for sr in range(sp)]
-        pg = dist.new_group(members, backend="tpu_dist")
-        if cr == cfg_rank:
-          my_sp_pg = pg
-          my_sp_name = pg.group_name
-    if cp > 1:
-      for sr in range(sp):
-        members = [cr * sp + sr for cr in range(cp)]
-        pg = dist.new_group(members, backend="tpu_dist")
-        if sr == sp_rank:
-          my_cfg_pg = pg
-          my_cfg_name = pg.group_name
-
-  return {
-      "rank": rank,
-      "world": world,
-      "device": device,
-      "cp": cp,
-      "sp": sp,
-      "cfg_rank": cfg_rank,
-      "sp_rank": sp_rank,
-      "sp_pg": my_sp_pg,
-      "sp_group_name": my_sp_name,
-      "cfg_pg": my_cfg_pg,
-      "cfg_group_name": my_cfg_name,
-  }
+  return _init_tpu_dist_2d_common(outer_size=cfg_parallel)
 
 
 # ---------------------------------------------------------------------------
@@ -179,10 +121,7 @@ def _all_gather_sp(x: torch.Tensor) -> torch.Tensor:
   if _ACTIVE_SP_SIZE <= 1:
     return x
   b = x.shape[0]
-  gathered = torch.ops._c10d_functional.all_gather_into_tensor(
-      x.contiguous(), _ACTIVE_SP_SIZE, _ACTIVE_SP_GROUP
-  )
-  gathered = torch.ops._c10d_functional.wait_tensor(gathered)
+  gathered = _all_gather_wait(x, _ACTIVE_SP_SIZE, _ACTIVE_SP_GROUP)
   if b == 1:
     return gathered.reshape(1, _ACTIVE_SP_SIZE * x.shape[1], *x.shape[2:])
   return (
@@ -202,18 +141,12 @@ def _v2a_attn_sp(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Ten
     p = torch.softmax(s, dim=-1).to(v.dtype)
     return torch.matmul(p.float(), vt.float()).to(v.dtype).transpose(1, 2)
   m_loc = s.amax(dim=-1, keepdim=True).contiguous()
-  m_all = torch.ops._c10d_functional.wait_tensor(
-      torch.ops._c10d_functional.all_reduce(m_loc, "max", _ACTIVE_SP_GROUP)
-  )
+  m_all = _all_reduce_op(m_loc, "max", _ACTIVE_SP_GROUP)
   e = torch.exp(s - m_all)
   l_loc = e.sum(dim=-1, keepdim=True).contiguous()
-  l_all = torch.ops._c10d_functional.wait_tensor(
-      torch.ops._c10d_functional.all_reduce(l_loc, "sum", _ACTIVE_SP_GROUP)
-  )
+  l_all = _all_reduce_sum(l_loc, _ACTIVE_SP_GROUP)
   o_loc = torch.matmul(e.to(v.dtype).float(), vt.float()).contiguous()
-  o_all = torch.ops._c10d_functional.wait_tensor(
-      torch.ops._c10d_functional.all_reduce(o_loc, "sum", _ACTIVE_SP_GROUP)
-  )
+  o_all = _all_reduce_sum(o_loc, _ACTIVE_SP_GROUP)
   return (o_all / l_all).to(v.dtype).transpose(1, 2)
 
 

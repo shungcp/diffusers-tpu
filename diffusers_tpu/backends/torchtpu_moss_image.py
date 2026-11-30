@@ -21,6 +21,11 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from diffusers_tpu.backends.aot_dit import AotBlocks
+from diffusers_tpu.backends.tt_common import (
+    all_gather_wait as _all_gather_wait,
+    all_reduce_sum as _all_reduce_sum,
+    init_tpu_dist_2d as _init_tpu_dist_2d_common,
+)
 from diffusers_tpu.models.moss_image.torch_dit import MossDiTTorch
 
 
@@ -34,14 +39,12 @@ _QK_FP8 = False
 
 
 def _tp_all_reduce(x):
-  out = torch.ops._c10d_functional.all_reduce(x, "sum", _TP_GROUP_NAME)
-  return torch.ops._c10d_functional.wait_tensor(out)
+  return _all_reduce_sum(x, _TP_GROUP_NAME)
 
 
 def _cfg_all_gather(x):
   # x: [1, C, H, W] -> [2, C, H, W] across the 2-rank cfg pair (pos=slot 0, neg=slot 1)
-  out = torch.ops._c10d_functional.all_gather_into_tensor(x.contiguous(), 2, _CFG_GROUP_NAME)
-  return torch.ops._c10d_functional.wait_tensor(out)
+  return _all_gather_wait(x, 2, _CFG_GROUP_NAME)
 
 
 def _register_splash_op(seq, head_dim):
@@ -184,35 +187,12 @@ class _PostCfgEulerRunner(nn.Module):
 def _init_2d_groups(cfg_size: int, tp_size: int):
   global _TP_GROUP_NAME, _CFG_GROUP_NAME
 
-  rank = int(os.environ.get("RANK", 0))
   world = int(os.environ.get("WORLD_SIZE", 1))
   assert world == cfg_size * tp_size, f"WORLD_SIZE={world} != {cfg_size}x{tp_size}"
-  if not dist.is_initialized():
-    dist.init_process_group(
-        backend="tpu_dist", init_method="env://", rank=rank, world_size=world
-    )
-
-  cfg_rank = rank // tp_size
-  tp_rank = rank % tp_size
-
-  my_tp_pg = None
-  for c in range(cfg_size):
-    ranks = [c * tp_size + t for t in range(tp_size)]
-    pg = dist.new_group(ranks, backend="tpu_dist")
-    if c == cfg_rank:
-      my_tp_pg = pg
-
-  my_cfg_pg = None
-  if cfg_size > 1:
-    for t in range(tp_size):
-      ranks = [c * tp_size + t for c in range(cfg_size)]
-      pg = dist.new_group(ranks, backend="tpu_dist")
-      if t == tp_rank:
-        my_cfg_pg = pg
-
-  _TP_GROUP_NAME = my_tp_pg.group_name
-  _CFG_GROUP_NAME = my_cfg_pg.group_name if my_cfg_pg is not None else None
-  return rank, world, cfg_rank, tp_rank
+  info = _init_tpu_dist_2d_common(outer_size=cfg_size, require_exact=True)
+  _TP_GROUP_NAME = info["tp_group_name"] or None
+  _CFG_GROUP_NAME = info["cfg_group_name"] or None
+  return info["rank"], info["world"], info["cfg_rank"], info["tp_rank"]
 
 
 def parse_args():
