@@ -591,7 +591,7 @@ def _causal_kernel(n: int, g: int, blk: int):
   return _SPLASH_KERNELS[key]
 
 
-def _splash_causal(q, k, v, scale: float):
+def _splash_causal(q, k, v, scale: float, kernel=None):
   """Device-local causal GQA attention via Pallas splash.
 
   Args:
@@ -610,7 +610,8 @@ def _splash_causal(q, k, v, scale: float):
   n = s + sp
   if sp:
     q, k, v = (jnp.pad(t, ((0, sp), (0, 0), (0, 0))) for t in (q, k, v))
-  kernel = _causal_kernel(n, g, blk)
+  if kernel is None:
+    kernel = _causal_kernel(n, g, blk)
   qh = (q * scale).reshape(n, hkv, g, d).transpose(1, 2, 0, 3)  # (hkv, g, n, d)
   kh, vh = k.transpose(1, 0, 2), v.transpose(1, 0, 2)  # (hkv, n, d)
   out = jax.vmap(kernel)(qh, kh, vh)  # (hkv, g, n, d)
@@ -1137,14 +1138,16 @@ def _build_modules():
       ):
         if use_tp_shard:
           spec = P(None, axis, None)
-          local_splash = lambda a, c, e: _splash_causal(a, c, e, self.scale)
+          # Kernel passed in, not captured: see qwen3_vl/jax_text.py (jax >= 0.12.1).
+          kern = _causal_kernel(s + (-s) % TEXT_SPLASH_BLK, q.shape[2] // k.shape[2], TEXT_SPLASH_BLK)
+          local_splash = lambda kn, a, c, e: _splash_causal(a, c, e, self.scale, kernel=kn)
           out = jax.shard_map(
               local_splash,
               mesh=mesh,
-              in_specs=(spec, spec, spec),
+              in_specs=(jax.tree.map(lambda _: P(), kern), spec, spec, spec),
               out_specs=spec,
               check_vma=False,
-          )(q[0], k[0], v[0])[None]
+          )(kern, q[0], k[0], v[0])[None]
         else:
           out = _splash_causal(q[0], k[0], v[0], self.scale)[None]
       elif TEXT_ATTN_CHUNK and mask is None and s > TEXT_ATTN_CHUNK:

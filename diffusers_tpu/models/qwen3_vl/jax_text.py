@@ -95,7 +95,7 @@ def _causal_kernel(n, g, blk):
   return _SPLASH_KERNELS[key]
 
 
-def _splash_causal(q, k, v, scale):
+def _splash_causal(q, k, v, scale, kernel=None):
   """Device-local causal GQA attention. q `(s, hq, d)`, k/v `(s, hkv, d)`."""
   import jax
   import jax.numpy as jnp
@@ -107,7 +107,8 @@ def _splash_causal(q, k, v, scale):
   n = s + sp
   # Padding goes at the end: causal rows never reach a padded key.
   q, k, v = (jnp.pad(t, ((0, sp), (0, 0), (0, 0))) for t in (q, k, v))
-  kernel = _causal_kernel(n, g, blk)
+  if kernel is None:
+    kernel = _causal_kernel(n, g, blk)
   qh = (q * scale).reshape(n, hkv, g, d).transpose(1, 2, 0, 3)   # (hkv, g, n, d)
   kh, vh = k.transpose(1, 0, 2), v.transpose(1, 0, 2)              # (hkv, n, d)
   out = jax.vmap(kernel)(qh, kh, vh)                              # (hkv, g, n, d)
@@ -180,9 +181,14 @@ def _build_modules():
       if mask is None and b == 1 and s >= TEXT_SPLASH_MIN:
         from jax.sharding import PartitionSpec as P
         spec = P(None, TEXT_SPLASH_AXIS, None)
-        local = lambda a, c, e: _splash_causal(a, c, e, self.scale)
-        out = jax.shard_map(local, in_specs=(spec, spec, spec), out_specs=spec,
-                            check_vma=False)(q[0], k[0], v[0])[None]
+        # The kernel (its mask arrays) goes in as an argument: captured as a closure
+        # constant inside shard_map, jax >= 0.12.1 hoists it as a jit input carrying the
+        # body's Manual mesh, and the compile asserts (c935).
+        kern = _causal_kernel(s + (-s) % TEXT_SPLASH_BLK, self.heads // self.kv_heads, TEXT_SPLASH_BLK)
+        local = lambda kn, a, c, e: _splash_causal(a, c, e, self.scale, kernel=kn)
+        kspec = jax.tree.map(lambda _: P(), kern)
+        out = jax.shard_map(local, in_specs=(kspec, spec, spec, spec), out_specs=spec,
+                            check_vma=False)(kern, q[0], k[0], v[0])[None]
       elif TEXT_ATTN_CHUNK and mask is None and s > TEXT_ATTN_CHUNK:
         # Causal attention a block of queries at a time (DT_TEXT_ATTN_CHUNK):
         # one 16 GB v5e chip cannot hold the 64 x 7518^2 float32 scores of a

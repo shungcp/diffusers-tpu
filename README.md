@@ -220,9 +220,9 @@ Measured 2026-11-02 to 2026-11-04 on a TPU v6e-8 (8 chips); warm requests, with 
 
 测于 2026-11-02 至 2026-11-04,TPU v6e-8(8 个 chip);均为热请求时间,模型已加载并编译完成。torch_tpu 一列于 2026-11-21 重测(两次暖请求平均,按每次都是新提示词、新参考图计,不命中两个请求缓存)。
 
-Software: jax 0.12.0.1, libtpu 0.0.52 (torch_tpu moved from 0.0.51 on 2026-11-12: same attention kernel 5% faster), torch_tpu 0.2.0, diffusers `875373a` (see `requirements/`).
+Software: JAX backend jax 0.12.1, libtpu 0.0.53.2, diffusers 0.43.0, torch 2.15 with torchax main (2026-11-30: same speed on every model as jax 0.12.0.1 / libtpu 0.0.52); torch_tpu backend torch_tpu 0.2.0, libtpu 0.0.52, diffusers `875373a` (see `requirements/`).
 
-软件版本:jax 0.12.0.1、libtpu 0.0.52(torch_tpu 于 2026-11-12 从 0.0.51 升级:同一注意力 kernel 快 5%)、torch_tpu 0.2.0、diffusers `875373a`(见 `requirements/`)。
+软件版本:JAX 后端 jax 0.12.1、libtpu 0.0.53.2、diffusers 0.43.0、torch 2.15 + torchax 主干(2026-11-30 升级:各模型速度与 jax 0.12.0.1 / libtpu 0.0.52 持平);torch_tpu 后端 torch_tpu 0.2.0、libtpu 0.0.52、diffusers `875373a`(见 `requirements/`)。
 
 ### MiniMax-H3 — 768x1344, 345 frames (14.4 s), 20 steps
 

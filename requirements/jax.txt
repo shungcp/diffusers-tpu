@@ -1,16 +1,17 @@
 # JAX and torchax backends (Python 3.12). Tested on TPU v6e-8 / v6e-1.
 --extra-index-url https://download.pytorch.org/whl/cpu
-jax==0.12.0.1
-jaxlib==0.12.0.1
-libtpu==0.0.52
+jax==0.12.1
+jaxlib==0.12.1
+libtpu==0.0.53.2
 flax==0.12.12
-torch==2.10.0+cpu        # torchax runs PyTorch model code on JAX; no torch compute on TPU
-torchax==0.0.13
-torchvision==0.25.0+cpu
-transformers==5.22.1
+torch==2.15.0+cpu        # torchax runs PyTorch model code on JAX; no torch compute on TPU
+torchax @ git+https://github.com/google/torchax@a83f8ca0   # main: PyPI 0.0.13 predates the torch>=2.13 fix (#102)
+torchvision==0.29.2+cpu
+transformers==5.24.1
 safetensors==0.8.0
-accelerate==1.15.0
-numpy==2.5.3
-pillow==12.3.0
-av==19.0.1               # mp4 export
-diffusers @ git+https://github.com/huggingface/diffusers@875373ac7f5856071e345a3e394c74efccc6b9e6
+huggingface-hub==2.5.0
+accelerate==1.16.0
+numpy==2.5.4
+pillow==13.0.0
+av==19.0.2               # mp4 export
+diffusers==0.43.0
