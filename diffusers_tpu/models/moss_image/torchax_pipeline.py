@@ -77,21 +77,24 @@ def torchax_paused():
 
 
 def _shard(weights, rules, mesh):
+  from diffusers_tpu.distributed import make_global_array
+
   for name, tensor in weights.items():
     for pattern, spec in rules.items():
       if re.fullmatch(pattern, name):
-        tensor.apply_jax_(jax.device_put, NamedSharding(mesh, P(*spec)))
+        tensor.apply_jax_(make_global_array, NamedSharding(mesh, P(*spec)))
         break
     else:
-      tensor.apply_jax_(jax.device_put, NamedSharding(mesh, P()))
+      tensor.apply_jax_(make_global_array, NamedSharding(mesh, P()))
   return weights
 
 
 def _move_module(module, env):
-  """Weights (and non-persistent buffers) onto the default device."""
-  with jax.default_device(jax.devices("cpu")[0]):
-    state = env.to_xla(module.state_dict())
-    module.load_state_dict(state, assign=True)
+  """Weights (and non-persistent buffers) onto this host's local CPU device as torchax tensors."""
+  from diffusers_tpu.distributed import torch_to_local_cpu_xla
+
+  state = torch_to_local_cpu_xla(module.state_dict(), env)
+  module.load_state_dict(state, assign=True)
   from torchax.interop import extract_all_buffers
 
   _, buffers = extract_all_buffers(module)
@@ -103,7 +106,7 @@ def _move_module(module, env):
     for p in prefix:
       owner = getattr(owner, p)
     try:
-      setattr(owner, attr, env.to_xla(tensor))
+      setattr(owner, attr, torch_to_local_cpu_xla(tensor, env))
     except Exception:  # pylint: disable=broad-except
       pass
 
@@ -268,14 +271,16 @@ class Generator:
     self._dec_seen, self._dec_threads = set(), {}
 
   def _put(self, array, spec):
-    return self._env.j2t_iso(jax.device_put(array, NamedSharding(self._mesh, spec)))
+    from diffusers_tpu.distributed import make_global_array
+    return self._env.j2t_iso(make_global_array(array, NamedSharding(self._mesh, spec)))
 
   def _put_torch(self, t, spec=P()):
     """A host torch tensor onto this generator's mesh (bf16 stays bf16)."""
     import jax.numpy as jnp
+    from diffusers_tpu.distributed import make_global_array
 
     if t.dtype == torch.bfloat16:
-      array = jax.device_put(t.view(torch.int16).numpy(), NamedSharding(self._mesh, spec))
+      array = make_global_array(t.view(torch.int16).numpy(), NamedSharding(self._mesh, spec))
       return self._env.j2t_iso(jax.lax.bitcast_convert_type(array, jnp.bfloat16))
     return self._put(t.numpy(), spec)
 
@@ -303,6 +308,7 @@ class Generator:
 
   def _inputs(self, prompts, height, width, encoded=None):
     """Padded contexts, per-sample RoPE, valid lengths; batch on ``cfg``."""
+    from diffusers_tpu.distributed import make_global_array
     if encoded is None:
       encoded = [self.encode(p) for p in prompts]
     longest = max(n for _, n in encoded)
@@ -315,7 +321,7 @@ class Generator:
       rows.append(embeds[:, :padded])
     context = torch.cat(rows) if len(rows) > 1 else rows[0]
     batch_spec = P("cfg") if len(rows) > 1 else P()
-    context = self._env.j2t_iso(jax.device_put(
+    context = self._env.j2t_iso(make_global_array(
         self._env.t2j_iso(context), NamedSharding(self._mesh, batch_spec)))
     with torchax_paused():
       rope = torch.cat([rope_table(self._model, height // 16, width // 16, n, padded)
@@ -328,6 +334,7 @@ class Generator:
   def export_stage0(self, path, prompt, negative_prompt="", height=1024, width=1024,
                     steps=50, guidance_scale=3.0, uncond_skip_layers=(22,), seed=42):
     """Save Stage 0 inputs (context, rope, kv_len, sinusoids, dts, latents) to .npz."""
+    from diffusers_tpu.distributed import is_main_process, to_host_numpy
     cfg = guidance_scale != 1.0
     prompts = [prompt, negative_prompt] if cfg else [prompt]
     context, rope, kv_len = self._inputs(prompts, height, width)
@@ -342,21 +349,22 @@ class Generator:
     gen = torch.Generator("cpu").manual_seed(seed)
     latents = torch.randn((1, 128, height // 16, width // 16), generator=gen, dtype=torch.float32).numpy()
     j = self._env.t2j_iso
-    ctx_np = np.asarray(j(context).astype(jax.numpy.float32))
-    rope_np = np.asarray(j(rope).astype(jax.numpy.float32))
-    kv_np = np.asarray(j(kv_len), dtype=np.int32)
-    np.savez(
-        path,
-        context=ctx_np,
-        rope=rope_np,
-        kv_len=kv_np,
-        sinusoids=sinusoids.astype(np.float32),
-        dts=dts,
-        latents=latents,
-        guidance=np.float32(guidance_scale),
-        skip_layers=skip_layers,
-    )
-    print(f"wrote Stage 0 inputs to {path} (context={ctx_np.shape}, rope={rope_np.shape}, steps={steps})", flush=True)
+    ctx_np = to_host_numpy(j(context).astype(jax.numpy.float32))
+    rope_np = to_host_numpy(j(rope).astype(jax.numpy.float32))
+    kv_np = to_host_numpy(j(kv_len)).astype(np.int32)
+    if is_main_process():
+      np.savez(
+          path,
+          context=ctx_np,
+          rope=rope_np,
+          kv_len=kv_np,
+          sinusoids=sinusoids.astype(np.float32),
+          dts=dts,
+          latents=latents,
+          guidance=np.float32(guidance_scale),
+          skip_layers=skip_layers,
+      )
+      print(f"wrote Stage 0 inputs to {path} (context={ctx_np.shape}, rope={rope_np.shape}, steps={steps})", flush=True)
 
   def denoise_steps(self, prompt, negative_prompt="", height=1024, width=1024, steps=50,
                     guidance_scale=3.0, uncond_skip_layers=(22,), seed=42):
@@ -792,8 +800,13 @@ def build_pipeline(repo, env, mesh, text_bucket=256, vae_eager=False,
   _move_module(lm.layers, env)
   _move_module(lm.norm, env)
   text_core = torchax.compile(TextCore(lm))
-  text_core.params = _shard(text_core.params, TEXT_SHARDINGS, mesh)
-  text_core.buffers = _shard(text_core.buffers, TEXT_SHARDINGS, mesh)
+  text_rules = (
+      {k: tuple("tensor" if a == _ALL else a for a in v) for k, v in TEXT_SHARDINGS.items()}
+      if mesh.size > 8 and "tensor" in mesh.shape and mesh.shape["tensor"] >= 4
+      else TEXT_SHARDINGS
+  )
+  text_core.params = _shard(text_core.params, text_rules, mesh)
+  text_core.buffers = _shard(text_core.buffers, text_rules, mesh)
   pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
   pipe.text_encoder = TextSplit(text_encoder, text_core, env, text_bucket, pad_id)
 
@@ -850,9 +863,9 @@ def bench(gen, env, prompt, negative_prompt, height, width, skip, reps=10,
                         ("JAX fp32, rows over chips", dict(mesh=gen._mesh)),
                         ("JAX bf16, rows over chips", dict(mesh=gen._mesh, dtype=jax.numpy.bfloat16))):
     params, fn = jax_vae.make_decoder(vae_dir, **kwargs)
-    x = lat if kwargs["mesh"] is not None else jax.device_put(lat, jax.devices()[0])
+    x = lat if kwargs["mesh"] is not None else jax.device_put(lat, jax.local_devices()[0])
     if kwargs["mesh"] is None:
-      params = jax.device_put(params, jax.devices()[0])
+      params = jax.device_put(params, jax.local_devices()[0])
     timed(f"VAE decode ({label})", lambda: fn(params, x), 3)
   print(f"=> 50 steps = {50 * c:.2f} s")
   if profile_dir:
@@ -1002,13 +1015,23 @@ def parse_args():
 
 
 def main():
+  from diffusers_tpu.distributed import (
+      init_jax_distributed,
+      is_main_process,
+      make_2d_host_mesh,
+      make_global_array,
+      to_host_numpy,
+  )
+
+  init_jax_distributed()
   args = parse_args()
   if args.lossy:
     args.fixed_m = True
     args.qk_fp8 = True
     if args.dit == "jax" and args.step_cache_thresh <= 0.0:
       args.step_cache_thresh = 0.08
-  print(args)
+  if is_main_process():
+    print(args, flush=True)
   if args.compile_cache_dir:
     cache = os.path.expanduser(args.compile_cache_dir)
     os.makedirs(cache, exist_ok=True)
@@ -1025,7 +1048,7 @@ def main():
     devices = jax.devices()[:args.chips or None]
     n_dev = len(devices)
     cfg = 2 if n_dev % 2 == 0 else 1
-    mesh = Mesh(mesh_utils.create_device_mesh((cfg, n_dev // cfg), devices), ("cfg", "tensor"))
+    mesh = make_2d_host_mesh(cfg, ("cfg", "tensor"), devices=devices)
     lat_np = np.load(args.decode_latents).astype(np.float32)
     dtype_name = args.vae_dtype
     if dtype_name == "auto":
@@ -1037,14 +1060,15 @@ def main():
         mesh=mesh,
         dtype=jnp.bfloat16 if dtype_name == "bf16" else jnp.float32,
     )
-    x = jax.device_put(lat_np, NamedSharding(mesh, P()))
-    img = np.asarray(jax.block_until_ready(dec_fn(params, x)))[0]
+    x = make_global_array(lat_np, NamedSharding(mesh, P()))
+    img = to_host_numpy(jax.block_until_ready(dec_fn(params, x)))[0]
     dt_cold = time.perf_counter() - t0
     t1 = time.perf_counter()
-    img = np.asarray(jax.block_until_ready(dec_fn(params, x)))[0]
+    img = to_host_numpy(jax.block_until_ready(dec_fn(params, x)))[0]
     dt_warm = time.perf_counter() - t1
-    Image.fromarray(img).save(args.output)
-    print(f"[stage3] decoded {lat_np.shape} ({dtype_name}) cold={dt_cold:.2f}s warm={dt_warm:.3f}s -> {args.output}", flush=True)
+    if is_main_process():
+      Image.fromarray(img).save(args.output)
+      print(f"[stage3] decoded {lat_np.shape} ({dtype_name}) cold={dt_cold:.2f}s warm={dt_warm:.3f}s -> {args.output}", flush=True)
     return
 
   height, width = (int(x) for x in (args.size.split("x") * 2)[:2])
@@ -1066,9 +1090,10 @@ def main():
     group = devices[r * per:(r + 1) * per]
     cfg = args.cfg or (2 if per % 2 == 0 and args.loop == "ours"
                        and args.guidance_scale != 1.0 else 1)
-    mesh = Mesh(mesh_utils.create_device_mesh((cfg, per // cfg), group), ("cfg", "tensor"))
-    print(f"replica {r}: chips {[d.id for d in group]}, mesh cfg={cfg} x tensor={per // cfg}, "
-          f"{devices[0].device_kind}")
+    mesh = make_2d_host_mesh(cfg, ("cfg", "tensor"), devices=group)
+    if is_main_process():
+      print(f"replica {r}: chips {[d.id for d in group]}, mesh cfg={cfg} x tensor={per // cfg}, "
+            f"{jax.local_devices()[0].device_kind}", flush=True)
     gen = build_pipeline(
         args.repo, env, mesh, args.text_bucket, args.vae_eager,
         not args.fused_ffn, args.attention, args.fixed_m, args.loop,
@@ -1084,7 +1109,8 @@ def main():
       gen.vae_dtype = args.vae_dtype
     gens.append(gen)
   gen = gens[0]
-  print(f"load: {time.perf_counter() - t0:.1f}s", flush=True)
+  if is_main_process():
+    print(f"load: {time.perf_counter() - t0:.1f}s", flush=True)
   if args.encode_only:
     skip = [int(x) for x in args.uncond_skip_layers.split(",") if x.strip()]
     gen.export_stage0(
@@ -1126,15 +1152,17 @@ def main():
       image = np.asarray(out.images[0])
       split = ""
     dt = time.perf_counter() - t0
-    print(f"run {i}: {dt:.2f}s{split}" + (" (includes compilation)" if i == 0 else ""),
-          flush=True)
+    if is_main_process():
+      print(f"run {i}: {dt:.2f}s{split}" + (" (includes compilation)" if i == 0 else ""),
+            flush=True)
 
   from PIL import Image
 
   if image.dtype != np.uint8:
     image = (image * 255).round().clip(0, 255).astype(np.uint8)
-  Image.fromarray(image).save(args.output)
-  print(f"wrote {args.output}")
+  if is_main_process():
+    Image.fromarray(image).save(args.output)
+    print(f"wrote {args.output}", flush=True)
 
 
 if __name__ == "__main__":

@@ -2497,16 +2497,20 @@ def build_sharded(
     ax = "cp"
     ax_size = 1
 
+  from diffusers_tpu.distributed import make_global_array
+
   for path, leaf in nnx.to_flat_state(state):
     name = ".".join(str(part) for part in path).removesuffix(".value")
-    arr = jnp.zeros(leaf.value.shape, leaf.value.dtype)
     if mesh is not None:
       spec = _spec_for(
           name, leaf.value.shape, sharding=sharding, axis_name=ax, axis_size=ax_size
       )
-      arr = jax.device_put(
-          arr, NamedSharding(mesh, spec, memory_kind=memory_kind)
+      arr_np = np.zeros(leaf.value.shape, dtype=np.dtype(leaf.value.dtype))
+      arr = make_global_array(
+          arr_np, NamedSharding(mesh, spec, memory_kind=memory_kind)
       )
+    else:
+      arr = jnp.zeros(leaf.value.shape, leaf.value.dtype)
     leaf.value = arr
   nnx.update(model, state)
   return model
@@ -2615,18 +2619,24 @@ def load_refiner(
 
         param = _resolve_param(model, key)
         want = param.value if hasattr(param, "value") else param[...]
-        arr_j = jnp.asarray(arr)
-        if arr_j.dtype != want.dtype:
-          arr_j = arr_j.astype(want.dtype)
-        if arr_j.shape != want.shape:
-          arr_j = arr_j.reshape(want.shape)
+        arr_np = np.asarray(arr)
+        want_np_dtype = np.dtype(want.dtype)
+        if arr_np.dtype != want_np_dtype:
+          arr_np = arr_np.astype(want_np_dtype)
+        if arr_np.shape != want.shape:
+          arr_np = arr_np.reshape(want.shape)
         if mesh is not None:
+          from diffusers_tpu.distributed import make_global_array
+
           spec = _spec_for(
               key, want.shape, sharding=sharding, axis_name=ax, axis_size=ax_size
           )
-          arr_j = jax.device_put(
-              arr_j, NamedSharding(mesh, spec, memory_kind=memory_kind)
+          arr_j = make_global_array(
+              np.ascontiguousarray(arr_np),
+              NamedSharding(mesh, spec, memory_kind=memory_kind),
           )
+        else:
+          arr_j = jnp.asarray(arr_np, dtype=want.dtype)
         results.append((key, arr_j))
     return results, skipped_bufs
 
@@ -2795,15 +2805,15 @@ def make_jitted_forward(
   )
 
   if use_outer_smap:
+    from diffusers_tpu.distributed import make_global_array
+
     n_v, n_a, n_t = layout.modality_lens
     mod_ids_np = np.concatenate([
         np.zeros((n_v,), dtype=np.int32),
         np.ones((n_a,), dtype=np.int32),
         np.full((n_t,), 2, dtype=np.int32),
     ])
-    mod_ids_sharded = jax.device_put(
-        jnp.asarray(mod_ids_np, dtype=jnp.int32), NamedSharding(mesh, P(axis,))
-    )
+    mod_ids_sharded = make_global_array(mod_ids_np, NamedSharding(mesh, P(axis,)))
     layer_specs = jax.tree_util.tree_map(lambda _: P(), tuple(seg_states))
 
     def _run_layers_local(layer_ss, x_loc, rope_loc, mod_loc, blen_loc):
@@ -2963,21 +2973,23 @@ def make_jitted_cfg_forward(
         segments.append((False, nnx.split(layers[k])[0], [k]))
     idx = j
 
+  from diffusers_tpu.distributed import device_put_global, make_global_array
+
   rep_sharding = NamedSharding(mesh, P())
-  pre_st = jax.tree.map(lambda x: jax.device_put(x, rep_sharding), pre_st)
-  post_st = jax.tree.map(lambda x: jax.device_put(x, rep_sharding), post_st)
+  pre_st = device_put_global(pre_st, rep_sharding)
+  post_st = device_put_global(post_st, rep_sharding)
 
   seg_states = []
   for is_scan, _gd, run in segments:
     if is_scan:
       st_list = [
-          jax.tree.map(lambda x: jax.device_put(x, rep_sharding), nnx.split(layers[k])[1])
+          device_put_global(nnx.split(layers[k])[1], rep_sharding)
           for k in run
       ]
       seg_states.append(_stack_layer_states_sharded(st_list, mesh))
     else:
       seg_states.append(
-          jax.tree.map(lambda x: jax.device_put(x, rep_sharding), nnx.split(layers[run[0]])[1])
+          device_put_global(nnx.split(layers[run[0]])[1], rep_sharding)
       )
 
   packed_state = (pre_st, tuple(seg_states), post_st)
@@ -2989,8 +3001,8 @@ def make_jitted_cfg_forward(
       np.ones((n_a,), dtype=np.int32),
       np.full((n_t,), 2, dtype=np.int32),
   ])
-  mod_ids_sharded = jax.device_put(
-      jnp.asarray(mod_ids_np, dtype=jnp.int32), NamedSharding(mesh, P(cp_axis,))
+  mod_ids_sharded = make_global_array(
+      mod_ids_np, NamedSharding(mesh, P(cp_axis,))
   )
   layer_specs = jax.tree_util.tree_map(lambda _: P(), tuple(seg_states))
 

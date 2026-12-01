@@ -127,12 +127,16 @@ class TextEncoder:
         out = h[0, :n].float().numpy()
       else:
         import torchax
+        from jax.sharding import NamedSharding
+        from jax.sharding import PartitionSpec as P
+        from diffusers_tpu.distributed import make_global_array, to_host_numpy
 
         torchax.enable_globally()
         try:
-          to = self.env.to_xla
+          rep = NamedSharding(self.mesh, P())
+          to = lambda t: self.env.j2t_iso(make_global_array(t, rep))
           h = self.core(to(embeds), to(cos), to(sin))
-          out = np.asarray(self.env.t2j_iso(h)[0, :n].astype(np.float32))
+          out = to_host_numpy(self.env.t2j_iso(h)[0, :n].astype(np.float32))
         finally:
           torchax.disable_globally()
     self.cache[text] = out

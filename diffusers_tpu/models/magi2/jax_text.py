@@ -1722,6 +1722,7 @@ def load(
   from jax.sharding import NamedSharding
 
   from ...safetensors_io import safe_open
+  from diffusers_tpu.distributed import make_global_array
 
   cfg = model.cfg
   keep_layers = model.keep_layers
@@ -1741,7 +1742,7 @@ def load(
       sharding = NamedSharding(
           mesh, spec_fn(parts, casted.ndim), memory_kind=memory_kind
       )
-      return jax.device_put(casted, sharding)
+      return make_global_array(casted, sharding)
     return jnp.asarray(casted, dtype=want_dtype)
 
   def _read_shard(shard_path: str):
@@ -1841,7 +1842,9 @@ def load_from_state_dict(
         )
       casted = np.asarray(sub_arr, dtype=np.dtype(want.dtype))
       if mesh is not None and spec_fn is not None:
-        val = jax.device_put(casted, NamedSharding(mesh, spec_fn(parts, casted.ndim)))
+        from diffusers_tpu.distributed import make_global_array
+
+        val = make_global_array(casted, NamedSharding(mesh, spec_fn(parts, casted.ndim)))
       else:
         val = jnp.asarray(casted, dtype=want.dtype)
       _set_param(param, val)
@@ -1987,10 +1990,12 @@ class Qwen35TextEncoder:
     )
 
     if self.mesh is not None:
+      from diffusers_tpu.distributed import make_global_array
+
       rep = NamedSharding(self.mesh, P())
-      ids = jax.device_put(ids_np, rep)
-      cos = jax.device_put(cos_np, rep)
-      sin = jax.device_put(sin_np, rep)
+      ids = make_global_array(ids_np, rep)
+      cos = make_global_array(cos_np, rep)
+      sin = make_global_array(sin_np, rep)
     else:
       ids = jnp.asarray(ids_np)
       cos = jnp.asarray(cos_np)

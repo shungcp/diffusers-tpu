@@ -340,8 +340,8 @@ def main():
   if rank == 0:
     np.save(args.save_latents, final_latents.cpu().float().numpy())
     print(f"wrote {args.save_latents}", flush=True)
-  dist.barrier()
-  dist.destroy_process_group()
+  from diffusers_tpu.backends import tt_common
+  tt_common.finalize_tpu_dist()
 
 
 if __name__ == "__main__":

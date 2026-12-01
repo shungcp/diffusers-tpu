@@ -176,6 +176,16 @@ def _quantize_fp8_impl(w: Any) -> tuple[Any, Any]:
 quantize_moe_fp8 = jax.jit(_quantize_fp8_impl) if jax is not None else _quantize_fp8_impl
 
 
+def _quantize_fp8_np(w_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+  """NumPy per-output-channel symmetric E4M3 quantization matching ``_quantize_fp8_impl``."""
+  w32 = w_np.astype(np.float32, copy=False)
+  amax = np.maximum(np.max(np.abs(w32), axis=-2, keepdims=True), np.float32(1e-8))
+  scale = amax / np.float32(448.0)
+  fp8_dt = np.dtype(jnp.dtype(jnp.float8_e4m3fn))
+  qw = np.clip(w32 / scale, -448.0, 448.0).astype(fp8_dt)
+  return np.ascontiguousarray(qw), np.ascontiguousarray(scale[..., None, :, :])
+
+
 def shard_routed_gate_up(
     w_gate_np: np.ndarray,
     w_up_np: np.ndarray,
@@ -216,25 +226,43 @@ def shard_routed_gate_up(
     )
     arr = jnp.asarray(arr_np, dtype=dtype) if dtype is not None else jnp.asarray(arr_np)
     del arr_np
-  else:
-    sharding = NamedSharding(mesh, P(axis_name, None, None, None, None))
-    idx_map = sharding.addressable_devices_indices_map(global_shape)
-    shards = []
+    if fp8:
+      qw, qsc = quantize_moe_fp8(arr)
+      del arr
+      return qw, qsc
+    return arr, None
+
+  sharding = NamedSharding(mesh, P(axis_name, None, None, None, None))
+  idx_map = sharding.addressable_devices_indices_map(global_shape)
+  if fp8:
+    scale_global_shape = (ep_size, num_heads, e_local, 1, 1, 2 * d_expert)
+    scale_sharding = NamedSharding(mesh, P(axis_name, None, None, None, None, None))
+    qw_shards = []
+    qsc_shards = []
     for dev, idx in idx_map.items():
       ep_sl = idx[0]
       g_s = np.transpose(g_view[:, ep_sl, :, :, :], (1, 0, 2, 3, 4))
       u_s = np.transpose(u_view[:, ep_sl, :, :, :], (1, 0, 2, 3, 4))
       gu_s = np.ascontiguousarray(np.concatenate([g_s, u_s], axis=-1))
-      if dtype is not None and gu_s.dtype != np.dtype(jnp.dtype(dtype)):
-        gu_s = gu_s.astype(jnp.dtype(dtype))
-      shards.append(jax.device_put(gu_s, dev))
-      del g_s, u_s, gu_s
-    arr = jax.make_array_from_single_device_arrays(global_shape, sharding, shards)
-
-  if fp8:
-    qw, qsc = quantize_moe_fp8(arr)
-    del arr
+      qw_s, qsc_s = _quantize_fp8_np(gu_s)
+      qw_shards.append(jax.device_put(qw_s, dev))
+      qsc_shards.append(jax.device_put(qsc_s, dev))
+      del g_s, u_s, gu_s, qw_s, qsc_s
+    qw = jax.make_array_from_single_device_arrays(global_shape, sharding, qw_shards)
+    qsc = jax.make_array_from_single_device_arrays(scale_global_shape, scale_sharding, qsc_shards)
     return qw, qsc
+
+  shards = []
+  for dev, idx in idx_map.items():
+    ep_sl = idx[0]
+    g_s = np.transpose(g_view[:, ep_sl, :, :, :], (1, 0, 2, 3, 4))
+    u_s = np.transpose(u_view[:, ep_sl, :, :, :], (1, 0, 2, 3, 4))
+    gu_s = np.ascontiguousarray(np.concatenate([g_s, u_s], axis=-1))
+    if dtype is not None and gu_s.dtype != np.dtype(jnp.dtype(dtype)):
+      gu_s = gu_s.astype(jnp.dtype(dtype))
+    shards.append(jax.device_put(gu_s, dev))
+    del g_s, u_s, gu_s
+  arr = jax.make_array_from_single_device_arrays(global_shape, sharding, shards)
   return arr, None
 
 
@@ -264,23 +292,39 @@ def shard_routed_down(
     arr_np = np.ascontiguousarray(np.transpose(d_view, (1, 0, 2, 3, 4)))
     arr = jnp.asarray(arr_np, dtype=dtype) if dtype is not None else jnp.asarray(arr_np)
     del arr_np
-  else:
-    sharding = NamedSharding(mesh, P(axis_name, None, None, None, None))
-    idx_map = sharding.addressable_devices_indices_map(global_shape)
-    shards = []
+    if fp8:
+      qw, qsc = quantize_moe_fp8(arr)
+      del arr
+      return qw, qsc
+    return arr, None
+
+  sharding = NamedSharding(mesh, P(axis_name, None, None, None, None))
+  idx_map = sharding.addressable_devices_indices_map(global_shape)
+  if fp8:
+    scale_global_shape = (ep_size, num_heads, e_local, 1, 1, d_head)
+    scale_sharding = NamedSharding(mesh, P(axis_name, None, None, None, None, None))
+    qw_shards = []
+    qsc_shards = []
     for dev, idx in idx_map.items():
       ep_sl = idx[0]
       d_s = np.ascontiguousarray(np.transpose(d_view[:, ep_sl, :, :, :], (1, 0, 2, 3, 4)))
-      if dtype is not None and d_s.dtype != np.dtype(jnp.dtype(dtype)):
-        d_s = d_s.astype(jnp.dtype(dtype))
-      shards.append(jax.device_put(d_s, dev))
-      del d_s
-    arr = jax.make_array_from_single_device_arrays(global_shape, sharding, shards)
-
-  if fp8:
-    qw, qsc = quantize_moe_fp8(arr)
-    del arr
+      qw_s, qsc_s = _quantize_fp8_np(d_s)
+      qw_shards.append(jax.device_put(qw_s, dev))
+      qsc_shards.append(jax.device_put(qsc_s, dev))
+      del d_s, qw_s, qsc_s
+    qw = jax.make_array_from_single_device_arrays(global_shape, sharding, qw_shards)
+    qsc = jax.make_array_from_single_device_arrays(scale_global_shape, scale_sharding, qsc_shards)
     return qw, qsc
+
+  shards = []
+  for dev, idx in idx_map.items():
+    ep_sl = idx[0]
+    d_s = np.ascontiguousarray(np.transpose(d_view[:, ep_sl, :, :, :], (1, 0, 2, 3, 4)))
+    if dtype is not None and d_s.dtype != np.dtype(jnp.dtype(dtype)):
+      d_s = d_s.astype(jnp.dtype(dtype))
+    shards.append(jax.device_put(d_s, dev))
+    del d_s
+  arr = jax.make_array_from_single_device_arrays(global_shape, sharding, shards)
   return arr, None
 
 

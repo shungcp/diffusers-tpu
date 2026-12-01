@@ -177,7 +177,8 @@ def make_mesh(chips, cfg_mode="dual", guidance=4.0, modality_guidance=None, cfg_
       shape = (1, chips)
   else:
     shape = (1, chips)
-  return Mesh(mesh_utils.create_device_mesh(shape, devs), ("cfg", "tensor"))
+  from diffusers_tpu.distributed import make_2d_host_mesh
+  return make_2d_host_mesh(shape[0], ("cfg", "tensor"), devices=devs)
 
 
 class Generator:
@@ -293,8 +294,9 @@ class Generator:
       return jnp.asarray(a)
     from jax.sharding import NamedSharding
     from jax.sharding import PartitionSpec as P
+    from diffusers_tpu.distributed import make_global_array
 
-    return jax.device_put(a, NamedSharding(m, P() if spec is None else spec))
+    return make_global_array(a, NamedSharding(m, P() if spec is None else spec))
 
   # -- conditioning ---------------------------------------------------------
 
@@ -614,7 +616,10 @@ def main():
       args.step_cache_thresh = 0.10
     if args.cfg_skip_after >= 1.0:
       args.cfg_skip_after = 0.72
-  print(args, flush=True)
+  from diffusers_tpu.distributed import init_jax_distributed, is_main_process, to_host_numpy
+  init_jax_distributed()
+  if is_main_process():
+    print(args, flush=True)
   if args.compile_cache_dir:
     cache = os.path.expanduser(args.compile_cache_dir)
     os.makedirs(cache, exist_ok=True)
@@ -630,7 +635,8 @@ def main():
       modality_guidance=args.modality_guidance,
       cfg_parallel=not args.no_cfg_parallel,
   )
-  print(f"mesh: {dict(mesh.shape)} ({chips} device(s), backend={args.dit_backend})", flush=True)
+  if is_main_process():
+    print(f"mesh: {dict(mesh.shape)} ({chips} device(s), backend={args.dit_backend})", flush=True)
 
   if args.encode_only:
     t0 = time.perf_counter()
@@ -642,22 +648,28 @@ def main():
     )
     cap, mask, lens = gen.conditioning(args.prompt, args.seed, args.template)
     lat_v, lat_a = gen.noise(args.seed)
-    np.savez(
-        args.encode_only,
-        cap=np.asarray(cap, np.float32),
-        mask=np.asarray(mask, bool),
-        lens=np.asarray(lens, np.int32),
-        lat_v=np.asarray(lat_v, np.float32),
-        lat_a=np.asarray(lat_a, np.float32),
-        sigmas=np.asarray(gen.sig, np.float32),
-        grid=np.asarray(gen.grid, np.int32),
-        ta=np.asarray([gen.ta], np.int32),
-        cfg_mode=np.asarray([args.cfg_mode]),
-        guidance=np.asarray([args.guidance], np.float32),
-        modality_guidance=np.asarray([gen.modality_guidance], np.float32),
-        dit_dir=np.asarray([gen.p["dit"]]),
-    )
-    print(f"[stage0] wrote {args.encode_only} ({time.perf_counter() - t0:.2f}s)", flush=True)
+    cap_np = to_host_numpy(cap).astype(np.float32)
+    mask_np = to_host_numpy(mask).astype(bool)
+    lens_np = to_host_numpy(lens).astype(np.int32)
+    lat_v_np = to_host_numpy(lat_v).astype(np.float32)
+    lat_a_np = to_host_numpy(lat_a).astype(np.float32)
+    if is_main_process():
+      np.savez(
+          args.encode_only,
+          cap=cap_np,
+          mask=mask_np,
+          lens=lens_np,
+          lat_v=lat_v_np,
+          lat_a=lat_a_np,
+          sigmas=np.asarray(gen.sig, np.float32),
+          grid=np.asarray(gen.grid, np.int32),
+          ta=np.asarray([gen.ta], np.int32),
+          cfg_mode=np.asarray([args.cfg_mode]),
+          guidance=np.asarray([args.guidance], np.float32),
+          modality_guidance=np.asarray([gen.modality_guidance], np.float32),
+          dit_dir=np.asarray([gen.p["dit"]]),
+      )
+      print(f"[stage0] wrote {args.encode_only} ({time.perf_counter() - t0:.2f}s)", flush=True)
     return
 
   if args.decode_latents:
@@ -669,12 +681,13 @@ def main():
         load_text=False, load_dit=False, load_vae=True,
     )
     frames, audio = gen.decode(data["lat_v"], data["lat_a"])
-    save_mp4(args.output, frames, audio, args.fps)
-    if args.save_npy:
-      stem = os.path.splitext(args.output)[0]
-      np.save(stem + "_frames.npy", frames)
-      np.save(stem + "_audio.npy", audio)
-    print(f"[stage3] wrote {args.output} ({frames.shape}, {len(audio) / SAMPLE_RATE:.2f} s audio, {time.perf_counter() - t0:.2f}s)", flush=True)
+    if is_main_process():
+      save_mp4(args.output, frames, audio, args.fps)
+      if args.save_npy:
+        stem = os.path.splitext(args.output)[0]
+        np.save(stem + "_frames.npy", frames)
+        np.save(stem + "_audio.npy", audio)
+      print(f"[stage3] wrote {args.output} ({frames.shape}, {len(audio) / SAMPLE_RATE:.2f} s audio, {time.perf_counter() - t0:.2f}s)", flush=True)
     return
 
   t0 = time.perf_counter()
@@ -686,20 +699,23 @@ def main():
       use_fixed_m=args.fixed_m, block_q=args.block_q, block_kv=args.block_kv,
       step_cache_thresh=args.step_cache_thresh, cfg_skip_after=args.cfg_skip_after,
   )
-  print(f"load: {time.perf_counter() - t0:.1f}s", flush=True)
+  if is_main_process():
+    print(f"load: {time.perf_counter() - t0:.1f}s", flush=True)
   for i in range(args.runs):
     t0 = time.perf_counter()
     frames, audio = gen(args.prompt, args.seed, args.template)
     split = ", ".join(f"{k} {v:.2f}" for k, v in gen.times.items())
     extra = f" stats={gen.stats}" if gen.stats else ""
-    print(f"run {i}: {time.perf_counter() - t0:.2f}s ({split}){extra}"
-          + (" (includes compilation)" if i == 0 else ""), flush=True)
-  save_mp4(args.output, frames, audio, args.fps)
-  if args.save_npy:
-    stem = os.path.splitext(args.output)[0]
-    np.save(stem + "_frames.npy", frames)
-    np.save(stem + "_audio.npy", audio)
-  print(f"wrote {args.output} ({frames.shape}, {len(audio) / SAMPLE_RATE:.2f} s audio)")
+    if is_main_process():
+      print(f"run {i}: {time.perf_counter() - t0:.2f}s ({split}){extra}"
+            + (" (includes compilation)" if i == 0 else ""), flush=True)
+  if is_main_process():
+    save_mp4(args.output, frames, audio, args.fps)
+    if args.save_npy:
+      stem = os.path.splitext(args.output)[0]
+      np.save(stem + "_frames.npy", frames)
+      np.save(stem + "_audio.npy", audio)
+    print(f"wrote {args.output} ({frames.shape}, {len(audio) / SAMPLE_RATE:.2f} s audio)", flush=True)
 
 
 if __name__ == "__main__":

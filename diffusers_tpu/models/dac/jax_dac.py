@@ -171,9 +171,16 @@ def make_decoder(path, mesh=None, dtype=jnp.float32):
   state, kwargs = load_state_folder(path) if _os.path.isdir(path) else load_state(path)
   params = decoder_params(state, kwargs, dtype)
   if mesh is not None:
-    params = jax.device_put(params, NamedSharding(mesh, P()))
-  fn = jax.jit(functools.partial(decode, rates=tuple(kwargs["decoder_rates"]),
-                 mesh=mesh, dtype=dtype))
+    from diffusers_tpu.distributed import device_put_global
+    rep = NamedSharding(mesh, P())
+    params = device_put_global(params, rep)
+    out_sharding = rep if jax.process_count() > 1 else None
+  else:
+    out_sharding = None
+  fn = jax.jit(
+      functools.partial(decode, rates=tuple(kwargs["decoder_rates"]), mesh=mesh, dtype=dtype),
+      out_shardings=out_sharding,
+  )
   return params, fn, kwargs
 
 

@@ -295,6 +295,7 @@ def _sdpa_with_sink_single_segment(
     sparse_block_q: int | None = None,
     sparse_block_kv: int | None = None,
     sparse_block_kv_compute: int | None = None,
+    kv_len: Any | None = None,
 ) -> Any:
   """Single-sample bidirectional SDPA + optional Attention Sink & block-sparsity.
 
@@ -309,6 +310,9 @@ def _sdpa_with_sink_single_segment(
       shift-invariant in K!). If False, run exact float32 reference attention.
     kv_table: Optional static block-sparsity table (per Q block, sorted list of
       KV block indices to visit). ``None`` runs dense attention.
+    kv_len: Optional scalar runtime valid sequence length (``<= S``) for
+      dynamic-KV masking when cond and uncond branches are padded to a shared
+      length under 2D ``("cfg", "tp")`` CFG-parallel execution.
   """
   hq = q_seg.shape[1]
   hkv = k_seg.shape[1]
@@ -321,7 +325,99 @@ def _sdpa_with_sink_single_segment(
   if use_splash and _splash is not None and head_dim % 128 == 0:
     if hq % hkv != 0:
       raise ValueError(f"num_heads_q={hq} must be divisible by num_heads_kv={hkv}")
-    if kv_table is not None and _sparse_splash is not None:
+    if kv_len is not None:
+      # 3-row scalar-prefetch operand: rows 0..1 = fixed-m zeros placeholder,
+      # row 2 = runtime kv_len (f32 holds every length < 2^24 exactly).
+      mk_arr = jnp.concatenate(
+          [
+              jnp.zeros((2, 1), jnp.float32),
+              jnp.full((1, 1), jnp.asarray(kv_len, jnp.float32), jnp.float32),
+          ],
+          axis=0,
+      )
+      if kv_table is not None and _sparse_splash is not None:
+        bq, bkv, bkvc = resolve_magi2_sparse_blocks(
+            seq_len,
+            block_q=sparse_block_q,
+            block_kv=sparse_block_kv,
+            block_kv_compute=sparse_block_kv_compute,
+        )
+
+        def _sparse_dyn_3d(q_3d, k_3d, v_3d):
+          q_orig_len = q_3d.shape[1]
+          kv_orig_len = k_3d.shape[1]
+          bsizes = _sparse_splash._local_blocks(
+              q_orig_len, kv_orig_len, bq, bkv, bkvc
+          )
+          q_scaled = q_3d * scale * _fixed_m_bound.LOG2_E
+          o_un, m_out, l_out = _sparse_splash._splash_attention_forward(
+              q_scaled.astype(jnp.bfloat16),
+              k_3d,
+              v_3d,
+              mk_arr,
+              bsizes,
+              q_seq_len=q_orig_len,
+              kv_seq_len=kv_orig_len,
+              use_fixed_m=False,
+              emit_residuals=True,
+              kv_table=kv_table,
+              dynamic_kv=True,
+          )
+          o_un = jnp.swapaxes(o_un, 1, 2)[:, :q_orig_len, :]
+          m_out = m_out[:, 0, :q_orig_len, None]
+          l_out = l_out[:, 0, :q_orig_len, None]
+          return o_un, m_out, l_out
+
+        o_unnorm, m, l = jax.vmap(_sparse_dyn_3d, in_axes=(0, 0, 0), out_axes=0)(
+            q_seg.astype(jnp.bfloat16),
+            k_seg.astype(jnp.bfloat16),
+            v_seg.astype(jnp.bfloat16),
+        )
+      else:
+        try:
+          blocks = _block_sizes.resolve_block_sizes(
+              seq_len, seq_len, head_dim, {}, "residual", _block_sizes.detect_spec()
+          )
+        except Exception:
+          blocks = {
+              "block_q": min(1024, seq_len),
+              "block_kv": min(1024, seq_len),
+              "block_kv_compute": min(512, seq_len),
+          }
+        bq = int(blocks["block_q"])
+        bkv = int(blocks["block_kv"])
+        bkvc = int(blocks["block_kv_compute"])
+
+        def _dense_dyn_3d(q_3d, k_3d, v_3d):
+          q_orig_len = q_3d.shape[1]
+          kv_orig_len = k_3d.shape[1]
+          bsizes = _splash._local_blocks(
+              q_orig_len, kv_orig_len, bq, bkv, bkvc
+          )
+          q_scaled = q_3d * scale * _fixed_m_bound.LOG2_E
+          o_un, m_out, l_out = _splash._splash_attention_forward(
+              q_scaled.astype(jnp.bfloat16),
+              k_3d,
+              v_3d,
+              mk_arr,
+              bsizes,
+              q_seq_len=q_orig_len,
+              kv_seq_len=kv_orig_len,
+              use_fixed_m=False,
+              emit_residuals=True,
+              dynamic_kv=True,
+          )
+          o_un = jnp.swapaxes(o_un, 1, 2)[:, :q_orig_len, :]
+          m_out = m_out[:, 0, :q_orig_len, None]
+          l_out = l_out[:, 0, :q_orig_len, None]
+          return o_un, m_out, l_out
+
+        o_unnorm, m, l = jax.vmap(_dense_dyn_3d, in_axes=(0, 0, 0), out_axes=0)(
+            q_seg.astype(jnp.bfloat16),
+            k_seg.astype(jnp.bfloat16),
+            v_seg.astype(jnp.bfloat16),
+        )
+    elif kv_table is not None and _sparse_splash is not None:
       bq, bkv, bkvc = resolve_magi2_sparse_blocks(
           seq_len,
           block_q=sparse_block_q,
@@ -366,6 +462,9 @@ def _sdpa_with_sink_single_segment(
       o_f32 = apply_residual_attention_sink(o_unnorm, m, l, sinks_local)
     else:
       o_f32 = o_unnorm / jnp.maximum(l, jnp.float32(1e-30))
+    if kv_len is not None:
+      valid_q = jnp.arange(seq_len, dtype=jnp.int32) < jnp.asarray(kv_len, jnp.int32)
+      o_f32 = jnp.where(valid_q[None, None, :, None], o_f32, jnp.float32(0.0))
     return o_f32.astype(out_dtype)
 
   if hkv != hq:
@@ -395,6 +494,9 @@ def _sdpa_with_sink_single_segment(
         k0, k1 = kj * bkv, min((kj + 1) * bkv, seq_len)
         mask_np[q0:q1, k0:k1] = True
     logits = jnp.where(jnp.asarray(mask_np)[None, None, :, :], logits, jnp.float32(-1e9))
+  if kv_len is not None:
+    valid_k = jnp.arange(seq_len, dtype=jnp.int32) < jnp.asarray(kv_len, jnp.int32)
+    logits = jnp.where(valid_k[None, None, None, :], logits, jnp.float32(-1e9))
   lse = jax.scipy.special.logsumexp(logits, axis=-1, keepdims=True)
   probs = jnp.exp(logits - lse)
   o_std = jnp.einsum(
@@ -410,6 +512,9 @@ def _sdpa_with_sink_single_segment(
     else:
       sink_nat = jax.scipy.special.logsumexp(sinks_f, axis=0)
     o_std = o_std * jax.nn.sigmoid(lse - sink_nat[None, :, None, None])
+  if kv_len is not None:
+    valid_q = jnp.arange(seq_len, dtype=jnp.int32) < jnp.asarray(kv_len, jnp.int32)
+    o_std = jnp.where(valid_q[None, None, :, None], o_std, jnp.float32(0.0))
   return o_std.astype(out_dtype)
 
 
@@ -693,6 +798,7 @@ def _build_modules():
         axis_name: str = "tp",
         use_splash: bool = False,
         sparse_kv_tables: Sequence[list[list[int]] | None] | None = None,
+        kv_len: Any | None = None,
     ) -> Any:
       s_local = x_sorted.shape[0]
       act_dtype = x_sorted.dtype
@@ -790,6 +896,7 @@ def _build_modules():
             if (sparse_kv_tables is not None and seg_i < len(sparse_kv_tables))
             else None
         )
+        seg_kv_len = kv_len if (kv_len is not None and len(sample_lens) == 1) else None
         o_s = _sdpa_with_sink_single_segment(
             q_s,
             k_s,
@@ -797,6 +904,7 @@ def _build_modules():
             sinks_local,
             use_splash=use_splash,
             kv_table=seg_table,
+            kv_len=seg_kv_len,
         )
         seg_outs.append(jnp.transpose(o_s[0], (1, 0, 2)))  # (seg, H_loc, D)
         offset = end
@@ -1044,6 +1152,7 @@ def _build_modules():
         moe_mode: str | None = None,
         capacity_factor: float | None = None,
         sparse_kv_tables: Sequence[list[list[int]] | None] | None = None,
+        kv_len: Any | None = None,
     ) -> Any:
       c = self.config
       s_local = hidden_states.shape[0]
@@ -1081,6 +1190,7 @@ def _build_modules():
             axis_name=axis_name,
             use_splash=use_splash,
             sparse_kv_tables=sparse_kv_tables,
+            kv_len=kv_len,
         )
         s_mid_flat, mlp_in, post_mix_m, comb_mix_m = mhc_fused_post_pre_tokamax(
             attn_out,
@@ -1132,6 +1242,7 @@ def _build_modules():
           axis_name=axis_name,
           use_splash=use_splash,
           sparse_kv_tables=sparse_kv_tables,
+          kv_len=kv_len,
       )
       s_mid = mhc_post(
           s,
@@ -1224,6 +1335,7 @@ def _build_modules():
         use_splash: bool | None = None,
         moe_mode: str | None = None,
         capacity_factor: float | None = None,
+        kv_len: Any | None = None,
     ) -> Any:
       """Run timestep overwrite + 40-layer block + PostAdapter on already-embedded tokens.
 
@@ -1280,6 +1392,7 @@ def _build_modules():
             use_splash=splash_flag,
             moe_mode=moe_mode,
             capacity_factor=capacity_factor,
+            kv_len=kv_len,
         )
 
       x_seq = x_sorted[inv_perm_local]
@@ -1297,6 +1410,7 @@ def _build_modules():
         use_splash: bool | None = None,
         moe_mode: str | None = None,
         capacity_factor: float | None = None,
+        kv_len: Any | None = None,
     ) -> Any:
       """Full ``PreAdapter`` + block + ``PostAdapter`` on one device / inside ``shard_map``."""
       mod_ids = jnp.where(
@@ -1315,6 +1429,7 @@ def _build_modules():
           use_splash=use_splash,
           moe_mode=moe_mode,
           capacity_factor=capacity_factor,
+          kv_len=kv_len,
       )
 
     def __call__(
@@ -1506,6 +1621,11 @@ def make_jitted_forward(
   seg_lens = tuple(int(v) for v in sample_lens)
   ax = model.axis_name
   cp_size = int(dict(mesh.shape).get(ax, 1)) if mesh is not None else 1
+  cfg_axis = (
+      "cfg"
+      if (mesh is not None and "cfg" in mesh.axis_names and int(mesh.shape["cfg"]) > 1)
+      else None
+  )
   layers = list(model.layers)
 
   # Use scanned path whenever there is a contiguous identical run of >= 3 layers.
@@ -1532,6 +1652,43 @@ def make_jitted_forward(
 
   if not has_scan:
     graphdef, state = nnx.split(model)
+    if mesh is not None and cfg_axis is not None:
+      state_specs = build_sharded_state_specs(state, axis_name=ax)
+
+      def _body_cfg(st, x_l, rope_l, mod_l, time_l, kv_len_l):
+        mdl = nnx.merge(graphdef, st)
+        call = mdl.forward_embedded_local if embedded_input else mdl.forward_local
+        s_branch = int(x_l.shape[1]) * cp_size
+        out = call(
+            x_l[0],
+            rope_l[0],
+            mod_l[0],
+            sample_lens=(s_branch,),
+            time_token_sequence_local=time_l[0] if (has_time and time_l is not None) else None,
+            cp_size=cp_size,
+            use_splash=use_splash,
+            moe_mode=moe_mode,
+            capacity_factor=capacity_factor,
+            kv_len=kv_len_l[0] if kv_len_l is not None else None,
+        )
+        return out[None, ...]
+
+      sharded = jax.shard_map(
+          _body_cfg,
+          mesh=mesh,
+          in_specs=(
+              state_specs,
+              P(cfg_axis, ax, None),
+              P(cfg_axis, ax, None),
+              P(cfg_axis, ax),
+              P(cfg_axis, ax, None) if has_time else None,
+              P(cfg_axis,),
+          ),
+          out_specs=P(cfg_axis, ax, None),
+          check_vma=False,
+      )
+      return jax.jit(sharded), state
+
     if mesh is not None and cp_size > 1:
       state_specs = build_sharded_state_specs(state, axis_name=ax)
 
@@ -1617,7 +1774,18 @@ def make_jitted_forward(
     t_lens = tuple(int(v) for v in target_lens)
     t_tables = tuple(sparse_kv_tables) if sparse_kv_tables is not None else None
 
-    def _run_local(st, x_l, rope_l, mod_l, time_l, *, _cp: int):
+    def _run_local(
+        st,
+        x_l,
+        rope_l,
+        mod_l,
+        time_l,
+        *,
+        _cp: int,
+        kv_len: Any | None = None,
+        branch_lens: tuple[int, ...] | None = None,
+    ):
+      active_lens = t_lens if branch_lens is None else branch_lens
       pre_s, layer_ss, post_s = st
       mod_ids = jnp.where(
           mod_l == MODALITY_TIME,
@@ -1661,13 +1829,14 @@ def make_jitted_forward(
                 inv_perm_local,
                 mod_ids_sorted,
                 group_sizes,
-                sample_lens=t_lens,
+                sample_lens=active_lens,
                 cp_size=_cp,
                 axis_name=ax,
                 use_splash=splash_flag,
                 moe_mode=moe_mode,
                 capacity_factor=capacity_factor,
                 sparse_kv_tables=t_tables,
+                kv_len=kv_len,
             )
             return nxt, None
 
@@ -1681,17 +1850,49 @@ def make_jitted_forward(
               inv_perm_local,
               mod_ids_sorted,
               group_sizes,
-              sample_lens=t_lens,
+              sample_lens=active_lens,
               cp_size=_cp,
               axis_name=ax,
               use_splash=splash_flag,
               moe_mode=moe_mode,
               capacity_factor=capacity_factor,
               sparse_kv_tables=t_tables,
+              kv_len=kv_len,
           )
 
       x_seq = x_sorted[inv_perm_local]
       return nnx.merge(post_gd, post_s)(x_seq, mod_ids)
+
+    if mesh is not None and cfg_axis is not None:
+      def _body_cfg_scanned(st, xl, rl, ml, tl, kvl):
+        s_branch = int(xl.shape[1]) * cp_size
+        out = _run_local(
+            st,
+            xl[0],
+            rl[0],
+            ml[0],
+            tl[0] if (has_time and tl is not None) else None,
+            _cp=cp_size,
+            kv_len=kvl[0] if kvl is not None else None,
+            branch_lens=(s_branch,),
+        )
+        return out[None, ...]
+
+      sharded = jax.shard_map(
+          _body_cfg_scanned,
+          mesh=mesh,
+          in_specs=(
+              packed_specs,
+              P(cfg_axis, ax, None),
+              P(cfg_axis, ax, None),
+              P(cfg_axis, ax),
+              P(cfg_axis, ax, None) if has_time else None,
+              P(cfg_axis,),
+          ),
+          out_specs=P(cfg_axis, ax, None),
+          check_vma=False,
+      )
+      return jax.jit(sharded)
 
     if mesh is not None and cp_size > 1:
       sharded = jax.shard_map(
@@ -1746,6 +1947,7 @@ def _read_weight_map(checkpoint_dir: str | Path) -> dict[str, str]:
 
 def _put_replicated(arr_np: np.ndarray, mesh: Any, target_dtype: Any) -> Any:
   from jax.sharding import NamedSharding, PartitionSpec as P
+  from diffusers_tpu.distributed import make_global_array
 
   dt = jnp.dtype(target_dtype)
   if arr_np.dtype != np.dtype(dt):
@@ -1753,7 +1955,7 @@ def _put_replicated(arr_np: np.ndarray, mesh: Any, target_dtype: Any) -> Any:
   arr_np = np.ascontiguousarray(arr_np)
   if mesh is None:
     return jnp.asarray(arr_np, dtype=dt)
-  return jax.device_put(arr_np, NamedSharding(mesh, P()))
+  return make_global_array(arr_np, NamedSharding(mesh, P()))
 
 
 def _convert_grouped_linear_np(

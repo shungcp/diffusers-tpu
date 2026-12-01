@@ -37,6 +37,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from . import tt_common
 from .layerwise_offload import _stage_h2d
 from .magi2_kernels_tt import build_torchtpu_hooks
 from ..models.magi2.config import (
@@ -44,10 +45,18 @@ from ..models.magi2.config import (
     Magi2PreviewConfig,
 )
 from ..models.magi2.jax_pipeline import (
+    MODALITY_AUDIO,
+    MODALITY_TEXT,
+    MODALITY_VIDEO,
     build_preview_packing_plan,
     generate_initial_noise,
 )
-from ..models.magi2.rope_and_ops import FlowUniPCMultistepScheduler
+from ..models.magi2.rope_and_ops import (
+    FlowUniPCMultistepScheduler,
+    _get_coords_np,
+    build_preview_rope_coords,
+    elementwise_fourier_embed,
+)
 from ..models.magi2.torch_preview_dit import (
     Magi2PreviewTransformerTorch,
     load_torch_preview_from_safetensors,
@@ -56,26 +65,16 @@ from ..models.magi2.torch_preview_dit import (
 )
 
 
-def _init_tpu_dist() -> tuple[int, int, torch.device, str, Any]:
-  """Initialize ``torch_tpu`` device and ``tpu_dist`` process group."""
-  import torch_tpu  # noqa: F401 — registers torch.device("tpu")
+def _init_tpu_dist() -> dict[str, Any]:
+  """Initialize ``torch_tpu`` device and 2D ``(outer, inner)`` ``tpu_dist`` groups.
 
-  rank = int(os.environ.get("RANK", "0"))
+  - ``world == 8`` (v7x-8): ``outer_size=1, inner_size=8`` (100% unchanged).
+  - ``world == 16`` (v7x-16): ``outer_size=2, inner_size=8`` (CFG=2 across hosts x
+    100% intra-host CP=8/EP=8).
+  """
   world = int(os.environ.get("WORLD_SIZE", "1"))
-  if world > 1:
-    dist.init_process_group(
-        backend="tpu_dist",
-        init_method="env://",
-        world_size=world,
-        rank=rank,
-    )
-    pg = dist.new_group(list(range(world)), backend="tpu_dist")
-    group_name = pg.group_name
-  else:
-    pg = None
-    group_name = ""
-  device = torch.device("tpu")
-  return rank, world, device, group_name, pg
+  outer_size = 2 if (world >= 16 and world % 2 == 0 and world % 8 == 0) else 1
+  return tt_common.init_tpu_dist_2d(outer_size=outer_size, require_exact=True)
 
 
 def _sync() -> None:
@@ -190,6 +189,9 @@ class CompiledMagi2PreviewTT:
       use_compile: bool = True,
       use_spmd_safe: bool = True,
       sparse_spec: tuple[int, int, int] | None = None,
+      cfg_rank: int = 0,
+      cp_rank: int = 0,
+      cp_size: int | None = None,
   ) -> None:
     self.model = model
     self.sample_lens = tuple(int(s) for s in sample_lens)
@@ -197,6 +199,11 @@ class CompiledMagi2PreviewTT:
     self.aot_group = max(1, int(aot_group))
     self.use_compile = use_compile
     self.sparse_spec = sparse_spec
+    self.cfg_rank = int(cfg_rank)
+    self.cp_rank = int(cp_rank)
+    self.cp_size = (
+        int(os.environ.get("WORLD_SIZE", "1")) if cp_size is None else int(cp_size)
+    )
 
     persist_dir = os.environ.get("DT_AOT_PERSIST", "").strip()
     if persist_dir == "0":
@@ -210,7 +217,6 @@ class CompiledMagi2PreviewTT:
         return compiled
       import hashlib
 
-      rank_str = os.environ.get("RANK", "0")
       world_str = os.environ.get("WORLD_SIZE", "1")
       first_moe = getattr(self.model.layers[2], "mlp", None) if len(self.model.layers) > 2 else None
       first_attn = getattr(self.model.layers[2], "attention", None) if len(self.model.layers) > 2 else None
@@ -234,6 +240,8 @@ class CompiledMagi2PreviewTT:
           self.sample_lens,
           self.aot_group,
           world_str,
+          self.cfg_rank,
+          self.cp_size,
           str(self.model.dtype),
           os.environ.get("DT_MAGI2_AG_CAP_FACTOR", ""),
           model_fp8,
@@ -263,14 +271,14 @@ class CompiledMagi2PreviewTT:
               with open(bin_path, "rb") as f:
                 art = torch.compiler.load_compiled_function(f, f_globals=globals())
               art_holder[0] = art
-              if rank_str == "0":
+              if self.cfg_rank == 0 and self.cp_rank == 0:
                 print(
                     f"  [aot] loaded {os.path.basename(bin_path)} in {time.perf_counter() - t_ld:.2f}s",
                     flush=True,
                 )
               return art(*args)
             except Exception as exc:
-              if rank_str == "0":
+              if self.cfg_rank == 0 and self.cp_rank == 0:
                 print(
                     f"  [aot] cached {os.path.basename(bin_path)} unusable ({type(exc).__name__}); recompiling",
                     flush=True,
@@ -278,14 +286,15 @@ class CompiledMagi2PreviewTT:
           try:
             art = compiled.aot_compile((args, {}))
             art_holder[0] = art
-            if rank_str == "0" and hasattr(art, "save_compiled_function"):
+            if self.cp_rank == 0 and hasattr(art, "save_compiled_function"):
               tmp_p = f"{bin_path}.tmp.{os.getpid()}"
               art.save_compiled_function(tmp_p)
               os.replace(tmp_p, bin_path)
-              print(f"  [aot] saved {os.path.basename(bin_path)}", flush=True)
+              if self.cfg_rank == 0:
+                print(f"  [aot] saved {os.path.basename(bin_path)}", flush=True)
             return art(*args)
           except Exception as exc:
-            if rank_str == "0":
+            if self.cfg_rank == 0 and self.cp_rank == 0:
               print(
                   f"  [aot] fallback to torch.compile for {prog_tag} ({type(exc).__name__}: {str(exc)[:120]})",
                   flush=True,
@@ -552,8 +561,15 @@ def _run_torchtpu_stage2_refiner(
     device: torch.device,
     h2d_fn: Any,
     say: Any,
+    outer_size: int = 1,
+    outer_rank: int = 0,
+    inner_size: int | None = None,
+    inner_rank: int | None = None,
+    outer_pg: Any = None,
+    inner_pg: Any = None,
+    inner_group_name: str = "",
 ) -> np.ndarray:
-  """Run Stage 2 1080p 6.72B Refiner natively in ``torch_tpu`` (DP=2 x CP=4)."""
+  """Run Stage 2 1080p 6.72B Refiner natively in ``torch_tpu`` (DP=2 x CP=4/8)."""
   import gc
   import math
   from ..models.magi2.config import Magi2RefinerConfig
@@ -597,31 +613,47 @@ def _run_torchtpu_stage2_refiner(
       raise ValueError(f"--refiner-radius must be 'rt,rh,rw' (got {args.refiner_radius!r})")
     ref_radius = (parts_r[0], parts_r[1], parts_r[2])
 
-  # DP=2 x CP=4 CFG-parallel subgroups when world >= 2 and even (v7x-8: ranks [0..3] cond, [4..7] uncond).
+  # DP=2 x CP CFG-parallel subgroups when world >= 2 and even
+  # (v7x-8: ranks [0..3] cond, [4..7] uncond; v7x-16: reuse inner_pg / outer_pg!).
   use_dp2 = (
       world >= 2
       and world % 2 == 0
       and ref_cfg_obj.num_heads_q % (world // 2) == 0
       and ref_cfg_obj.num_heads_kv % (world // 2) == 0
   )
-  cp_size = (world // 2) if use_dp2 else world
-  cfg_rank = (rank // cp_size) if use_dp2 else 0
-  cp_rank = (rank % cp_size) if use_dp2 else rank
-
-  if use_dp2:
-    cp_pg_0 = dist.new_group(list(range(0, cp_size)), backend="tpu_dist")
-    cp_pg_1 = dist.new_group(list(range(cp_size, world)), backend="tpu_dist")
-    my_cp_pg = cp_pg_0 if cfg_rank == 0 else cp_pg_1
-    my_cp_group_name = my_cp_pg.group_name
-    my_cfg_pg = None
-    for r0 in range(cp_size):
-      pair_pg = dist.new_group([r0, r0 + cp_size], backend="tpu_dist")
-      if rank in (r0, r0 + cp_size):
-        my_cfg_pg = pair_pg
+  if (
+      use_dp2
+      and outer_size == 2
+      and inner_pg is not None
+      and outer_pg is not None
+      and inner_size is not None
+      and inner_rank is not None
+  ):
+    cp_size = int(inner_size)
+    cfg_rank = int(outer_rank)
+    cp_rank = int(inner_rank)
+    my_cp_pg = inner_pg
+    my_cp_group_name = inner_group_name
+    my_cfg_pg = outer_pg
   else:
-    my_cp_pg = dist.group.WORLD if world > 1 else None
-    my_cp_group_name = my_cp_pg.group_name if my_cp_pg is not None else ""
-    my_cfg_pg = None
+    cp_size = (world // 2) if use_dp2 else world
+    cfg_rank = (rank // cp_size) if use_dp2 else 0
+    cp_rank = (rank % cp_size) if use_dp2 else rank
+
+    if use_dp2:
+      cp_pg_0 = dist.new_group(list(range(0, cp_size)), backend="tpu_dist")
+      cp_pg_1 = dist.new_group(list(range(cp_size, world)), backend="tpu_dist")
+      my_cp_pg = cp_pg_0 if cfg_rank == 0 else cp_pg_1
+      my_cp_group_name = my_cp_pg.group_name
+      my_cfg_pg = None
+      for r0 in range(cp_size):
+        pair_pg = dist.new_group([r0, r0 + cp_size], backend="tpu_dist")
+        if rank in (r0, r0 + cp_size):
+          my_cfg_pg = pair_pg
+    else:
+      my_cp_pg = dist.group.WORLD if world > 1 else None
+      my_cp_group_name = my_cp_pg.group_name if my_cp_pg is not None else ""
+      my_cfg_pg = None
 
   # Shared tail bucket so cond & uncond have identical total_seq_len.
   block_vol = ref_cfg_obj.block_t_size * ref_cfg_obj.block_h_size * ref_cfg_obj.block_w_size
@@ -880,9 +912,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
   import gc
+  import math
 
   args = _parse_args(argv)
-  rank, world, device, group_name, pg = _init_tpu_dist()
+  topo = _init_tpu_dist()
+  rank = int(topo["rank"])
+  world = int(topo["world"])
+  device = topo["device"]
+  outer_size = int(topo["outer_size"])
+  inner_size = int(topo["inner_size"])
+  outer_rank = int(topo["outer_rank"])
+  inner_rank = int(topo["inner_rank"])
+  outer_pg = topo["outer_pg"]
+  inner_pg = topo["inner_pg"]
+  inner_group_name = str(topo["inner_group_name"])
+  use_cfg_parallel_s1 = outer_size == 2
 
   def say(msg: str) -> None:
     if rank == 0:
@@ -968,19 +1012,20 @@ def main(argv: list[str] | None = None) -> None:
       stage1_audio_np = stage1_audio_np[None, ...]
   else:
     say(
-        f"[torchtpu_magi2] mode={args.mode} world={world} res={args.resolution} "
+        f"[torchtpu_magi2] mode={args.mode} world={world} "
+        f"(outer={outer_size}xinner={inner_size}) res={args.resolution} "
         f"vid_thw=({vid_t},{lat_h},{lat_w}) aud_t={aud_t} fp8={args.fp8} "
         f"lossy={args.lossy} sparse_w={args.sparse_window} refiner={run_refiner} "
         f"aot_group={args.aot_group} compile={not args.no_compile}"
     )
 
-    # 1. Stream EP-sharded Stage 1 weights directly to TPU HBM.
+    # 1. Stream EP-sharded Stage 1 weights directly to TPU HBM (intra-host EP=inner_size).
     t0 = time.perf_counter()
     model = load_torch_preview_from_safetensors(
         preview_dir,
         config=cfg,
-        ep_rank=rank,
-        ep_size=world,
+        ep_rank=inner_rank,
+        ep_size=inner_size,
         dtype=torch.bfloat16,
         fp8_moe=args.fp8,
         max_workers=1,
@@ -999,25 +1044,78 @@ def main(argv: list[str] | None = None) -> None:
     say(f"[torchtpu_magi2] Direct-to-TPU streaming load done in {t_load:.2f}s.")
 
     # 2. Build exact sequence packing plan (matches jax_pipeline bit-for-bit!).
-    plan = build_preview_packing_plan(
-        video_thw=(vid_t, lat_h, lat_w),
-        audio_len=aud_t,
-        cond_txt_len=int(cond_txt_np.shape[0]),
-        uncond_txt_len=int(uncond_txt_np.shape[0]),
-        ref_img_hws=[],
-        cp_size=world,
-        head_dim=cfg.head_dim,
-        rope_temperature=cfg.rope_temperature,
-    )
-    s_padded = int(plan["s_padded"])
-    s_loc = s_padded // world
-    s_cond, s_uncond = int(plan["sample_lens"][0]), int(plan["sample_lens"][1])
     n_vid = vid_t * lat_h * lat_w
     rpf = lat_h * lat_w
-    say(
-        f"[torchtpu_magi2] Packed seq: S_cond={s_cond} S_uncond={s_uncond} "
-        f"pad={plan['pad_size']} S_padded={s_padded} (S_local={s_loc}/rank)"
-    )
+    if use_cfg_parallel_s1:
+      # Multi-host CFG-parallel (v7x-16): Host 0 packs cond only, Host 1 packs uncond only.
+      my_txt_np = cond_txt_np if outer_rank == 0 else uncond_txt_np
+      l_my = int(my_txt_np.shape[0])
+      mod_my = np.concatenate([
+          np.full((n_vid,), MODALITY_VIDEO, dtype=np.int32),
+          np.full((aud_t,), MODALITY_AUDIO, dtype=np.int32),
+          np.full((l_my,), MODALITY_TEXT, dtype=np.int32),
+      ])
+      tk_my = np.concatenate([
+          np.full((n_vid,), 2, dtype=np.int32),
+          np.full((aud_t,), 2, dtype=np.int32),
+          np.full((l_my,), 1, dtype=np.int32),
+      ])
+      s_my = int(mod_my.shape[0])
+      align_to = math.lcm(48, max(1, inner_size)) if inner_size > 1 else 1
+      s_padded = math.ceil(s_my / align_to) * align_to
+      pad_sz = s_padded - s_my
+      coords_my = build_preview_rope_coords(
+          (vid_t, lat_h, lat_w), aud_t, l_my, [], spatial_rope_interpolation="extra"
+      )
+      if pad_sz > 0:
+        coords_my = np.concatenate(
+            [coords_my, _get_coords_np((pad_sz, 1, 1), (pad_sz, 1, 1))], axis=0
+        )
+        mod_my = np.concatenate(
+            [mod_my, np.full((pad_sz,), MODALITY_TEXT, dtype=np.int32)], axis=0
+        )
+        tk_my = np.concatenate([tk_my, np.zeros((pad_sz,), dtype=np.int32)], axis=0)
+      rope_my = elementwise_fourier_embed(
+          coords_my, head_dim=cfg.head_dim, temperature=cfg.rope_temperature
+      )
+      plan = {
+          "sample_lens": (s_my,),
+          "s_padded": s_padded,
+          "pad_size": pad_sz,
+          "rope_all": rope_my,
+          "mod_all": mod_my,
+          "time_kind_all": tk_my,
+      }
+      s_loc = s_padded // inner_size
+      s_cond = n_vid + aud_t + int(cond_txt_np.shape[0])
+      s_uncond = n_vid + aud_t + int(uncond_txt_np.shape[0])
+      active_sample_lens: tuple[int, ...] = (s_my,)
+      say(
+          f"[torchtpu_magi2] CFG-parallel packed seq (CFG=2 x CP={inner_size}): "
+          f"S_cond={s_cond} S_uncond={s_uncond} host0_pad={pad_sz} "
+          f"host0_S_padded={s_padded} (S_local={s_loc}/rank)"
+      )
+    else:
+      my_txt_np = None
+      plan = build_preview_packing_plan(
+          video_thw=(vid_t, lat_h, lat_w),
+          audio_len=aud_t,
+          cond_txt_len=int(cond_txt_np.shape[0]),
+          uncond_txt_len=int(uncond_txt_np.shape[0]),
+          ref_img_hws=[],
+          cp_size=inner_size,
+          head_dim=cfg.head_dim,
+          rope_temperature=cfg.rope_temperature,
+      )
+      s_padded = int(plan["s_padded"])
+      pad_sz = int(plan["pad_size"])
+      s_loc = s_padded // inner_size
+      s_cond, s_uncond = int(plan["sample_lens"][0]), int(plan["sample_lens"][1])
+      active_sample_lens = (s_cond, s_uncond)
+      say(
+          f"[torchtpu_magi2] Packed seq: S_cond={s_cond} S_uncond={s_uncond} "
+          f"pad={pad_sz} S_padded={s_padded} (S_local={s_loc}/rank)"
+      )
 
     # Resolve Stage 1 acceleration knobs (matching jax_pipeline.py).
     cache_thresh = (
@@ -1037,7 +1135,8 @@ def main(argv: list[str] | None = None) -> None:
         0.08 if (args.lossy and args.step_cache_tail == 0.10) else float(args.step_cache_tail)
     )
     use_step_cache = cache_thresh > 0.0
-    use_cfg_skip = cfg_skip_after < 1.0
+    # Disable cond-only CFG skip under CFG-parallel (cond & uncond already run simultaneously!).
+    use_cfg_skip = (not use_cfg_parallel_s1) and (cfg_skip_after < 1.0)
     use_sparse_attn = int(args.sparse_window) > 0 and (not args.dense_attention)
     sparse_dense_steps = max(0, int(args.sparse_dense_steps))
     sparse_spec = (n_vid, rpf, int(args.sparse_window)) if use_sparse_attn else None
@@ -1052,14 +1151,14 @@ def main(argv: list[str] | None = None) -> None:
 
     # 3. Pre-register all single-chip Pallas jax_ops and build runners (all share `model`, 0 extra HBM!).
     hooks = build_torchtpu_hooks(
-        rank=rank,
-        world=world,
-        group_name=group_name,
+        rank=inner_rank,
+        world=inner_size,
+        group_name=inner_group_name,
         s_total=s_padded,
-        sample_lens=(s_cond, s_uncond),
+        sample_lens=active_sample_lens,
         device=device,
         num_heads_q=cfg.num_heads_q,
-        e_local=cfg.moe_num_experts // world,
+        e_local=cfg.moe_num_experts // inner_size,
         top_k=cfg.moe_top_k,
         route_scale=cfg.moe_route_scale,
         cap_factor=args.cap_factor,
@@ -1068,24 +1167,27 @@ def main(argv: list[str] | None = None) -> None:
     )
     runner = CompiledMagi2PreviewTT(
         model,
-        sample_lens=(s_cond, s_uncond),
+        sample_lens=active_sample_lens,
         hooks=hooks,
         aot_group=args.aot_group,
         use_compile=not args.no_compile,
         use_spmd_safe=not args.no_spmd_safe,
+        cfg_rank=outer_rank,
+        cp_rank=inner_rank,
+        cp_size=inner_size,
     )
 
     sp_runner = None
     if use_sparse_attn:
       sp_hooks = build_torchtpu_hooks(
-          rank=rank,
-          world=world,
-          group_name=group_name,
+          rank=inner_rank,
+          world=inner_size,
+          group_name=inner_group_name,
           s_total=s_padded,
-          sample_lens=(s_cond, s_uncond),
+          sample_lens=active_sample_lens,
           device=device,
           num_heads_q=cfg.num_heads_q,
-          e_local=cfg.moe_num_experts // world,
+          e_local=cfg.moe_num_experts // inner_size,
           top_k=cfg.moe_top_k,
           route_scale=cfg.moe_route_scale,
           cap_factor=args.cap_factor,
@@ -1095,17 +1197,20 @@ def main(argv: list[str] | None = None) -> None:
       )
       sp_runner = CompiledMagi2PreviewTT(
           model,
-          sample_lens=(s_cond, s_uncond),
+          sample_lens=active_sample_lens,
           hooks=sp_hooks,
           aot_group=args.aot_group,
           use_compile=not args.no_compile,
           use_spmd_safe=not args.no_spmd_safe,
           sparse_spec=sparse_spec,
+          cfg_rank=outer_rank,
+          cp_rank=inner_rank,
+          cp_size=inner_size,
       )
 
     def _build_local_static_tensors(rope_all_np, mod_all_np, tk_all_np, s_tot_len: int):
-      sl = s_tot_len // world
-      l_i, h_i = rank * sl, (rank + 1) * sl
+      sl = s_tot_len // inner_size
+      l_i, h_i = inner_rank * sl, (inner_rank + 1) * sl
       r_t = torch.from_numpy(np.ascontiguousarray(rope_all_np[l_i:h_i])).to(device=device, dtype=torch.float32)
       m_raw = mod_all_np[l_i:h_i]
       m_ids = np.where(m_raw == 3, 2, m_raw).astype(np.int64)
@@ -1138,7 +1243,7 @@ def main(argv: list[str] | None = None) -> None:
     cond_runner = None
     sp_cond_runner = None
     if use_cfg_skip:
-      pad_cond_len = (-s_cond) % world
+      pad_cond_len = (-s_cond) % inner_size
       s_padded_cond = s_cond + pad_cond_len
       rope_c_np = plan["rope_all"][:s_cond]
       mod_c_np = plan["mod_all"][:s_cond]
@@ -1153,14 +1258,14 @@ def main(argv: list[str] | None = None) -> None:
       ) = _build_local_static_tensors(rope_c_np, mod_c_np, tk_c_np, s_padded_cond)
 
       cond_hooks = build_torchtpu_hooks(
-          rank=rank,
-          world=world,
-          group_name=group_name,
+          rank=inner_rank,
+          world=inner_size,
+          group_name=inner_group_name,
           s_total=s_padded_cond,
           sample_lens=(s_cond,),
           device=device,
           num_heads_q=cfg.num_heads_q,
-          e_local=cfg.moe_num_experts // world,
+          e_local=cfg.moe_num_experts // inner_size,
           top_k=cfg.moe_top_k,
           route_scale=cfg.moe_route_scale,
           cap_factor=args.cap_factor,
@@ -1174,17 +1279,20 @@ def main(argv: list[str] | None = None) -> None:
           aot_group=args.aot_group,
           use_compile=not args.no_compile,
           use_spmd_safe=not args.no_spmd_safe,
+          cfg_rank=outer_rank,
+          cp_rank=inner_rank,
+          cp_size=inner_size,
       )
       if use_sparse_attn:
         sp_cond_hooks = build_torchtpu_hooks(
-            rank=rank,
-            world=world,
-            group_name=group_name,
+            rank=inner_rank,
+            world=inner_size,
+            group_name=inner_group_name,
             s_total=s_padded_cond,
             sample_lens=(s_cond,),
             device=device,
             num_heads_q=cfg.num_heads_q,
-            e_local=cfg.moe_num_experts // world,
+            e_local=cfg.moe_num_experts // inner_size,
             top_k=cfg.moe_top_k,
             route_scale=cfg.moe_route_scale,
             cap_factor=args.cap_factor,
@@ -1200,6 +1308,9 @@ def main(argv: list[str] | None = None) -> None:
             use_compile=not args.no_compile,
             use_spmd_safe=not args.no_spmd_safe,
             sparse_spec=sparse_spec,
+            cfg_rank=outer_rank,
+            cp_rank=inner_rank,
+            cp_size=inner_size,
         )
 
     def _fp32_linear(lin: torch.nn.Linear, x_t: torch.Tensor) -> torch.Tensor:
@@ -1209,9 +1320,17 @@ def main(argv: list[str] | None = None) -> None:
 
     # Pre-embed static text & pad tokens once via PreAdapter on TPU (fp32 HIGHEST!).
     with torch.no_grad():
-      txt_cond_emb = _fp32_linear(model.pre_adapter.text_embedder, torch.from_numpy(cond_txt_np).to(device)).to(torch.bfloat16)
-      txt_uncond_emb = _fp32_linear(model.pre_adapter.text_embedder, torch.from_numpy(uncond_txt_np).to(device)).to(torch.bfloat16)
-      pad_sz = int(plan["pad_size"])
+      if use_cfg_parallel_s1:
+        assert my_txt_np is not None
+        my_txt_emb = _fp32_linear(
+            model.pre_adapter.text_embedder, torch.from_numpy(my_txt_np).to(device)
+        ).to(torch.bfloat16)
+        txt_cond_emb = None
+        txt_uncond_emb = None
+      else:
+        my_txt_emb = None
+        txt_cond_emb = _fp32_linear(model.pre_adapter.text_embedder, torch.from_numpy(cond_txt_np).to(device)).to(torch.bfloat16)
+        txt_uncond_emb = _fp32_linear(model.pre_adapter.text_embedder, torch.from_numpy(uncond_txt_np).to(device)).to(torch.bfloat16)
       if pad_sz > 0:
         pad_emb = model.pre_adapter.text_embedder.bias.to(torch.bfloat16).unsqueeze(0).expand(pad_sz, -1).contiguous()
       else:
@@ -1256,33 +1375,80 @@ def main(argv: list[str] | None = None) -> None:
         v_emb = _fp32_linear(model.pre_adapter.video_embedder, v_flat).to(torch.bfloat16)
         a_emb = _fp32_linear(model.pre_adapter.audio_embedder, latent_a_tpu[0]).to(torch.bfloat16)
 
-        parts = [v_emb, a_emb, txt_cond_emb, v_emb, a_emb, txt_uncond_emb]
-        if pad_sz > 0:
-          parts.append(pad_emb)
-        x_emb_local = torch.cat(parts, dim=0)[lo:hi].clone()
-        time_local = _make_time_local(raw_t, tk_mask_noisy_full, tk_base_full)
+        if use_cfg_parallel_s1:
+          assert my_txt_emb is not None
+          parts = [v_emb, a_emb, my_txt_emb]
+          if pad_sz > 0:
+            parts.append(pad_emb)
+          x_emb_local = torch.cat(parts, dim=0)[lo:hi].clone()
+          time_local = _make_time_local(raw_t, tk_mask_noisy_full, tk_base_full)
 
-        active_r = sp_runner if (use_sparse and sp_runner is not None) else runner
-        out_local = active_r.forward_embedded_local(
-            x_emb_local, rope_local, mod_ids_local, mod_ids_sorted,
-            group_sizes, perm_local, inv_perm_local, time_local,
-        )
+          active_r = sp_runner if (use_sparse and sp_runner is not None) else runner
+          out_local = active_r.forward_embedded_local(
+              x_emb_local, rope_local, mod_ids_local, mod_ids_sorted,
+              group_sizes, perm_local, inv_perm_local, time_local,
+          )
 
-        if world > 1:
-          out_all = torch.empty((world * out_local.shape[0], out_local.shape[1]), device=out_local.device, dtype=out_local.dtype)
-          dist.all_gather_into_tensor(out_all, out_local.contiguous(), group=pg)
+          if inner_size > 1:
+            out_all = torch.empty(
+                (inner_size * out_local.shape[0], out_local.shape[1]),
+                device=out_local.device,
+                dtype=out_local.dtype,
+            )
+            dist.all_gather_into_tensor(out_all, out_local.contiguous(), group=inner_pg)
+          else:
+            out_all = out_local
+
+          my_v = (
+              out_all[0:n_vid, : cfg.video_in_channels]
+              .reshape(vid_t, lat_h, lat_w, cfg.video_in_channels)
+              .permute(3, 0, 1, 2)
+              .unsqueeze(0)
+              .float()
+              .contiguous()
+          )
+          my_a = out_all[n_vid : n_vid + aud_t, : cfg.audio_in_channels].unsqueeze(0).float().contiguous()
+
+          # Exchange (my_v, my_a) across outer_pg ([k, k+8], 1-hop Z-axis ICI).
+          v_pair = torch.empty((2, *my_v.shape), device=device, dtype=torch.float32)
+          dist.all_gather_into_tensor(v_pair, my_v, group=outer_pg)
+          a_pair = torch.empty((2, *my_a.shape), device=device, dtype=torch.float32)
+          dist.all_gather_into_tensor(a_pair, my_a, group=outer_pg)
+          cond_v, uncond_v = v_pair[0], v_pair[1]
+          cond_a, uncond_a = a_pair[0], a_pair[1]
         else:
-          out_all = out_local
+          assert txt_cond_emb is not None and txt_uncond_emb is not None
+          parts = [v_emb, a_emb, txt_cond_emb, v_emb, a_emb, txt_uncond_emb]
+          if pad_sz > 0:
+            parts.append(pad_emb)
+          x_emb_local = torch.cat(parts, dim=0)[lo:hi].clone()
+          time_local = _make_time_local(raw_t, tk_mask_noisy_full, tk_base_full)
 
-        cond_v = out_all[0:n_vid, : cfg.video_in_channels].reshape(vid_t, lat_h, lat_w, cfg.video_in_channels).permute(3, 0, 1, 2).unsqueeze(0)
-        cond_a = out_all[n_vid : n_vid + aud_t, : cfg.audio_in_channels].unsqueeze(0)
-        uncond_v = out_all[s_cond : s_cond + n_vid, : cfg.video_in_channels].reshape(vid_t, lat_h, lat_w, cfg.video_in_channels).permute(3, 0, 1, 2).unsqueeze(0)
-        uncond_a = out_all[s_cond + n_vid : s_cond + n_vid + aud_t, : cfg.audio_in_channels].unsqueeze(0)
+          active_r = sp_runner if (use_sparse and sp_runner is not None) else runner
+          out_local = active_r.forward_embedded_local(
+              x_emb_local, rope_local, mod_ids_local, mod_ids_sorted,
+              group_sizes, perm_local, inv_perm_local, time_local,
+          )
 
-        dv = (cond_v - uncond_v).float()
-        da = (cond_a - uncond_a).float()
-        v_cfg = uncond_v.float() + float(args.video_cfg) * dv
-        a_cfg = uncond_a.float() + float(args.audio_cfg) * da
+          if inner_size > 1:
+            out_all = torch.empty(
+                (inner_size * out_local.shape[0], out_local.shape[1]),
+                device=out_local.device,
+                dtype=out_local.dtype,
+            )
+            dist.all_gather_into_tensor(out_all, out_local.contiguous(), group=inner_pg)
+          else:
+            out_all = out_local
+
+          cond_v = out_all[0:n_vid, : cfg.video_in_channels].reshape(vid_t, lat_h, lat_w, cfg.video_in_channels).permute(3, 0, 1, 2).unsqueeze(0).float()
+          cond_a = out_all[n_vid : n_vid + aud_t, : cfg.audio_in_channels].unsqueeze(0).float()
+          uncond_v = out_all[s_cond : s_cond + n_vid, : cfg.video_in_channels].reshape(vid_t, lat_h, lat_w, cfg.video_in_channels).permute(3, 0, 1, 2).unsqueeze(0).float()
+          uncond_a = out_all[s_cond + n_vid : s_cond + n_vid + aud_t, : cfg.audio_in_channels].unsqueeze(0).float()
+
+        dv = cond_v - uncond_v
+        da = cond_a - uncond_a
+        v_cfg = uncond_v + float(args.video_cfg) * dv
+        a_cfg = uncond_a + float(args.audio_cfg) * da
         if return_delta:
           return v_cfg, a_cfg, dv, da
         return v_cfg, a_cfg
@@ -1302,6 +1468,7 @@ def main(argv: list[str] | None = None) -> None:
         v_emb = _fp32_linear(model.pre_adapter.video_embedder, v_flat).to(torch.bfloat16)
         a_emb = _fp32_linear(model.pre_adapter.audio_embedder, latent_a_tpu[0]).to(torch.bfloat16)
 
+        assert txt_cond_emb is not None
         parts = [v_emb, a_emb, txt_cond_emb]
         if pad_cond_len > 0:
           parts.append(pad_cond_emb)
@@ -1316,9 +1483,9 @@ def main(argv: list[str] | None = None) -> None:
             group_sizes_c, perm_local_c, inv_perm_local_c, time_local_c,
         )
 
-        if world > 1:
-          out_all = torch.empty((world * out_local.shape[0], out_local.shape[1]), device=out_local.device, dtype=out_local.dtype)
-          dist.all_gather_into_tensor(out_all, out_local.contiguous(), group=pg)
+        if inner_size > 1:
+          out_all = torch.empty((inner_size * out_local.shape[0], out_local.shape[1]), device=out_local.device, dtype=out_local.dtype)
+          dist.all_gather_into_tensor(out_all, out_local.contiguous(), group=inner_pg)
         else:
           out_all = out_local
 
@@ -1549,7 +1716,7 @@ def main(argv: list[str] | None = None) -> None:
         say(f"[torchtpu_magi2] Saved Stage 1 latents to {lat_path}")
 
     # Explicitly free 113.93B Stage 1 model before optional Stage 2 1080p Refiner!
-    del model, runner, hooks, txt_cond_emb, txt_uncond_emb, pad_emb
+    del model, runner, hooks, txt_cond_emb, txt_uncond_emb, my_txt_emb, pad_emb
     if sp_runner is not None:
       del sp_runner
     if cond_runner is not None:
@@ -1559,7 +1726,7 @@ def main(argv: list[str] | None = None) -> None:
     gc.collect()
     _sync()
 
-  # Optional Stage 2 1080p Refiner natively in torch_tpu (DP=2 x CP=4).
+  # Optional Stage 2 1080p Refiner natively in torch_tpu (DP=2 x CP=4/8).
   if run_refiner and stage1_video_np is not None and stage1_audio_np is not None:
     if ref_noise_np is None or ref_noise_np.shape[2] != stage1_video_np.shape[2] * 2 - 1:
       _, _, ref_noise_np = generate_initial_noise(
@@ -1588,11 +1755,18 @@ def main(argv: list[str] | None = None) -> None:
         device=device,
         h2d_fn=_fast_h2d_no_pin,
         say=say,
+        outer_size=outer_size,
+        outer_rank=outer_rank,
+        inner_size=inner_size,
+        inner_rank=inner_rank,
+        outer_pg=outer_pg,
+        inner_pg=inner_pg,
+        inner_group_name=inner_group_name,
     )
 
   if world > 1:
-    dist.barrier()
-    dist.destroy_process_group()
+    from diffusers_tpu.backends import tt_common
+    tt_common.finalize_tpu_dist()
 
 
 if __name__ == "__main__":

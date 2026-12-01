@@ -1,5 +1,7 @@
 # TPU v7x (Ironwood) Optimization Guide & Benchmarks / TPU v7x 硬件架构与优化指南
 
+> Looking for multi-host **`v7x-16` (`2×2×2`, 2 hosts × 8 TensorCores)** sharding strategies, GKE deployment best practices, and 16-core benchmarks? See [**`docs/tpu_v7x_16.md`**](./tpu_v7x_16.md). / 查看双机 **`v7x-16`（`2×2×2`，16 逻辑核）** 分片策略、GKE 多机最佳实践与实测台账，请见 [**`docs/tpu_v7x_16.md`**](./tpu_v7x_16.md)。
+
 ## 1. Hardware Architecture & Device Accounting / 硬件架构与 Device 计数口径
 
 Understanding the physical vs. logical topology of **TPU v7x (Ironwood)** is essential for interpreting multi-device benchmarks, memory capacity, and kernel tiling:

@@ -281,22 +281,27 @@ def make(vae_dir, mesh=None, dtype=jnp.float32, chunk=None, rows=("cfg", "tensor
   frames) both run that many latent frames at a time after frame 0, cache
   threaded through -- the same result in a fraction of the memory."""
   params, config = load(vae_dir, dtype)
+  rep = NamedSharding(mesh, P()) if mesh is not None else None
   if mesh is not None:
-    params = jax.device_put(params, NamedSharding(mesh, P()))
+    from diffusers_tpu.distributed import device_put_global, make_global_array
+    params = device_put_global(params, rep)
   kw = dict(mesh=mesh, dtype=dtype, rows=rows, spatial_axis=spatial_axis)
   enc_c = jax.jit(lambda p, v, c: encode_chunk(p, config, v, c, **kw))
   dec_c = jax.jit(lambda p, z, c: decode_chunk(p, config, z, c, to_uint8=to_uint8, **kw))
+  _gather = (lambda a: make_global_array(a, rep)) if (rep is not None and jax.process_count() > 1) else None
 
   def run(fn, p, x, first, step, cat_axis=2):
     if chunk is None:
-      return fn(p, x, {})[0]
+      res = fn(p, x, {})[0]
+      return _gather(res) if _gather is not None else res
     outs, cache = [], {}
     bounds = [0, first] + list(range(first + step, x.shape[2], step)) + [x.shape[2]]
     bounds = sorted(set(bounds))
     for a, b in zip(bounds[:-1], bounds[1:]):
       out, cache = fn(p, x[:, :, a:b], cache)
       outs.append(out)
-    return jnp.concatenate(outs, cat_axis)
+    res = jnp.concatenate(outs, cat_axis)
+    return _gather(res) if _gather is not None else res
 
   enc = lambda p, video: run(enc_c, p, video, 1, 4 * (chunk or 1), cat_axis=2)
   dec = lambda p, latents: run(dec_c, p, latents, 1, chunk or 1, cat_axis=(1 if to_uint8 else 2))

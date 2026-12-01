@@ -182,8 +182,16 @@ def make(path, mesh=None, dtype=jnp.bfloat16, to_uint8=False):
   """(params on ``mesh``, config, jitted ``latents -> video``)."""
   params, config = load_omnivae(path, dtype)
   if mesh is not None:
-    params = jax.device_put(params, NamedSharding(mesh, P()))
-  fn = jax.jit(lambda p, z: decode(p, config, z, mesh=mesh, dtype=dtype, to_uint8=to_uint8))
+    from diffusers_tpu.distributed import device_put_global
+    rep = NamedSharding(mesh, P())
+    params = device_put_global(params, rep)
+    out_sharding = rep if jax.process_count() > 1 else None
+  else:
+    out_sharding = None
+  fn = jax.jit(
+      lambda p, z: decode(p, config, z, mesh=mesh, dtype=dtype, to_uint8=to_uint8),
+      out_shardings=out_sharding,
+  )
   return params, config, fn
 
 

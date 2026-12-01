@@ -529,8 +529,8 @@ def main():
     )
     say(f"[stage1] wrote {args.out_latents}", flush=True)
   if world > 1:
-    dist.barrier()
-    dist.destroy_process_group()
+    from diffusers_tpu.backends import tt_common
+    tt_common.finalize_tpu_dist()
 
 
 if __name__ == "__main__":

@@ -75,10 +75,15 @@ def _shard_map(fn, *, mesh, in_specs, out_specs, check_vma=False):
 
 
 def _put_replicated(arr_np: np.ndarray, mesh: Any | None, target_dtype: Any) -> Any:
-  arr_j = jnp.asarray(arr_np, dtype=target_dtype)
+  from diffusers_tpu.distributed import make_global_array
+
+  dt = jnp.dtype(target_dtype)
+  if arr_np.dtype != np.dtype(dt):
+    arr_np = arr_np.astype(np.dtype(dt))
+  arr_np = np.ascontiguousarray(arr_np)
   if mesh is None:
-    return arr_j
-  return jax.device_put(arr_j, NamedSharding(mesh, P()))
+    return jnp.asarray(arr_np, dtype=dt)
+  return make_global_array(arr_np, NamedSharding(mesh, P()))
 
 
 @dataclass
@@ -279,9 +284,10 @@ def _stack_layer_dicts(
   rep_sh = NamedSharding(mesh, P()) if mesh is not None else None
   for k in keys:
     arrs = [d[k] for d in layer_dicts]
-    st = jnp.stack(arrs, axis=0)
     if rep_sh is not None:
-      st = jax.device_put(st, rep_sh)
+      st = jax.jit(lambda xs: jnp.stack(xs, axis=0), out_shardings=rep_sh)(arrs)
+    else:
+      st = jnp.stack(arrs, axis=0)
     out[k] = st
   return out
 
@@ -294,6 +300,8 @@ def _group_refiner_segments(
     mesh: Any | None,
 ) -> tuple[list[tuple[bool, int, list[int]]], tuple[dict[str, Any], ...]]:
   """Group contiguous identical layers (e.g. layers 2..27) for ``jax.lax.scan``."""
+  from diffusers_tpu.distributed import device_put_global
+
   n_layers = len(layers)
 
   def _sig(li: int) -> int:
@@ -326,7 +334,7 @@ def _group_refiner_segments(
     else:
       d = layers[run[0]]
       if rep_sh is not None:
-        d = jax.tree.map(lambda x: jax.device_put(x, rep_sh), d)
+        d = device_put_global(d, rep_sh)
       seg_states.append(d)
   return segments, tuple(seg_states)
 
@@ -465,14 +473,16 @@ def make_torchax_refiner_jitted_forward(
   segments, seg_states = _group_refiner_segments(
       cfg, bundle.layers, scan_layers=scan_layers, mesh=mesh
   )
+  from diffusers_tpu.distributed import device_put_global, make_global_array
+
   rep_sh = NamedSharding(mesh, P()) if mesh is not None else None
   pre_st = (
-      jax.tree.map(lambda x: jax.device_put(x, rep_sh), bundle.pre_params)
+      device_put_global(bundle.pre_params, rep_sh)
       if rep_sh is not None
       else bundle.pre_params
   )
   post_st = (
-      jax.tree.map(lambda x: jax.device_put(x, rep_sh), bundle.post_params)
+      device_put_global(bundle.post_params, rep_sh)
       if rep_sh is not None
       else bundle.post_params
   )
@@ -493,9 +503,10 @@ def make_torchax_refiner_jitted_forward(
       np.ones((n_a,), dtype=np.int32),
       np.full((n_t,), 2, dtype=np.int32),
   ])
-  mod_ids_j = jnp.asarray(mod_ids_np, dtype=jnp.int32)
   if use_shard_map and mesh is not None and axis is not None:
-    mod_ids_j = jax.device_put(mod_ids_j, NamedSharding(mesh, P(axis,)))
+    mod_ids_j = make_global_array(mod_ids_np, NamedSharding(mesh, P(axis,)))
+  else:
+    mod_ids_j = jnp.asarray(mod_ids_np, dtype=jnp.int32)
 
   hooks = _build_torchax_refiner_hooks(
       env,
@@ -608,9 +619,11 @@ def make_torchax_refiner_cfg_jitted_forward(
   segments, seg_states = _group_refiner_segments(
       cfg, bundle.layers, scan_layers=scan_layers, mesh=mesh
   )
+  from diffusers_tpu.distributed import device_put_global, make_global_array
+
   rep_sh = NamedSharding(mesh, P())
-  pre_st = jax.tree.map(lambda x: jax.device_put(x, rep_sh), bundle.pre_params)
-  post_st = jax.tree.map(lambda x: jax.device_put(x, rep_sh), bundle.post_params)
+  pre_st = device_put_global(bundle.pre_params, rep_sh)
+  post_st = device_put_global(bundle.post_params, rep_sh)
   packed_state = (pre_st, seg_states, post_st)
 
   n_v, n_a, n_t = layout.modality_lens
@@ -619,8 +632,8 @@ def make_torchax_refiner_cfg_jitted_forward(
       np.ones((n_a,), dtype=np.int32),
       np.full((n_t,), 2, dtype=np.int32),
   ])
-  mod_ids_sharded = jax.device_put(
-      jnp.asarray(mod_ids_np, dtype=jnp.int32), NamedSharding(mesh, P(cp_axis,))
+  mod_ids_sharded = make_global_array(
+      mod_ids_np, NamedSharding(mesh, P(cp_axis,))
   )
   layer_specs = jax.tree_util.tree_map(lambda _: P(), seg_states)
 

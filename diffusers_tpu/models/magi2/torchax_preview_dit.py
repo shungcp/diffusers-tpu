@@ -75,10 +75,15 @@ _MOE_SHARDED_KEYS = frozenset({
 
 
 def _put_replicated(arr_np: np.ndarray, mesh: Any, target_dtype: Any) -> Any:
-  arr_j = jnp.asarray(arr_np, dtype=target_dtype)
+  from diffusers_tpu.distributed import make_global_array
+
+  dt = jnp.dtype(target_dtype)
+  if arr_np.dtype != np.dtype(dt):
+    arr_np = arr_np.astype(np.dtype(dt))
+  arr_np = np.ascontiguousarray(arr_np)
   if mesh is None:
-    return arr_j
-  return jax.device_put(arr_j, NamedSharding(mesh, P()))
+    return jnp.asarray(arr_np, dtype=dt)
+  return make_global_array(arr_np, NamedSharding(mesh, P()))
 
 
 def _convert_grouped_linear_torch_np(
@@ -123,10 +128,12 @@ def _stack_moe_layer_dicts(
       out_sharding = NamedSharding(mesh, out_spec)
       fn = jax.jit(lambda xs: jnp.stack(xs, axis=0), out_shardings=out_sharding)
       stacked[k] = fn(arrs)
+    elif mesh is not None:
+      stacked[k] = jax.jit(
+          lambda xs: jnp.stack(xs, axis=0), out_shardings=NamedSharding(mesh, P())
+      )(arrs)
     else:
       stacked[k] = jnp.stack(arrs, axis=0)
-      if mesh is not None:
-        stacked[k] = jax.device_put(stacked[k], NamedSharding(mesh, P()))
     for a in arrs:
       if hasattr(a, "delete"):
         try:
@@ -357,11 +364,14 @@ def pack_torch_model_for_torchax(
         arr_sh = np.ascontiguousarray(
             arr_np.reshape(H, ep_size, e_loc, d1, d2).transpose(1, 0, 2, 3, 4)
         )
-        arr_j = jnp.asarray(arr_sh)
         if mesh is not None:
-          arr_j = jax.device_put(
-              arr_j, NamedSharding(mesh, P(axis_name, None, None, None, None))
+          from diffusers_tpu.distributed import make_global_array
+
+          arr_j = make_global_array(
+              arr_sh, NamedSharding(mesh, P(axis_name, None, None, None, None))
           )
+        else:
+          arr_j = jnp.asarray(arr_sh)
         out[k] = arr_j
       else:
         out[k] = _put_replicated(arr_np, mesh, jnp.asarray(arr_np).dtype)
@@ -415,12 +425,18 @@ def make_torchax_jitted_forward(
   Returns ``(jitted_fn, packed_params)`` with identical invocation signature to
   ``jax_preview_dit.make_jitted_forward``:
     ``out = jitted_fn(packed_params, x, rope_or_coords, modality_mapping, time_token_sequence)``
+  (or 6-arg with ``kv_lens`` on a 2D ``("cfg", "tp")`` mesh).
   """
   os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
   import torchax
 
   env = torchax.default_env()
   cp_size = int(mesh.shape[axis_name]) if mesh is not None else 1
+  cfg_axis = (
+      "cfg"
+      if (mesh is not None and "cfg" in mesh.axis_names and int(mesh.shape["cfg"]) > 1)
+      else None
+  )
   tokamax_mhc = use_tokamax_mhc() if use_tokamax is None else bool(use_tokamax)
 
   # Build meta-device PyTorch template modules (zero host RAM!).
@@ -466,45 +482,6 @@ def make_torchax_jitted_forward(
   ):
     t_lens = tuple(int(v) for v in target_lens)
     t_tables = tuple(sparse_kv_tables) if sparse_kv_tables is not None else None
-
-    def _attn_with_sink_hook(q_t, k_t, v_t, sinks_t, slens, _scale):
-      q_j, k_j, v_j, sinks_j = env.t2j_iso((q_t, k_t, v_t, sinks_t))
-      s_total, h_loc, d = q_j.shape
-      if cp_size > 1:
-        rank = jax.lax.axis_index(axis_name)
-        sinks_loc = jax.lax.dynamic_slice_in_dim(
-            sinks_j, rank * h_loc, h_loc, axis=1
-        )
-      else:
-        sinks_loc = sinks_j
-
-      # (S_total, H_loc, D) -> (1, H_loc, S_total, D)
-      q_bhsd = jnp.swapaxes(q_j, 0, 1)[None, :, :, :]
-      k_bhsd = jnp.swapaxes(k_j, 0, 1)[None, :, :, :]
-      v_bhsd = jnp.swapaxes(v_j, 0, 1)[None, :, :, :]
-
-      outs = []
-      offset = 0
-      for seg_i, sl in enumerate(slens):
-        seg_table = (
-            t_tables[seg_i]
-            if (t_tables is not None and seg_i < len(t_tables))
-            else None
-        )
-        o_seg = _sdpa_with_sink_single_segment(
-            q_bhsd[:, :, offset : offset + sl, :],
-            k_bhsd[:, :, offset : offset + sl, :],
-            v_bhsd[:, :, offset : offset + sl, :],
-            sinks_loc,
-            use_splash=use_splash,
-            kv_table=seg_table,
-        )
-        outs.append(jnp.swapaxes(o_seg[0], 0, 1))  # (sl, H_loc, D)
-        offset += sl
-      if offset < s_total:
-        outs.append(jnp.zeros((s_total - offset, h_loc, d), dtype=q_j.dtype))
-      out_j = outs[0] if len(outs) == 1 else jnp.concatenate(outs, axis=0)
-      return env.j2t_iso(out_j)
 
     def _mh_moe_hook(x_t, gate_t, bias_t, wgu_t, wdn_t, wgus_t, wdns_t):
       x_j, gate_j, bias_j, wgu_j, wdn_j = env.t2j_iso(
@@ -578,19 +555,63 @@ def make_torchax_jitted_forward(
           env.j2t_iso(cm_next),
       )
 
-    hooks = Magi2TpuHooks(
-        attn_with_sink=_attn_with_sink_hook,
-        grouped_linear=_grouped_linear_hook,
-        mh_moe_routed=_mh_moe_hook,
-        mhc_pre=_mhc_pre_hook if tokamax_mhc else None,
-        mhc_post=_mhc_post_hook if tokamax_mhc else None,
-        mhc_fused_post_pre=_mhc_fpp_hook if tokamax_mhc else None,
-        ulysses_scatter_head_gather_seq=_ulysses_s2h_hook if cp_size > 1 else None,
-        ulysses_scatter_seq_gather_head=_ulysses_h2s_hook if cp_size > 1 else None,
-        ep_size=cp_size,
-    )
+    def _build_hooks(kv_len_j: Any | None = None) -> Magi2TpuHooks:
+      def _attn_with_sink_hook(q_t, k_t, v_t, sinks_t, slens, _scale):
+        q_j, k_j, v_j, sinks_j = env.t2j_iso((q_t, k_t, v_t, sinks_t))
+        s_total, h_loc, d = q_j.shape
+        if cp_size > 1:
+          rank = jax.lax.axis_index(axis_name)
+          sinks_loc = jax.lax.dynamic_slice_in_dim(
+              sinks_j, rank * h_loc, h_loc, axis=1
+          )
+        else:
+          sinks_loc = sinks_j
 
-    def _run_local(st, x_l, rope_l, mod_l, time_l):
+        # (S_total, H_loc, D) -> (1, H_loc, S_total, D)
+        q_bhsd = jnp.swapaxes(q_j, 0, 1)[None, :, :, :]
+        k_bhsd = jnp.swapaxes(k_j, 0, 1)[None, :, :, :]
+        v_bhsd = jnp.swapaxes(v_j, 0, 1)[None, :, :, :]
+
+        outs = []
+        offset = 0
+        for seg_i, sl in enumerate(slens):
+          seg_table = (
+              t_tables[seg_i]
+              if (t_tables is not None and seg_i < len(t_tables))
+              else None
+          )
+          seg_kv_len = kv_len_j if (kv_len_j is not None and len(slens) == 1) else None
+          o_seg = _sdpa_with_sink_single_segment(
+              q_bhsd[:, :, offset : offset + sl, :],
+              k_bhsd[:, :, offset : offset + sl, :],
+              v_bhsd[:, :, offset : offset + sl, :],
+              sinks_loc,
+              use_splash=use_splash,
+              kv_table=seg_table,
+              kv_len=seg_kv_len,
+          )
+          outs.append(jnp.swapaxes(o_seg[0], 0, 1))  # (sl, H_loc, D)
+          offset += sl
+        if offset < s_total:
+          outs.append(jnp.zeros((s_total - offset, h_loc, d), dtype=q_j.dtype))
+        out_j = outs[0] if len(outs) == 1 else jnp.concatenate(outs, axis=0)
+        return env.j2t_iso(out_j)
+
+      return Magi2TpuHooks(
+          attn_with_sink=_attn_with_sink_hook,
+          grouped_linear=_grouped_linear_hook,
+          mh_moe_routed=_mh_moe_hook,
+          mhc_pre=_mhc_pre_hook if tokamax_mhc else None,
+          mhc_post=_mhc_post_hook if tokamax_mhc else None,
+          mhc_fused_post_pre=_mhc_fpp_hook if tokamax_mhc else None,
+          ulysses_scatter_head_gather_seq=_ulysses_s2h_hook if cp_size > 1 else None,
+          ulysses_scatter_seq_gather_head=_ulysses_h2s_hook if cp_size > 1 else None,
+          ep_size=cp_size,
+      )
+
+    def _run_local(st, x_l, rope_l, mod_l, time_l, *, kv_len_j=None, branch_lens=None):
+      active_lens = t_lens if branch_lens is None else branch_lens
+      hooks = _build_hooks(kv_len_j)
       # 1. PreAdapter + timestep injection + 3D RoPE + modality sort (via torchax)
       with env:
         x_t = env.j2t_iso(x_l)
@@ -638,7 +659,7 @@ def make_torchax_jitted_forward(
           x_s_t = torch.func.functional_call(
               tpl_mm,
               p_t,
-              (x_s_t, rope_96_t, mod_s_t, gs_t, perm_t, inv_perm_t, t_lens),
+              (x_s_t, rope_96_t, mod_s_t, gs_t, perm_t, inv_perm_t, active_lens),
               {"hooks": hooks},
           )
 
@@ -664,7 +685,7 @@ def make_torchax_jitted_forward(
                   env.j2t_iso(gs_j),
                   env.j2t_iso(perm_j),
                   env.j2t_iso(inv_perm_j),
-                  t_lens,
+                  active_lens,
               ),
               {"hooks": hooks},
           )
@@ -687,13 +708,47 @@ def make_torchax_jitted_forward(
           x_s_t = torch.func.functional_call(
               tpl_mm,
               p_t,
-              (x_s_t, rope_96_t, mod_s_t, gs_t, perm_t, inv_perm_t, t_lens),
+              (x_s_t, rope_96_t, mod_s_t, gs_t, perm_t, inv_perm_t, active_lens),
               {"hooks": hooks},
           )
         x_seq_t = x_s_t.index_select(0, inv_perm_t)
         post_t = {k: env.j2t_iso(v) for k, v in st["post"].items()}
         out_t = torch.func.functional_call(tpl_post, post_t, (x_seq_t, mod_ids_t))
         return env.t2j_iso(out_t)
+
+    if mesh is not None and cfg_axis is not None:
+      st_specs = _build_packed_param_specs(packed_params, axis_name)
+
+      def _run_cfg(st, x_l, rope_l, mod_l, time_l, kv_len_l):
+        s_branch = int(x_l.shape[1]) * cp_size
+        out = _run_local(
+            st,
+            x_l[0],
+            rope_l[0],
+            mod_l[0],
+            time_l[0] if (has_time and time_l is not None) else None,
+            kv_len_j=kv_len_l[0] if kv_len_l is not None else None,
+            branch_lens=(s_branch,),
+        )
+        return out[None, ...]
+
+      in_specs = (
+          st_specs,
+          P(cfg_axis, axis_name, None),
+          P(cfg_axis, axis_name, None),
+          P(cfg_axis, axis_name),
+          P(cfg_axis, axis_name, None) if has_time else None,
+          P(cfg_axis,),
+      )
+      out_spec = P(cfg_axis, axis_name, None)
+      sharded = jax.shard_map(
+          _run_cfg,
+          mesh=mesh,
+          in_specs=in_specs,
+          out_specs=out_spec,
+          check_vma=False,
+      )
+      return jax.jit(sharded)
 
     if mesh is not None and cp_size > 1:
       st_specs = _build_packed_param_specs(packed_params, axis_name)
@@ -793,8 +848,10 @@ def make_torchax_preview_step_fn(
     moe_mode: str | None = None,
     capacity_factor: float | None = None,
     sparse_window: int = 0,
+    s_branch: int | None = None,
 ):
   """Fused ``jax.jit`` CFG step around :func:`make_torchax_jitted_forward`."""
+  import math
   from jax import lax
   from .jax_preview_dit import build_magi2_sparse_kv_table
   from .rope_and_ops import sinusoidal_embedding_1d
@@ -806,16 +863,38 @@ def make_torchax_preview_step_fn(
   seg_lens = (s_cond, s_uncond)
   ax = model.axis_name
   cp_size = int(dict(mesh.shape).get(ax, 1)) if mesh is not None else 1
+  cfg_axis = (
+      "cfg"
+      if (mesh is not None and "cfg" in mesh.axis_names and int(mesh.shape["cfg"]) > 1)
+      else None
+  )
+  cfg_size = int(mesh.shape[cfg_axis]) if cfg_axis is not None else 1
   time_dim = model.config.time_channel_dim
   v_ch = model.config.video_in_channels
   a_ch = model.config.audio_in_channels
   model_dtype = model.dtype
   pt_dtype = torch.float32 if model_dtype == jnp.float32 else torch.bfloat16
 
+  if cfg_size == 2:
+    align_to = math.lcm(48, max(1, cp_size)) if cp_size > 1 else 1
+    s_br = (
+        int(s_branch)
+        if s_branch is not None
+        else math.ceil(max(s_cond, s_uncond) / align_to) * align_to
+    )
+    pad_cond = s_br - s_cond
+    pad_uncond = s_br - s_uncond
+    core_lens: tuple[int, ...] = (s_br,)
+  else:
+    s_br = 0
+    pad_cond = 0
+    pad_uncond = 0
+    core_lens = seg_lens
+
   core_fn, core_state = make_torchax_jitted_forward(
       model.packed_params,
       model.config,
-      sample_lens=seg_lens,
+      sample_lens=core_lens,
       mesh=mesh,
       axis_name=ax,
       has_time=(time_dim > 0),
@@ -828,7 +907,9 @@ def make_torchax_preview_step_fn(
   )
 
   seq_sharding = NamedSharding(mesh, P(ax, None)) if (mesh is not None and cp_size > 1) else None
-  rep_sharding = NamedSharding(mesh, P()) if (mesh is not None and cp_size > 1) else None
+  rep_sharding = NamedSharding(mesh, P()) if (mesh is not None and (cp_size > 1 or cfg_size > 1)) else None
+  cfg_seq_sharding = NamedSharding(mesh, P(cfg_axis, ax, None)) if cfg_axis is not None else None
+  kv_sharding = NamedSharding(mesh, P(cfg_axis,)) if cfg_axis is not None else None
 
   def _make_full_step(cfn, *, return_delta: bool):
     @jax.jit
@@ -861,48 +942,101 @@ def make_torchax_preview_step_fn(
           + pre_s["audio_embedder.bias"]
       ).astype(model_dtype)
 
-      parts = [v_emb, a_emb, txt_cond_emb]
-      if ref_cond_emb.shape[0] > 0:
-        parts.append(ref_cond_emb)
-      parts.extend([v_emb, a_emb, txt_uncond_emb])
-      if ref_uncond_emb.shape[0] > 0:
-        parts.append(ref_uncond_emb)
-      if pad_emb.shape[0] > 0:
-        parts.append(pad_emb)
-      x_emb = jnp.concatenate(parts, axis=0)
-      if seq_sharding is not None:
-        x_emb = lax.with_sharding_constraint(x_emb, seq_sharding)
+      if cfg_size == 2:
+        cond_parts = [v_emb, a_emb, txt_cond_emb]
+        if ref_cond_emb.shape[0] > 0:
+          cond_parts.append(ref_cond_emb)
+        if pad_cond > 0:
+          cond_parts.append(pad_emb[:pad_cond])
+        x_cond = jnp.concatenate(cond_parts, axis=0)
 
-      if time_dim > 0:
-        emb_noisy = sinusoidal_embedding_1d(raw_t_scalar, dim=time_dim)
-        emb_clean = sinusoidal_embedding_1d(jnp.float32(0.0), dim=time_dim)
-        emb_zero = jnp.zeros((time_dim,), dtype=jnp.float32)
-        time_all = jnp.where(
-            (time_kind_all == 2)[:, None],
-            emb_noisy[None, :],
-            jnp.where(
-                (time_kind_all == 1)[:, None],
-                emb_clean[None, :],
-                emb_zero[None, :],
-            ),
-        )
-        if seq_sharding is not None:
-          time_all = lax.with_sharding_constraint(time_all, seq_sharding)
+        uncond_parts = [v_emb, a_emb, txt_uncond_emb]
+        if ref_uncond_emb.shape[0] > 0:
+          uncond_parts.append(ref_uncond_emb)
+        if pad_uncond > 0:
+          uncond_parts.append(pad_emb[:pad_uncond])
+        x_uncond = jnp.concatenate(uncond_parts, axis=0)
+
+        x_emb_2 = jnp.stack([x_cond, x_uncond], axis=0)
+        if cfg_seq_sharding is not None:
+          x_emb_2 = lax.with_sharding_constraint(x_emb_2, cfg_seq_sharding)
+
+        if time_dim > 0:
+          emb_noisy = sinusoidal_embedding_1d(raw_t_scalar, dim=time_dim)
+          emb_clean = sinusoidal_embedding_1d(jnp.float32(0.0), dim=time_dim)
+          emb_zero = jnp.zeros((time_dim,), dtype=jnp.float32)
+          time_2 = jnp.where(
+              (time_kind_all == 2)[..., None],
+              emb_noisy[None, None, :],
+              jnp.where(
+                  (time_kind_all == 1)[..., None],
+                  emb_clean[None, None, :],
+                  emb_zero[None, None, :],
+              ),
+          )
+          if cfg_seq_sharding is not None:
+            time_2 = lax.with_sharding_constraint(time_2, cfg_seq_sharding)
+        else:
+          time_2 = None
+
+        kv_lens_2 = jnp.asarray([s_cond, s_uncond], dtype=jnp.int32)
+        if kv_sharding is not None:
+          kv_lens_2 = lax.with_sharding_constraint(kv_lens_2, kv_sharding)
+
+        out_2 = cfn(st, x_emb_2, rope_all, mod_all, time_2, kv_lens_2)
+
+        cond_v = jnp.transpose(
+            out_2[0, 0:n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch), (3, 0, 1, 2)
+        )[None, ...]
+        cond_a = out_2[0, n_vid : n_vid + n_aud, :a_ch][None, ...]
+
+        uncond_v = jnp.transpose(
+            out_2[1, 0:n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch), (3, 0, 1, 2)
+        )[None, ...]
+        uncond_a = out_2[1, n_vid : n_vid + n_aud, :a_ch][None, ...]
       else:
-        time_all = None
+        parts = [v_emb, a_emb, txt_cond_emb]
+        if ref_cond_emb.shape[0] > 0:
+          parts.append(ref_cond_emb)
+        parts.extend([v_emb, a_emb, txt_uncond_emb])
+        if ref_uncond_emb.shape[0] > 0:
+          parts.append(ref_uncond_emb)
+        if pad_emb.shape[0] > 0:
+          parts.append(pad_emb)
+        x_emb = jnp.concatenate(parts, axis=0)
+        if seq_sharding is not None:
+          x_emb = lax.with_sharding_constraint(x_emb, seq_sharding)
 
-      out_all = cfn(st, x_emb, rope_all, mod_all, time_all)
+        if time_dim > 0:
+          emb_noisy = sinusoidal_embedding_1d(raw_t_scalar, dim=time_dim)
+          emb_clean = sinusoidal_embedding_1d(jnp.float32(0.0), dim=time_dim)
+          emb_zero = jnp.zeros((time_dim,), dtype=jnp.float32)
+          time_all = jnp.where(
+              (time_kind_all == 2)[:, None],
+              emb_noisy[None, :],
+              jnp.where(
+                  (time_kind_all == 1)[:, None],
+                  emb_clean[None, :],
+                  emb_zero[None, :],
+              ),
+          )
+          if seq_sharding is not None:
+            time_all = lax.with_sharding_constraint(time_all, seq_sharding)
+        else:
+          time_all = None
 
-      cond_v = jnp.transpose(
-          out_all[0:n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch), (3, 0, 1, 2)
-      )[None, ...]
-      cond_a = out_all[n_vid : n_vid + n_aud, :a_ch][None, ...]
+        out_all = cfn(st, x_emb, rope_all, mod_all, time_all)
 
-      uncond_v = jnp.transpose(
-          out_all[s_cond : s_cond + n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch),
-          (3, 0, 1, 2),
-      )[None, ...]
-      uncond_a = out_all[s_cond + n_vid : s_cond + n_vid + n_aud, :a_ch][None, ...]
+        cond_v = jnp.transpose(
+            out_all[0:n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch), (3, 0, 1, 2)
+        )[None, ...]
+        cond_a = out_all[n_vid : n_vid + n_aud, :a_ch][None, ...]
+
+        uncond_v = jnp.transpose(
+            out_all[s_cond : s_cond + n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch),
+            (3, 0, 1, 2),
+        )[None, ...]
+        uncond_a = out_all[s_cond + n_vid : s_cond + n_vid + n_aud, :a_ch][None, ...]
 
       delta_v = cond_v - uncond_v
       delta_a = cond_a - uncond_a
@@ -995,23 +1129,36 @@ def make_torchax_preview_step_fn(
 
   _step_fn = _make_full_step(core_fn, return_delta=False)
   _step_fn.step_with_delta_fn = _make_full_step(core_fn, return_delta=True)
-  _step_fn.cond_step_fn = _make_cond_step(core_fn.bind_sample_lens((s_cond,)))
+  _step_fn.cond_step_fn = (
+      None if cfg_size == 2 else _make_cond_step(core_fn.bind_sample_lens((s_cond,)))
+  )
   _step_fn.core_fn = core_fn
 
   if sparse_window > 0:
     from .jax_preview_dit import resolve_magi2_sparse_blocks
 
-    _, bkv_cond, _ = resolve_magi2_sparse_blocks(s_cond)
-    tbl_cond = build_magi2_sparse_kv_table(s_cond, n_vid, rpf, sparse_window)
-    tbl_uncond = build_magi2_sparse_kv_table(s_uncond, n_vid, rpf, sparse_window)
-    core_sp_full = core_fn.bind_sample_lens(seg_lens, sparse_kv_tables=(tbl_cond, tbl_uncond))
-    core_sp_cond = core_fn.bind_sample_lens((s_cond,), sparse_kv_tables=(tbl_cond,))
-    _step_fn.sparse_step_fn = _make_full_step(core_sp_full, return_delta=False)
-    _step_fn.sparse_step_with_delta_fn = _make_full_step(core_sp_full, return_delta=True)
-    _step_fn.sparse_cond_step_fn = _make_cond_step(core_sp_cond)
-    kept = sum(len(r) for r in tbl_cond)
-    tot = len(tbl_cond) * (-(-s_cond // bkv_cond))
-    _step_fn.sparse_density = kept / max(1, tot)
+    if cfg_size == 2:
+      _, bkv_br, _ = resolve_magi2_sparse_blocks(s_br)
+      tbl_br = build_magi2_sparse_kv_table(s_br, n_vid, rpf, sparse_window)
+      core_sp_full = core_fn.bind_sample_lens((s_br,), sparse_kv_tables=(tbl_br,))
+      _step_fn.sparse_step_fn = _make_full_step(core_sp_full, return_delta=False)
+      _step_fn.sparse_step_with_delta_fn = _make_full_step(core_sp_full, return_delta=True)
+      _step_fn.sparse_cond_step_fn = None
+      kept = sum(len(r) for r in tbl_br)
+      tot = len(tbl_br) * (-(-s_br // bkv_br))
+      _step_fn.sparse_density = kept / max(1, tot)
+    else:
+      _, bkv_cond, _ = resolve_magi2_sparse_blocks(s_cond)
+      tbl_cond = build_magi2_sparse_kv_table(s_cond, n_vid, rpf, sparse_window)
+      tbl_uncond = build_magi2_sparse_kv_table(s_uncond, n_vid, rpf, sparse_window)
+      core_sp_full = core_fn.bind_sample_lens(seg_lens, sparse_kv_tables=(tbl_cond, tbl_uncond))
+      core_sp_cond = core_fn.bind_sample_lens((s_cond,), sparse_kv_tables=(tbl_cond,))
+      _step_fn.sparse_step_fn = _make_full_step(core_sp_full, return_delta=False)
+      _step_fn.sparse_step_with_delta_fn = _make_full_step(core_sp_full, return_delta=True)
+      _step_fn.sparse_cond_step_fn = _make_cond_step(core_sp_cond)
+      kept = sum(len(r) for r in tbl_cond)
+      tot = len(tbl_cond) * (-(-s_cond // bkv_cond))
+      _step_fn.sparse_density = kept / max(1, tot)
   else:
     _step_fn.sparse_step_fn = None
     _step_fn.sparse_step_with_delta_fn = None

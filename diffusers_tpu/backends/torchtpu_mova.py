@@ -35,6 +35,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
 
+from . import tt_common  # noqa: E402
 from ..models.mova import jax_dit as _jd  # noqa: E402
 from ..models.mova.torch_dit import (  # noqa: E402
     MovaBridgeTorch,
@@ -639,33 +640,17 @@ def main() -> None:
     if args.step_cache_thresh == 0.0:
       args.step_cache_thresh = 0.25
 
-  rank = int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0")))
-  world = int(os.environ.get("WORLD_SIZE", "1"))
-  if world > 1:
-    dist.init_process_group(backend="tpu")
-  device = torch.device("tpu:0")
-
-  cp = args.cfg_parallel
-  assert world % cp == 0, f"world={world} must be divisible by cfg_parallel={cp}"
-  sp = world // cp
-  cfg_rank = rank // sp
-  sp_rank = rank % sp
-
-  sp_pg = cfg_pg = None
-  sp_group_name = ""
-  if world > 1:
-    for cg in range(cp):
-      ranks = [cg * sp + sr for sr in range(sp)]
-      pg = dist.new_group(ranks=ranks)
-      if cg == cfg_rank:
-        sp_pg = pg
-    if cp > 1:
-      for sr in range(sp):
-        ranks = [cg * sp + sr for cg in range(cp)]
-        pg = dist.new_group(ranks=ranks)
-        if sr == sp_rank:
-          cfg_pg = pg
-    sp_group_name = sp_pg.group_name if sp_pg is not None else ""
+  topo = tt_common.init_tpu_dist_2d(outer_size=args.cfg_parallel, require_exact=True)
+  rank = topo["rank"]
+  world = topo["world"]
+  device = topo["device"]
+  cp = topo["cp"]
+  sp = topo["sp"]
+  cfg_rank = topo["cfg_rank"]
+  sp_rank = topo["sp_rank"]
+  sp_pg = topo["sp_pg"]
+  cfg_pg = topo["cfg_pg"]
+  sp_group_name = topo["sp_group_name"]
 
   def say(msg: str) -> None:
     if rank == 0:
@@ -948,8 +933,7 @@ def main() -> None:
       say(f"[torchtpu_mova] Saved denoised latents to {out_p}")
 
   if world > 1:
-    dist.barrier()
-    dist.destroy_process_group()
+    tt_common.finalize_tpu_dist()
 
 
 if __name__ == "__main__":

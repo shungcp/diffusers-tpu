@@ -1003,17 +1003,22 @@ class TurboVAED(nnx.Module):
       z_ndhwc_np = np.concatenate([z_ndhwc_np, tail], axis=1)
       num_frames = num_frames + num_padding_frames
 
+    from diffusers_tpu.distributed import (
+        device_put_global,
+        make_global_array,
+        to_host_numpy,
+    )
+
     num_chips = len(devices)
     dec_graphdef, dec_state = nnx.split(self.decoder)
-    rep_sharding = NamedSharding(mesh, P())
-    batch_sharding = NamedSharding(mesh, P(axis_name, None, None, None, None))
-    dec_state_rep = jax.tree.map(lambda x: jax.device_put(x, rep_sharding), dec_state)
 
-    cache_key = (id(mesh), axis_name, bool(to_uint8))
+    cache_key = (tuple(int(d.id) for d in devices), bool(to_uint8))
     if not hasattr(self, "_sharded_fn_cache"):
       self._sharded_fn_cache = {}
     cached_fns = self._sharded_fn_cache.get(cache_key)
     if cached_fns is None:
+      flat_mesh = jax.sharding.Mesh(np.asarray(list(devices), dtype=object), ("_vae",))
+
       def _post(rgb: jax.Array) -> jax.Array:
         if not to_uint8:
           return rgb.astype(jnp.float32)
@@ -1041,21 +1046,35 @@ class TurboVAED(nnx.Module):
       mid_sharded_fn = jax.jit(
           jax.shard_map(
               _mid_body,
-              mesh=mesh,
-              in_specs=(P(), P(axis_name, None, None, None, None)),
-              out_specs=P(axis_name, None, None, None, None),
+              mesh=flat_mesh,
+              in_specs=(P(), P("_vae", None, None, None, None)),
+              out_specs=P("_vae", None, None, None, None),
               check_vma=False,
           )
       )
-      self._sharded_fn_cache[cache_key] = (_jit_single, mid_sharded_fn)
+      self._sharded_fn_cache[cache_key] = (flat_mesh, _jit_single, mid_sharded_fn)
     else:
-      _jit_single, mid_sharded_fn = cached_fns
+      flat_mesh, _jit_single, mid_sharded_fn = cached_fns
 
-    st_d0 = jax.tree.map(lambda x: x.addressable_shards[0].data, dec_state_rep)
-    mesh_d0 = jax.sharding.Mesh(np.array([devices[0]]), ("_s",))
+    rep_sharding = NamedSharding(flat_mesh, P())
+    batch_sharding = NamedSharding(flat_mesh, P("_vae", None, None, None, None))
+    dec_state_rep = device_put_global(dec_state, rep_sharding)
+
+    local_devs = jax.local_devices()
+    d0 = local_devs[0]
+    st_d0 = jax.tree.map(
+        lambda x: next(
+            (s.data for s in x.addressable_shards if s.device == d0),
+            x.addressable_shards[0].data,
+        ),
+        dec_state_rep,
+    )
+    mesh_d0 = jax.sharding.Mesh(np.array([d0]), ("_s",))
+
+    target_np_dtype = np.dtype(jnp.dtype(self.dtype))
 
     if num_frames == first_chunk_size:
-      z0 = jax.device_put(jnp.asarray(z_ndhwc_np, dtype=self.dtype), devices[0])
+      z0 = jax.device_put(np.asarray(z_ndhwc_np, dtype=target_np_dtype), d0)
       with jax.set_mesh(mesh_d0):
         out0 = np.asarray(_jit_single(st_d0, z0, True, 0, 0))[0]
       if num_padding_frames > 0:
@@ -1076,24 +1095,27 @@ class TurboVAED(nnx.Module):
       else:
         mid_windows.append(win)
 
-    # Wave 1: Dispatch first chunk (chip 0) & last chunk (chip 1) concurrently.
-    # Bind each single-chip call to a 1-device mesh so any active 8-chip caller
+    # Wave 1: Dispatch first chunk (local chip 0) & last chunk (local chip 1) concurrently.
+    # Bind each single-chip call to a 1-device mesh so any active multi-chip caller
     # mesh context does not conflict with single-device array placements.
-    z0_dev = jax.device_put(jnp.asarray(z_first_np, dtype=self.dtype), devices[0])
+    z0_dev = jax.device_put(np.asarray(z_first_np, dtype=target_np_dtype), d0)
     with jax.set_mesh(mesh_d0):
       fut_first = _jit_single(st_d0, z0_dev, True, 0, overlap)
 
     fut_last = None
     zl_dev = None
     if z_last_np is not None:
-      dev_last_idx = 1 if num_chips > 1 else 0
-      st_dl = jax.tree.map(lambda x: x.addressable_shards[dev_last_idx].data, dec_state_rep)
-      zl_dev = jax.device_put(jnp.asarray(z_last_np, dtype=self.dtype), devices[dev_last_idx])
-      mesh_dl = (
-          mesh_d0
-          if dev_last_idx == 0
-          else jax.sharding.Mesh(np.array([devices[dev_last_idx]]), ("_s",))
+      dev_last_idx = 1 if len(local_devs) > 1 else 0
+      dl = local_devs[dev_last_idx]
+      st_dl = jax.tree.map(
+          lambda x: next(
+              (s.data for s in x.addressable_shards if s.device == dl),
+              x.addressable_shards[dev_last_idx].data,
+          ),
+          dec_state_rep,
       )
+      zl_dev = jax.device_put(np.asarray(z_last_np, dtype=target_np_dtype), dl)
+      mesh_dl = mesh_d0 if dl == d0 else jax.sharding.Mesh(np.array([dl]), ("_s",))
       with jax.set_mesh(mesh_dl):
         fut_last = _jit_single(st_dl, zl_dev, False, overlap, 0)
 
@@ -1104,18 +1126,21 @@ class TurboVAED(nnx.Module):
     # Wave 2: Decode all middle chunks in parallel waves of `num_chips` via shard_map.
     mid_out_np: list[np.ndarray] = []
     if mid_windows:
-      for start in range(0, len(mid_windows), num_chips):
-        wave = mid_windows[start : start + num_chips]
-        n_valid = len(wave)
-        if n_valid < num_chips:
-          wave = wave + [wave[-1]] * (num_chips - n_valid)
-        batch_np = np.concatenate(wave, axis=0)  # (num_chips, step+2, H, W, 48)
-        batch_dev = jax.device_put(jnp.asarray(batch_np, dtype=self.dtype), batch_sharding)
-        out_wave = mid_sharded_fn(dec_state_rep, batch_dev)
-        shards_sorted = sorted(out_wave.addressable_shards, key=lambda s: int(s.index[0].start))
-        for sh in shards_sorted[:n_valid]:
-          mid_out_np.append(np.asarray(sh.data)[0])
-        del batch_dev, out_wave
+      with jax.set_mesh(flat_mesh):
+        for start in range(0, len(mid_windows), num_chips):
+          wave = mid_windows[start : start + num_chips]
+          n_valid = len(wave)
+          if n_valid < num_chips:
+            wave = wave + [wave[-1]] * (num_chips - n_valid)
+          batch_np = np.concatenate(wave, axis=0)  # (num_chips, step+2, H, W, 48)
+          batch_dev = make_global_array(
+              np.asarray(batch_np, dtype=target_np_dtype), batch_sharding
+          )
+          out_wave = mid_sharded_fn(dec_state_rep, batch_dev)
+          out_wave_np = to_host_numpy(out_wave)
+          for wi in range(n_valid):
+            mid_out_np.append(out_wave_np[wi])
+          del batch_dev, out_wave, out_wave_np
 
     del dec_state_rep
 

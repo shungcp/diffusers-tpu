@@ -161,7 +161,12 @@ def make_decoder(vae_dir, mesh=None, dtype=jnp.float32, batch_norm_eps=1e-4):
   """(params, jitted ``latents -> uint8 image``), weights replicated on ``mesh``."""
   params = load(vae_dir, dtype)
   if mesh is not None:
-    params = jax.device_put(params, NamedSharding(mesh, P()))
+    from diffusers_tpu.distributed import device_put_global
+    rep = NamedSharding(mesh, P())
+    params = device_put_global(params, rep)
+    out_sharding = rep if jax.process_count() > 1 else None
+  else:
+    out_sharding = None
   # 16 MiB scoped VMEM: the decoder compiles in ~11 s instead of ~25 s at
   # the 32 MiB default (v6e-8, 1024x1024), and its run time is ~10 ms either
   # way. `DT_MOSS_VAE_VMEM_KIB=0` keeps the global value.
@@ -172,6 +177,7 @@ def make_decoder(vae_dir, mesh=None, dtype=jnp.float32, batch_norm_eps=1e-4):
              if kib and jax.default_backend() == "tpu" else None)
   fn = jax.jit(functools.partial(decode, mesh=mesh, dtype=dtype,
                                  batch_norm_eps=batch_norm_eps),
+               out_shardings=out_sharding,
                compiler_options=options)
   return params, fn
 

@@ -20,6 +20,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from diffusers_tpu.distributed import (
+    init_jax_distributed,
+    is_main_process,
+    local_hbm_gib,
+    make_2d_host_mesh,
+    make_global_array,
+    sync_global_devices,
+    to_host_numpy,
+)
 from diffusers_tpu.models.dac import jax_dac
 from diffusers_tpu.models.mova import jax_dit
 from diffusers_tpu.models.wan_vae import jax_wan_vae
@@ -50,7 +59,7 @@ def schedule(steps, shift=5.0, num_train=1000, boundary_ratio=0.9):
   return t, s_from, s_to, expert
 
 
-def first_frame_condition(encode, vae_params, vae_config, image, frames):
+def first_frame_condition(encode, vae_params, vae_config, image, frames, put=jnp.asarray):
   """image [H, W, 3] uint8 -> condition [1, 20, T, H/8, W/8] (mask + normalized latent)."""
   x = (image.astype(np.float32) / 255.0 * 2 - 1).transpose(2, 0, 1)[None, :, None, :, :]  # [1, 3, 1, H, W]
   hh, ww = image.shape[:2]
@@ -63,7 +72,7 @@ def first_frame_condition(encode, vae_params, vae_config, image, frames):
   t = latent.shape[2]
   mask = np.zeros((1, 4, t, hh // 8, ww // 8), np.float32)
   mask[:, :, 0] = 1.0  # latent frame 0 holds the given image (4 pixel frames' worth of ones)
-  return jnp.concatenate([jnp.asarray(mask), latent], 1)
+  return jnp.concatenate([put(mask), latent], 1)
 
 
 def clean_prompt(text):
@@ -209,10 +218,7 @@ def _text_core_class():
 
 
 def _is_high_hbm():
-  try:
-    return jax.devices()[0].memory_stats().get("bytes_limit", 0) >= 64 * 2**30
-  except Exception:
-    return False
+  return local_hbm_gib() >= 64.0
 
 
 class Generator:
@@ -343,9 +349,16 @@ class Generator:
           and use_sp
           and self.resident
           and mesh.shape["cfg"] > 1
+          and mesh.size <= 8
           and tokens % mesh.size == 0
           and self.vconf["num_heads"] % mesh.size == 0
       )
+      if 0.0 < self.cfg_skip_after < 1.0 and mesh.size > 8 and is_main_process():
+        print(
+            f"  [mova] warning: --cfg-skip-after={self.cfg_skip_after} disabled on {mesh.size}-chip mesh "
+            f"(1xN cond-only requires <= 8 chips)",
+            flush=True,
+        )
       need_vel = self.step_cache_thresh > 0.0
       attn = jax_dit.make_attention(mesh, qk_fp8=self.qk_fp8, pv_fp8=self.pv_fp8, block_kv=self.block_kv)
       sp_table = None
@@ -384,7 +397,7 @@ class Generator:
           # Second 1x8 mesh over the exact same devices: shares resident=True replicated weights (0 extra HBM!),
           # halves per-chip video tokens & heads (10 -> 5 heads/chip) for ~2x faster late cond-only steps.
           mesh_1x8 = Mesh(mesh.devices.reshape(1, mesh.size), ("cfg", "tensor"))
-          put_1x8 = lambda a, sp=None: jax.device_put(a, NamedSharding(mesh_1x8, sp or P()))
+          put_1x8 = lambda a, sp=None: make_global_array(a, NamedSharding(mesh_1x8, sp or P()))
           ropes_1x8 = (
               put_1x8(vcos_np, P("tensor", None)),
               put_1x8(vsin_np, P("tensor", None)),
@@ -440,7 +453,7 @@ class Generator:
     from jax.sharding import NamedSharding
     from jax.sharding import PartitionSpec as P
 
-    return jax.device_put(array, NamedSharding(self.mesh, spec or P()))
+    return make_global_array(array, NamedSharding(self.mesh, spec or P()))
 
   def encode_text(self, prompt):
     """[1, 512, 4096] bf16 on the mesh, padded rows zeroed; cached per prompt."""
@@ -468,7 +481,7 @@ class Generator:
   def condition(self, image):
     """image [H, W, 3] uint8 -> [1, 20, T, h, w] on the mesh."""
     return first_frame_condition(lambda p, v: self._encode(p, self._put(v)), self.vae,
-                                 self.vae_config, image, self.frames)
+                                 self.vae_config, image, self.frames, put=self._put)
 
   def noise(self, seed):
     """The official order on the global torch CPU generator: video, then audio."""
@@ -607,8 +620,8 @@ class Generator:
     """(frames [F, H, W, 3] uint8, audio [samples] float32 at 48 kHz)."""
     video_u8 = self._decode_video(self.vae, self._put(lat_v))
     audio = self._decode_audio(self.dac, self._put(lat_a))
-    frames = np.asarray(video_u8)[0]  # already [F, H, W, 3] uint8 from TPU!
-    return frames, np.asarray(audio)[0, 0][:self.audio_samples]
+    frames = to_host_numpy(video_u8)[0]  # already [F, H, W, 3] uint8 from TPU!
+    return frames, to_host_numpy(audio)[0, 0][:self.audio_samples]
 
   def __call__(self, image, prompt, negative_prompt=NEGATIVE_PROMPT, steps=50, cfg_scale=5.0,
                shift=5.0, seed=42):
@@ -645,10 +658,9 @@ def main():
   import argparse
   import time
 
-  from jax.experimental import mesh_utils
-  from jax.sharding import Mesh
   from PIL import Image
 
+  init_jax_distributed()
   p = argparse.ArgumentParser(description=__doc__,
                               formatter_class=argparse.RawDescriptionHelpFormatter)
   p.add_argument("--repo", default=REPO)
@@ -712,14 +724,13 @@ def main():
     jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
   n = len(jax.devices())
   if not args.cfg:
-    hbm = (jax.devices()[0].memory_stats() or {}).get("bytes_limit", 0)
-    big = args.height * args.width > 480 * 832 and hbm < 64 * 2**30
+    big = args.height * args.width > 480 * 832 and local_hbm_gib() < 64.0
     args.cfg = 2 if n >= 8 and not big else 1
   cfg = args.cfg
   if cfg not in (1, 2) or n % cfg:
     raise SystemExit(f"--cfg must be 1 or 2 and divide the {n} chips (got {cfg})")
-  mesh = Mesh(mesh_utils.create_device_mesh((cfg, n // cfg)), ("cfg", "tensor"))
-  print(f"mesh cfg={cfg} x tensor={n // cfg}, {jax.devices()[0].device_kind}", flush=True)
+  mesh = make_2d_host_mesh(cfg, ("cfg", "tensor"))
+  print(f"mesh cfg={cfg} x tensor={n // cfg}, {jax.local_devices()[0].device_kind}", flush=True)
 
   load_dit = not (args.encode_only or args.decode_latents)
   load_text = not bool(args.decode_latents)
@@ -751,33 +762,41 @@ def main():
     lat_v, lat_a = gen.noise(args.seed)
     t_sched, s_from, s_to, expert = schedule(args.steps, args.shift)
     sinusoids = jax_dit.time_sinusoid(t_sched)
-    os.makedirs(os.path.dirname(os.path.abspath(args.encode_only)), exist_ok=True)
-    np.savez(
-        args.encode_only,
-        context=np.asarray(context, dtype=np.float32),
-        condition=np.asarray(condition, dtype=np.float32),
-        lat_v=np.asarray(lat_v, dtype=np.float32),
-        lat_a=np.asarray(lat_a, dtype=np.float32),
-        t=t_sched.astype(np.float32),
-        s_from=s_from.astype(np.float32),
-        s_to=s_to.astype(np.float32),
-        expert=expert.astype(np.int32),
-        sinusoids=sinusoids.astype(np.float32),
-        height=np.int32(args.height),
-        width=np.int32(args.width),
-        frames=np.int32(args.frames),
-        fps=np.float32(args.fps),
-    )
-    print(f"wrote Stage 0 conditioning to {args.encode_only} in {time.perf_counter() - t0:.2f}s", flush=True)
+    context_np = to_host_numpy(context).astype(np.float32)
+    condition_np = to_host_numpy(condition).astype(np.float32)
+    lat_v_np = to_host_numpy(lat_v).astype(np.float32)
+    lat_a_np = to_host_numpy(lat_a).astype(np.float32)
+    if is_main_process():
+      os.makedirs(os.path.dirname(os.path.abspath(args.encode_only)), exist_ok=True)
+      np.savez(
+          args.encode_only,
+          context=context_np,
+          condition=condition_np,
+          lat_v=lat_v_np,
+          lat_a=lat_a_np,
+          t=t_sched.astype(np.float32),
+          s_from=s_from.astype(np.float32),
+          s_to=s_to.astype(np.float32),
+          expert=expert.astype(np.int32),
+          sinusoids=sinusoids.astype(np.float32),
+          height=np.int32(args.height),
+          width=np.int32(args.width),
+          frames=np.int32(args.frames),
+          fps=np.float32(args.fps),
+      )
+      print(f"wrote Stage 0 conditioning to {args.encode_only} in {time.perf_counter() - t0:.2f}s", flush=True)
+    sync_global_devices("mova_encode_only")
     return
 
   if args.decode_latents:
     t0 = time.perf_counter()
     lat = np.load(args.decode_latents, allow_pickle=False)
-    frames, audio = gen.decode(jnp.asarray(lat["lat_v"]), jnp.asarray(lat["lat_a"]))
-    save_mp4(args.output, frames, audio, args.fps)
-    print(f"decoded {args.decode_latents} -> {args.output} in {time.perf_counter() - t0:.2f}s "
-          f"({frames.shape}, {len(audio) / 48000:.2f} s audio)", flush=True)
+    frames, audio = gen.decode(gen._put(lat["lat_v"]), gen._put(lat["lat_a"]))
+    if is_main_process():
+      save_mp4(args.output, frames, audio, args.fps)
+      print(f"decoded {args.decode_latents} -> {args.output} in {time.perf_counter() - t0:.2f}s "
+            f"({frames.shape}, {len(audio) / 48000:.2f} s audio)", flush=True)
+    sync_global_devices("mova_decode_latents")
     return
 
   image = crop_and_resize(Image.open(args.image), args.height, args.width)
@@ -788,11 +807,13 @@ def main():
     split = ", ".join(f"{k} {v:.1f}" for k, v in gen.times.items())
     print(f"run {i}: {time.perf_counter() - t0:.1f}s ({split})"
           + (" (includes compilation)" if i == 0 else ""), flush=True)
-  for d in jax.devices():
+  for d in jax.local_devices():
     st = d.memory_stats()
     print(f"  {d.id}: peak {st.get('peak_bytes_in_use', 0) / 2**30:.1f} GiB", flush=True)
-  save_mp4(args.output, frames, audio, args.fps)
-  print(f"wrote {args.output} ({frames.shape}, {len(audio) / 48000:.2f} s audio)")
+  if is_main_process():
+    save_mp4(args.output, frames, audio, args.fps)
+    print(f"wrote {args.output} ({frames.shape}, {len(audio) / 48000:.2f} s audio)", flush=True)
+  sync_global_devices("mova_done")
 
 
 if __name__ == "__main__":

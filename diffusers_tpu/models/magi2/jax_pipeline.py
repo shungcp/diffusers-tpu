@@ -127,8 +127,9 @@ def _scan_layers():
   if env is not None:
     return env != "0"
   try:
-    import jax
-    return jax.devices()[0].memory_stats().get("bytes_limit", 0) >= 64 * 2**30
+    from diffusers_tpu.distributed import local_hbm_gib
+
+    return local_hbm_gib() >= 64.0
   except Exception:  # noqa: BLE001
     return True
 
@@ -738,9 +739,13 @@ def _free_device_arrays(*objs: Any) -> None:
 
 
 def _hbm_stats_gib(devices: Sequence[Any]) -> tuple[float, float, float]:
-  """Return ``(bytes_in_use, peak_bytes_in_use, bytes_limit)`` in GiB on chip 0."""
+  """Return ``(bytes_in_use, peak_bytes_in_use, bytes_limit)`` in GiB on local chip 0."""
   try:
-    stats = devices[0].memory_stats() or {}
+    import jax
+
+    local_devs = jax.local_devices()
+    dev0 = local_devs[0] if local_devs else devices[0]
+    stats = dev0.memory_stats() or {}
     g = float(2**30)
     return (
         stats.get("bytes_in_use", 0) / g,
@@ -845,15 +850,17 @@ def build_preview_packing_plan(
     head_dim: int = 128,
     rope_temperature: float = 10000.0,
     align_base: int = 48,
+    cfg_size: int = 1,
 ) -> dict[str, Any]:
   """Build host-side RoPE, modality IDs, and time-kind tags for packed B=2 CFG.
 
   Matches ``preview_data_proxy.py`` (`SingleData` -> `SimplePackedData` ->
   `_pad_for_ep_cp`) 100% exactly:
-    - Segment 0 (cond): ``[video, audio, cond_text, (ref_special, ref_patches)...]``
-    - Segment 1 (uncond): ``[video, audio, uncond_text, (ref_special, ref_patches)...]``
-    - Trailing CP pad (`pad_size`): ``MODALITY_TEXT``, identity/range coords,
-      zero time embedding, isolated from attention in ``Magi2PreviewAttention``.
+    - When ``cfg_size == 1``: single packed sequence
+      ``[cond, uncond, pad_size]`` sharded across ``cp_size``.
+    - When ``cfg_size == 2``: 2-branch CFG-parallel layout ``(2, s_branch, ...)``
+      where branch 0 = cond padded to ``s_branch``, branch 1 = uncond padded to
+      ``s_branch``, and ``kv_lens = (s_cond, s_uncond)`` masks padded positions.
   """
   t_v, h_v, w_v = (int(video_thw[0]), int(video_thw[1]), int(video_thw[2]))
   n_vid = t_v * h_v * w_v
@@ -888,8 +895,6 @@ def build_preview_packing_plan(
   s_real = s_cond + s_uncond
 
   align_to = math.lcm(align_base, max(1, int(cp_size))) if cp_size > 1 else 1
-  s_padded = math.ceil(s_real / align_to) * align_to
-  pad_size = s_padded - s_real
 
   coords_cond = build_preview_rope_coords(
       (t_v, h_v, w_v), n_aud, l_cond, ref_hws, spatial_rope_interpolation="extra"
@@ -897,6 +902,51 @@ def build_preview_packing_plan(
   coords_uncond = build_preview_rope_coords(
       (t_v, h_v, w_v), n_aud, l_uncond, ref_hws, spatial_rope_interpolation="extra"
   )
+
+  if int(cfg_size) == 2:
+    s_branch = math.ceil(max(s_cond, s_uncond) / align_to) * align_to
+    pad_cond = s_branch - s_cond
+    pad_uncond = s_branch - s_uncond
+
+    def _pad_branch(
+        coords_b: np.ndarray, mod_b: np.ndarray, tk_b: np.ndarray, pad_b: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+      if pad_b > 0:
+        coords_b = np.concatenate(
+            [coords_b, _get_coords_np((pad_b, 1, 1), (pad_b, 1, 1))], axis=0
+        )
+        mod_b = np.concatenate(
+            [mod_b, np.full((pad_b,), MODALITY_TEXT, dtype=np.int32)], axis=0
+        )
+        tk_b = np.concatenate(
+            [tk_b, np.zeros((pad_b,), dtype=np.int32)], axis=0
+        )
+      rope_b = elementwise_fourier_embed(
+          coords_b, head_dim=head_dim, temperature=rope_temperature
+      )
+      return rope_b, mod_b, tk_b
+
+    rope_c, mod_c, tk_c = _pad_branch(coords_cond, mod_cond, tkind_cond, pad_cond)
+    rope_u, mod_u, tk_u = _pad_branch(coords_uncond, mod_uncond, tkind_uncond, pad_uncond)
+    return {
+        "sample_lens": (s_cond, s_uncond),
+        "s_branch": s_branch,
+        "pad_cond": pad_cond,
+        "pad_uncond": pad_uncond,
+        "kv_lens": np.array([s_cond, s_uncond], dtype=np.int32),
+        "s_real": s_real,
+        "s_padded": s_branch,
+        "pad_size": max(pad_cond, pad_uncond),
+        "n_vid": n_vid,
+        "n_aud": n_aud,
+        "rope_all": np.stack([rope_c, rope_u], axis=0),
+        "mod_all": np.stack([mod_c, mod_u], axis=0),
+        "time_kind_all": np.stack([tk_c, tk_u], axis=0),
+    }
+
+  s_padded = math.ceil(s_real / align_to) * align_to
+  pad_size = s_padded - s_real
+
   coord_parts = [coords_cond, coords_uncond]
   mod_parts = [mod_cond, mod_uncond]
   tkind_parts = [tkind_cond, tkind_uncond]
@@ -936,6 +986,7 @@ def _make_preview_step_fn(
     moe_mode: str | None = None,
     capacity_factor: float | None = None,
     sparse_window: int = 0,
+    s_branch: int | None = None,
 ):
   """Build a single fused ``jax.jit`` step around ``Magi2PreviewTransformer``.
 
@@ -960,15 +1011,37 @@ def _make_preview_step_fn(
   seg_lens = (s_cond, s_uncond)
   ax = model.axis_name
   cp_size = int(dict(mesh.shape).get(ax, 1)) if mesh is not None else 1
+  cfg_axis = (
+      "cfg"
+      if (mesh is not None and "cfg" in mesh.axis_names and int(mesh.shape["cfg"]) > 1)
+      else None
+  )
+  cfg_size = int(mesh.shape[cfg_axis]) if cfg_axis is not None else 1
   time_dim = model.config.time_channel_dim
   v_ch = model.config.video_in_channels
   a_ch = model.config.audio_in_channels
   model_dtype = model.dtype
 
+  if cfg_size == 2:
+    align_to = math.lcm(48, max(1, cp_size)) if cp_size > 1 else 1
+    s_br = (
+        int(s_branch)
+        if s_branch is not None
+        else math.ceil(max(s_cond, s_uncond) / align_to) * align_to
+    )
+    pad_cond = s_br - s_cond
+    pad_uncond = s_br - s_uncond
+    core_lens: tuple[int, ...] = (s_br,)
+  else:
+    s_br = 0
+    pad_cond = 0
+    pad_uncond = 0
+    core_lens = seg_lens
+
   pre_gd, pre_st = nnx.split(model.pre_adapter)
   core_fn, core_state = make_jitted_forward(
       model,
-      sample_lens=seg_lens,
+      sample_lens=core_lens,
       mesh=mesh,
       has_time=(time_dim > 0),
       embedded_input=True,
@@ -982,12 +1055,16 @@ def _make_preview_step_fn(
   )
   state = (pre_st, core_state)
 
-  if mesh is not None and cp_size > 1:
-    seq_sharding = NamedSharding(mesh, P(ax, None))
+  if mesh is not None and (cp_size > 1 or cfg_size > 1):
+    seq_sharding = NamedSharding(mesh, P(ax, None)) if cp_size > 1 else None
     rep_sharding = NamedSharding(mesh, P())
+    cfg_seq_sharding = NamedSharding(mesh, P(cfg_axis, ax, None)) if cfg_axis is not None else None
+    kv_sharding = NamedSharding(mesh, P(cfg_axis,)) if cfg_axis is not None else None
   else:
     seq_sharding = None
     rep_sharding = None
+    cfg_seq_sharding = None
+    kv_sharding = None
 
   def _make_full_step(cfn, *, return_delta: bool):
     @jax.jit
@@ -1015,48 +1092,101 @@ def _make_preview_step_fn(
       v_emb = pre_mod.embed_video(v_flat).astype(model_dtype)
       a_emb = pre_mod.embed_audio(audio_btc[0]).astype(model_dtype)
 
-      parts = [v_emb, a_emb, txt_cond_emb]
-      if ref_cond_emb.shape[0] > 0:
-        parts.append(ref_cond_emb)
-      parts.extend([v_emb, a_emb, txt_uncond_emb])
-      if ref_uncond_emb.shape[0] > 0:
-        parts.append(ref_uncond_emb)
-      if pad_emb.shape[0] > 0:
-        parts.append(pad_emb)
-      x_emb = jnp.concatenate(parts, axis=0)
-      if seq_sharding is not None:
-        x_emb = lax.with_sharding_constraint(x_emb, seq_sharding)
+      if cfg_size == 2:
+        cond_parts = [v_emb, a_emb, txt_cond_emb]
+        if ref_cond_emb.shape[0] > 0:
+          cond_parts.append(ref_cond_emb)
+        if pad_cond > 0:
+          cond_parts.append(pad_emb[:pad_cond])
+        x_cond = jnp.concatenate(cond_parts, axis=0)
 
-      if time_dim > 0:
-        emb_noisy = sinusoidal_embedding_1d(raw_t_scalar, dim=time_dim)
-        emb_clean = sinusoidal_embedding_1d(jnp.float32(0.0), dim=time_dim)
-        emb_zero = jnp.zeros((time_dim,), dtype=jnp.float32)
-        time_all = jnp.where(
-            (time_kind_all == 2)[:, None],
-            emb_noisy[None, :],
-            jnp.where(
-                (time_kind_all == 1)[:, None],
-                emb_clean[None, :],
-                emb_zero[None, :],
-            ),
-        )
-        if seq_sharding is not None:
-          time_all = lax.with_sharding_constraint(time_all, seq_sharding)
+        uncond_parts = [v_emb, a_emb, txt_uncond_emb]
+        if ref_uncond_emb.shape[0] > 0:
+          uncond_parts.append(ref_uncond_emb)
+        if pad_uncond > 0:
+          uncond_parts.append(pad_emb[:pad_uncond])
+        x_uncond = jnp.concatenate(uncond_parts, axis=0)
+
+        x_emb_2 = jnp.stack([x_cond, x_uncond], axis=0)
+        if cfg_seq_sharding is not None:
+          x_emb_2 = lax.with_sharding_constraint(x_emb_2, cfg_seq_sharding)
+
+        if time_dim > 0:
+          emb_noisy = sinusoidal_embedding_1d(raw_t_scalar, dim=time_dim)
+          emb_clean = sinusoidal_embedding_1d(jnp.float32(0.0), dim=time_dim)
+          emb_zero = jnp.zeros((time_dim,), dtype=jnp.float32)
+          time_2 = jnp.where(
+              (time_kind_all == 2)[..., None],
+              emb_noisy[None, None, :],
+              jnp.where(
+                  (time_kind_all == 1)[..., None],
+                  emb_clean[None, None, :],
+                  emb_zero[None, None, :],
+              ),
+          )
+          if cfg_seq_sharding is not None:
+            time_2 = lax.with_sharding_constraint(time_2, cfg_seq_sharding)
+        else:
+          time_2 = None
+
+        kv_lens_2 = jnp.asarray([s_cond, s_uncond], dtype=jnp.int32)
+        if kv_sharding is not None:
+          kv_lens_2 = lax.with_sharding_constraint(kv_lens_2, kv_sharding)
+
+        out_2 = cfn(core_s, x_emb_2, rope_all, mod_all, time_2, kv_lens_2)
+
+        cond_v = jnp.transpose(
+            out_2[0, 0:n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch), (3, 0, 1, 2)
+        )[None, ...]
+        cond_a = out_2[0, n_vid : n_vid + n_aud, :a_ch][None, ...]
+
+        uncond_v = jnp.transpose(
+            out_2[1, 0:n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch), (3, 0, 1, 2)
+        )[None, ...]
+        uncond_a = out_2[1, n_vid : n_vid + n_aud, :a_ch][None, ...]
       else:
-        time_all = None
+        parts = [v_emb, a_emb, txt_cond_emb]
+        if ref_cond_emb.shape[0] > 0:
+          parts.append(ref_cond_emb)
+        parts.extend([v_emb, a_emb, txt_uncond_emb])
+        if ref_uncond_emb.shape[0] > 0:
+          parts.append(ref_uncond_emb)
+        if pad_emb.shape[0] > 0:
+          parts.append(pad_emb)
+        x_emb = jnp.concatenate(parts, axis=0)
+        if seq_sharding is not None:
+          x_emb = lax.with_sharding_constraint(x_emb, seq_sharding)
 
-      out_all = cfn(core_s, x_emb, rope_all, mod_all, time_all)
+        if time_dim > 0:
+          emb_noisy = sinusoidal_embedding_1d(raw_t_scalar, dim=time_dim)
+          emb_clean = sinusoidal_embedding_1d(jnp.float32(0.0), dim=time_dim)
+          emb_zero = jnp.zeros((time_dim,), dtype=jnp.float32)
+          time_all = jnp.where(
+              (time_kind_all == 2)[:, None],
+              emb_noisy[None, :],
+              jnp.where(
+                  (time_kind_all == 1)[:, None],
+                  emb_clean[None, :],
+                  emb_zero[None, :],
+              ),
+          )
+          if seq_sharding is not None:
+            time_all = lax.with_sharding_constraint(time_all, seq_sharding)
+        else:
+          time_all = None
 
-      cond_v = jnp.transpose(
-          out_all[0:n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch), (3, 0, 1, 2)
-      )[None, ...]
-      cond_a = out_all[n_vid : n_vid + n_aud, :a_ch][None, ...]
+        out_all = cfn(core_s, x_emb, rope_all, mod_all, time_all)
 
-      uncond_v = jnp.transpose(
-          out_all[s_cond : s_cond + n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch),
-          (3, 0, 1, 2),
-      )[None, ...]
-      uncond_a = out_all[s_cond + n_vid : s_cond + n_vid + n_aud, :a_ch][None, ...]
+        cond_v = jnp.transpose(
+            out_all[0:n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch), (3, 0, 1, 2)
+        )[None, ...]
+        cond_a = out_all[n_vid : n_vid + n_aud, :a_ch][None, ...]
+
+        uncond_v = jnp.transpose(
+            out_all[s_cond : s_cond + n_vid, :v_ch].reshape(t_v, h_v, w_v, v_ch),
+            (3, 0, 1, 2),
+        )[None, ...]
+        uncond_a = out_all[s_cond + n_vid : s_cond + n_vid + n_aud, :a_ch][None, ...]
 
       delta_v = cond_v - uncond_v
       delta_a = cond_a - uncond_a
@@ -1145,26 +1275,41 @@ def _make_preview_step_fn(
   _step_fn = _make_full_step(core_fn, return_delta=False)
   _step_fn.step_with_delta_fn = _make_full_step(core_fn, return_delta=True)
   _step_fn.cond_step_fn = (
-      _make_cond_step(core_fn.bind_sample_lens((s_cond,)))
-      if hasattr(core_fn, "bind_sample_lens")
-      else None
+      None
+      if cfg_size == 2
+      else (
+          _make_cond_step(core_fn.bind_sample_lens((s_cond,)))
+          if hasattr(core_fn, "bind_sample_lens")
+          else None
+      )
   )
   _step_fn.core_fn = core_fn
 
   if sparse_window > 0 and hasattr(core_fn, "bind_sample_lens"):
     from .jax_preview_dit import resolve_magi2_sparse_blocks
 
-    _, bkv_cond, _ = resolve_magi2_sparse_blocks(s_cond)
-    tbl_cond = build_magi2_sparse_kv_table(s_cond, n_vid, rpf, sparse_window)
-    tbl_uncond = build_magi2_sparse_kv_table(s_uncond, n_vid, rpf, sparse_window)
-    core_sp_full = core_fn.bind_sample_lens(seg_lens, sparse_kv_tables=(tbl_cond, tbl_uncond))
-    core_sp_cond = core_fn.bind_sample_lens((s_cond,), sparse_kv_tables=(tbl_cond,))
-    _step_fn.sparse_step_fn = _make_full_step(core_sp_full, return_delta=False)
-    _step_fn.sparse_step_with_delta_fn = _make_full_step(core_sp_full, return_delta=True)
-    _step_fn.sparse_cond_step_fn = _make_cond_step(core_sp_cond)
-    kept = sum(len(r) for r in tbl_cond)
-    tot = len(tbl_cond) * (-(-s_cond // bkv_cond))
-    _step_fn.sparse_density = kept / max(1, tot)
+    if cfg_size == 2:
+      _, bkv_br, _ = resolve_magi2_sparse_blocks(s_br)
+      tbl_br = build_magi2_sparse_kv_table(s_br, n_vid, rpf, sparse_window)
+      core_sp_full = core_fn.bind_sample_lens((s_br,), sparse_kv_tables=(tbl_br,))
+      _step_fn.sparse_step_fn = _make_full_step(core_sp_full, return_delta=False)
+      _step_fn.sparse_step_with_delta_fn = _make_full_step(core_sp_full, return_delta=True)
+      _step_fn.sparse_cond_step_fn = None
+      kept = sum(len(r) for r in tbl_br)
+      tot = len(tbl_br) * (-(-s_br // bkv_br))
+      _step_fn.sparse_density = kept / max(1, tot)
+    else:
+      _, bkv_cond, _ = resolve_magi2_sparse_blocks(s_cond)
+      tbl_cond = build_magi2_sparse_kv_table(s_cond, n_vid, rpf, sparse_window)
+      tbl_uncond = build_magi2_sparse_kv_table(s_uncond, n_vid, rpf, sparse_window)
+      core_sp_full = core_fn.bind_sample_lens(seg_lens, sparse_kv_tables=(tbl_cond, tbl_uncond))
+      core_sp_cond = core_fn.bind_sample_lens((s_cond,), sparse_kv_tables=(tbl_cond,))
+      _step_fn.sparse_step_fn = _make_full_step(core_sp_full, return_delta=False)
+      _step_fn.sparse_step_with_delta_fn = _make_full_step(core_sp_full, return_delta=True)
+      _step_fn.sparse_cond_step_fn = _make_cond_step(core_sp_cond)
+      kept = sum(len(r) for r in tbl_cond)
+      tot = len(tbl_cond) * (-(-s_cond // bkv_cond))
+      _step_fn.sparse_density = kept / max(1, tot)
   else:
     _step_fn.sparse_step_fn = None
     _step_fn.sparse_step_with_delta_fn = None
@@ -1186,28 +1331,32 @@ def _pre_embed_static_preview_tokens(
     mesh: Any,
 ) -> tuple[Any, Any, Any, Any, Any]:
   """Pre-embed static text, I2V reference, and CP pad tokens once via ``PreAdapter``."""
-  import jax
   import jax.numpy as jnp
   from jax.sharding import NamedSharding, PartitionSpec as P
+  from diffusers_tpu.distributed import make_global_array
 
   ad = model.config.stream_hidden_size
   dt = model.dtype
+  dt_np = np.dtype(jnp.dtype(dt))
   rep = NamedSharding(mesh, P()) if mesh is not None else None
 
   def _put(arr_np: np.ndarray) -> Any:
-    j = jnp.asarray(arr_np, dtype=jnp.float32)
-    return jax.device_put(j, rep) if rep is not None else j
+    a_f32 = np.ascontiguousarray(arr_np, dtype=np.float32)
+    return make_global_array(a_f32, rep) if rep is not None else jnp.asarray(a_f32)
+
+  def _empty() -> Any:
+    e_np = np.zeros((0, ad), dtype=dt_np)
+    return make_global_array(e_np, rep) if rep is not None else jnp.asarray(e_np, dtype=dt)
 
   def _embed_txt(arr_np: np.ndarray) -> Any:
     if arr_np.shape[0] == 0:
-      empty = jnp.zeros((0, ad), dtype=dt)
-      return jax.device_put(empty, rep) if rep is not None else empty
+      return _empty()
     out = model.pre_adapter.embed_text(_put(arr_np)).astype(dt)
-    return jax.device_put(out, rep) if rep is not None else out
+    return make_global_array(out, rep) if rep is not None else out
 
   def _embed_vid(arr_np: np.ndarray) -> Any:
     out = model.pre_adapter.embed_video(_put(arr_np)).astype(dt)
-    return jax.device_put(out, rep) if rep is not None else out
+    return make_global_array(out, rep) if rep is not None else out
 
   cond_2d = cond_txt_np[0] if cond_txt_np.ndim == 3 else cond_txt_np
   uncond_2d = uncond_txt_np[0] if uncond_txt_np.ndim == 3 else uncond_txt_np
@@ -1236,22 +1385,20 @@ def _pre_embed_static_preview_tokens(
     ref_cond_emb = jnp.concatenate(ref_cond_parts, axis=0)
     ref_uncond_emb = jnp.concatenate(ref_uncond_parts, axis=0)
     if rep is not None:
-      ref_cond_emb = jax.device_put(ref_cond_emb, rep)
-      ref_uncond_emb = jax.device_put(ref_uncond_emb, rep)
+      ref_cond_emb = make_global_array(ref_cond_emb, rep)
+      ref_uncond_emb = make_global_array(ref_uncond_emb, rep)
   else:
-    empty = jnp.zeros((0, ad), dtype=dt)
-    ref_cond_emb = jax.device_put(empty, rep) if rep is not None else empty
-    ref_uncond_emb = jax.device_put(empty, rep) if rep is not None else empty
+    ref_cond_emb = _empty()
+    ref_uncond_emb = _empty()
 
   if pad_size > 0:
     # Exact match to embed_text(zeros) = text_embedder_bias broadcast to (pad_size, ad).
     bias = model.pre_adapter.text_embedder_bias[...].astype(dt)
     pad_emb = jnp.broadcast_to(bias[None, :], (pad_size, ad))
     if rep is not None:
-      pad_emb = jax.device_put(pad_emb, rep)
+      pad_emb = make_global_array(pad_emb, rep)
   else:
-    empty = jnp.zeros((0, ad), dtype=dt)
-    pad_emb = jax.device_put(empty, rep) if rep is not None else empty
+    pad_emb = _empty()
 
   return txt_cond_emb, ref_cond_emb, txt_uncond_emb, ref_uncond_emb, pad_emb
 
@@ -1483,19 +1630,22 @@ def main(argv: Sequence[str] | None = None) -> None:
   import jax.numpy as jnp
   from flax import nnx
   from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+  from diffusers_tpu.distributed import (
+      init_jax_distributed,
+      is_main_process,
+      make_2d_host_mesh,
+      make_global_array,
+      sync_global_devices,
+      to_host_numpy,
+  )
+
+  init_jax_distributed()
 
   if args.compile_cache:
     os.makedirs(args.compile_cache, exist_ok=True)
     jax.config.update("jax_compilation_cache_dir", args.compile_cache)
     jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
-
-  # Resolve devices and 1D mesh ("tp") shared across TP (text), CP/EP (preview), CP/FSDP (refiner).
-  all_devices = jax.devices()
-  devices = all_devices[: args.chips] if args.chips > 0 else all_devices
-  num_chips = len(devices)
-  mesh = Mesh(np.array(devices), ("tp",))
-  dtype = jnp.bfloat16 if args.dtype == "bfloat16" else jnp.float32
 
   # Load configs (optional JSON overrides) & resolve preset dimensions.
   preview_cfg = (
@@ -1504,6 +1654,28 @@ def main(argv: Sequence[str] | None = None) -> None:
   refiner_cfg = (
       Magi2RefinerConfig.from_json(args.config) if args.config else Magi2RefinerConfig()
   )
+
+  # Resolve devices and mesh:
+  # - Single-host (<=8 chips, e.g. v7x-8): 1D ("tp",) mesh (100% unchanged).
+  # - Multi-host (>8 chips, e.g. v7x-16): topology-aware 2D ("cfg", "tp") = (2, 8)
+  #   host mesh (Host 0 = cond, Host 1 = uncond; 100% intra-host TP/CP/EP=8).
+  all_devices = jax.devices()
+  devices = all_devices[: args.chips] if args.chips > 0 else all_devices
+  num_chips = len(devices)
+  local_dev0 = jax.local_devices()[0]
+  if (
+      num_chips > 8
+      and num_chips % 2 == 0
+      and preview_cfg.num_heads_q % (num_chips // 2) == 0
+  ):
+    mesh = make_2d_host_mesh(2, ("cfg", "tp"), devices=devices)
+    cfg_size = 2
+    tp_size = num_chips // 2
+  else:
+    mesh = Mesh(np.array(devices), ("tp",))
+    cfg_size = 1
+    tp_size = num_chips
+  dtype = jnp.bfloat16 if args.dtype == "bfloat16" else jnp.float32
   if args.steps is None:
     args.steps = preview_cfg.num_inference_steps
   if args.shift is None:
@@ -1583,11 +1755,12 @@ def main(argv: Sequence[str] | None = None) -> None:
       + ("_norefiner" if (args.resolution == "1080p" and args.no_refiner) else "")
   )
   out_dir = Path(args.out)
-  out_dir.mkdir(parents=True, exist_ok=True)
+  if is_main_process():
+    out_dir.mkdir(parents=True, exist_ok=True)
   paths = resolve_checkpoint_paths(args)
 
   print(
-      f"[magi2] {devices[0].device_kind} x {num_chips}  dtype={args.dtype}  "
+      f"[magi2] {local_dev0.device_kind} x {num_chips}  dtype={args.dtype}  "
       f"res={args.resolution} ({preview_h}x{preview_w}"
       + (f" -> {refiner_h}x{refiner_w}" if use_refiner else "")
       + f")  steps={args.steps}"
@@ -1617,7 +1790,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     print(f"[magi2] Stage 0a: Loading Wan2.2 VAE encoder from {vae_dir} ...", flush=True)
     wan_enc = load_wan22_vae_encoder(vae_dir, dtype=jnp.float32, strict=True, verbose=True)
     wan_gd, wan_st = nnx.split(wan_enc)
-    wan_st = jax.tree.map(lambda x: jax.device_put(x, devices[0]), wan_st)
+    wan_st = jax.tree.map(lambda x: jax.device_put(x, local_dev0), wan_st)
 
     @jax.jit
     def _jit_encode_ref(st, img):
@@ -1631,7 +1804,7 @@ def main(argv: Sequence[str] | None = None) -> None:
           preview_height=preview_h,
           preview_width=preview_w,
       )
-      img_tpu = jax.device_put(jnp.asarray(img_ncthw, dtype=jnp.float32), devices[0])
+      img_tpu = jax.device_put(jnp.asarray(img_ncthw, dtype=jnp.float32), local_dev0)
       lat = _jit_encode_ref(wan_st, img_tpu)
       lat_np = np.asarray(jax.block_until_ready(lat), dtype=np.float32)  # (1, 48, 1, h_k, w_k)
       ref_image_latents_np.append(lat_np)
@@ -1731,7 +1904,7 @@ def main(argv: Sequence[str] | None = None) -> None:
       with _mesh_context(mesh):
         cond_j = text_enc.encode(prompt)
         cond_j = jax.block_until_ready(cond_j)
-        cond_txt_np = np.asarray(cond_j.astype(jnp.float32), dtype=np.float32)
+        cond_txt_np = to_host_numpy(cond_j.astype(jnp.float32)).astype(np.float32, copy=False)
 
         if args.use_negative_prompt and args.negative_prompt:
           if uncond_cached_np is not None:
@@ -1741,8 +1914,8 @@ def main(argv: Sequence[str] | None = None) -> None:
           else:
             uncond_j = text_enc.encode(args.negative_prompt)
             uncond_j = jax.block_until_ready(uncond_j)
-            uncond_txt_np = np.asarray(uncond_j.astype(jnp.float32), dtype=np.float32)
-            if uncond_disk_path is not None:
+            uncond_txt_np = to_host_numpy(uncond_j.astype(jnp.float32)).astype(np.float32, copy=False)
+            if uncond_disk_path is not None and is_main_process():
               uncond_disk_path.parent.mkdir(parents=True, exist_ok=True)
               np.save(uncond_disk_path, uncond_txt_np)
         else:
@@ -1751,7 +1924,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         if is_i2v:
           spec_j = text_enc.pool_figure_tokens(prompt, figure_ids, cond_j)
-          ref_special_np = np.asarray(spec_j.astype(jnp.float32), dtype=np.float32)
+          ref_special_np = to_host_numpy(spec_j.astype(jnp.float32)).astype(np.float32, copy=False)
         else:
           spec_j = None
       timings["text_encode_s"] = time.perf_counter() - t_enc
@@ -1765,7 +1938,7 @@ def main(argv: Sequence[str] | None = None) -> None:
           flush=True,
       )
 
-      if cache_path is not None:
+      if cache_path is not None and is_main_process():
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         save_dict: dict[str, Any] = {
             "cond_txt": cond_txt_np,
@@ -1785,6 +1958,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if args.encode_only:
       print("[magi2] --encode-only set; exiting after Stage 0b text encode.", flush=True)
+      sync_global_devices("magi2_encode_done")
       return
 
   # Draw initial noise on host in exact upstream order (video -> audio -> refiner).
@@ -1860,20 +2034,34 @@ def main(argv: Sequence[str] | None = None) -> None:
         cond_txt_len=int(cond_txt_np.shape[1]),
         uncond_txt_len=int(uncond_txt_np.shape[1]),
         ref_img_hws=ref_image_hws,
-        cp_size=num_chips,
+        cp_size=tp_size,
         head_dim=preview_cfg.head_dim,
         rope_temperature=preview_cfg.rope_temperature,
+        cfg_size=cfg_size,
     )
-    print(
-        f"[magi2] Stage 1 packed sequence: S_cond={plan['sample_lens'][0]} "
-        f"S_uncond={plan['sample_lens'][1]} pad={plan['pad_size']} "
-        f"S_padded={plan['s_padded']} (S_local={plan['s_padded'] // num_chips}/chip)",
-        flush=True,
-    )
+    if cfg_size == 2:
+      print(
+          f"[magi2] Stage 1 CFG-parallel (CFG=2 x CP={tp_size}): "
+          f"S_cond={plan['sample_lens'][0]} S_uncond={plan['sample_lens'][1]} "
+          f"pad=({plan['pad_cond']},{plan['pad_uncond']}) "
+          f"S_branch={plan['s_branch']} (S_local={plan['s_branch'] // tp_size}/chip)",
+          flush=True,
+      )
+    else:
+      print(
+          f"[magi2] Stage 1 packed sequence: S_cond={plan['sample_lens'][0]} "
+          f"S_uncond={plan['sample_lens'][1]} pad={plan['pad_size']} "
+          f"S_padded={plan['s_padded']} (S_local={plan['s_padded'] // tp_size}/chip)",
+          flush=True,
+      )
 
     rep_sharding = NamedSharding(mesh, P())
-    seq2d_sharding = NamedSharding(mesh, P("tp", None))
-    seq1d_sharding = NamedSharding(mesh, P("tp",))
+    if cfg_size == 2:
+      seq2d_sharding = NamedSharding(mesh, P("cfg", "tp", None))
+      seq1d_sharding = NamedSharding(mesh, P("cfg", "tp"))
+    else:
+      seq2d_sharding = NamedSharding(mesh, P("tp", None))
+      seq1d_sharding = NamedSharding(mesh, P("tp",))
 
     with _mesh_context(mesh):
       (
@@ -1892,10 +2080,10 @@ def main(argv: Sequence[str] | None = None) -> None:
           pad_size=plan["pad_size"],
           mesh=mesh,
       )
-      rope_all = jax.device_put(jnp.asarray(plan["rope_all"], dtype=jnp.float32), seq2d_sharding)
-      mod_all = jax.device_put(jnp.asarray(plan["mod_all"], dtype=jnp.int32), seq1d_sharding)
-      time_kind_all = jax.device_put(
-          jnp.asarray(plan["time_kind_all"], dtype=jnp.int32), seq1d_sharding
+      rope_all = make_global_array(np.asarray(plan["rope_all"], dtype=np.float32), seq2d_sharding)
+      mod_all = make_global_array(np.asarray(plan["mod_all"], dtype=np.int32), seq1d_sharding)
+      time_kind_all = make_global_array(
+          np.asarray(plan["time_kind_all"], dtype=np.int32), seq1d_sharding
       )
 
       if preview_backend == "torchax":
@@ -1909,6 +2097,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             moe_mode=args.moe_mode,
             capacity_factor=args.capacity_factor,
             sparse_window=args.sparse_window,
+            s_branch=plan.get("s_branch"),
         )
       else:
         preview_step_fn, preview_state = _make_preview_step_fn(
@@ -1921,10 +2110,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             moe_mode=args.moe_mode,
             capacity_factor=args.capacity_factor,
             sparse_window=args.sparse_window,
+            s_branch=plan.get("s_branch"),
         )
 
-      video_cfg_j = jax.device_put(jnp.float32(args.video_cfg), rep_sharding)
-      audio_cfg_j = jax.device_put(jnp.float32(args.audio_cfg), rep_sharding)
+      video_cfg_j = make_global_array(np.float32(args.video_cfg), rep_sharding)
+      audio_cfg_j = make_global_array(np.float32(args.audio_cfg), rep_sharding)
 
       # Phase 3b: Optional controllable Stage 1 acceleration (--lossy preset or manual knobs).
       cache_thresh = (
@@ -1941,7 +2131,8 @@ def main(argv: Sequence[str] | None = None) -> None:
       cache_tail_frac = 0.08 if (args.lossy and args.step_cache_tail == 0.10) else float(args.step_cache_tail)
       use_step_cache = cache_thresh > 0.0
       use_cfg_skip = (
-          cfg_skip_after < 1.0
+          cfg_size == 1
+          and cfg_skip_after < 1.0
           and getattr(preview_step_fn, "cond_step_fn", None) is not None
           and getattr(preview_step_fn, "step_with_delta_fn", None) is not None
       )
@@ -1953,9 +2144,9 @@ def main(argv: Sequence[str] | None = None) -> None:
       cond_aux_arrays: list[Any] = []
       if use_cfg_skip:
         s_cond_len = int(plan["sample_lens"][0])
-        pad_cond_len = (-s_cond_len) % num_chips
-        pad_cond_emb = jax.device_put(
-            jnp.zeros((pad_cond_len, preview_cfg.stream_hidden_size), dtype=dtype),
+        pad_cond_len = (-s_cond_len) % tp_size
+        pad_cond_emb = make_global_array(
+            np.zeros((pad_cond_len, preview_cfg.stream_hidden_size), dtype=np.dtype(jnp.dtype(dtype))),
             rep_sharding,
         )
         rope_c_np = plan["rope_all"][:s_cond_len]
@@ -1967,9 +2158,9 @@ def main(argv: Sequence[str] | None = None) -> None:
           )
           mod_c_np = np.concatenate([mod_c_np, np.full((pad_cond_len,), 2, dtype=np.int32)], axis=0)
           tk_c_np = np.concatenate([tk_c_np, np.zeros((pad_cond_len,), dtype=np.int32)], axis=0)
-        rope_cond_only = jax.device_put(jnp.asarray(rope_c_np, dtype=jnp.float32), seq2d_sharding)
-        mod_cond_only = jax.device_put(jnp.asarray(mod_c_np, dtype=jnp.int32), seq1d_sharding)
-        time_kind_cond_only = jax.device_put(jnp.asarray(tk_c_np, dtype=jnp.int32), seq1d_sharding)
+        rope_cond_only = make_global_array(np.asarray(rope_c_np, dtype=np.float32), seq2d_sharding)
+        mod_cond_only = make_global_array(np.asarray(mod_c_np, dtype=np.int32), seq1d_sharding)
+        time_kind_cond_only = make_global_array(np.asarray(tk_c_np, dtype=np.int32), seq1d_sharding)
         cond_aux_arrays.extend([pad_cond_emb, rope_cond_only, mod_cond_only, time_kind_cond_only])
 
       if use_step_cache:
@@ -2000,9 +2191,9 @@ def main(argv: Sequence[str] | None = None) -> None:
       # Optional explicit 1-step warmup to separate cold XLA compilation from steady-state loop.
       if args.warmup:
         t_warm = time.perf_counter()
-        w_v = jax.device_put(jnp.asarray(init_video_np, dtype=jnp.float32), rep_sharding)
-        w_a = jax.device_put(jnp.asarray(init_audio_np, dtype=jnp.float32), rep_sharding)
-        w_t = jax.device_put(jnp.float32(0.999), rep_sharding)
+        w_v = make_global_array(np.asarray(init_video_np, dtype=np.float32), rep_sharding)
+        w_a = make_global_array(np.asarray(init_audio_np, dtype=np.float32), rep_sharding)
+        w_t = make_global_array(np.float32(0.999), rep_sharding)
         if use_cfg_skip:
           w_ov, w_oa, w_dv, w_da = preview_step_fn.step_with_delta_fn(
               preview_state,
@@ -2059,8 +2250,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         video_scheduler.set_timesteps(args.steps, shift=args.shift)
         audio_scheduler.set_timesteps(args.steps, shift=args.shift)
 
-        latent_v = jax.device_put(jnp.asarray(init_video_np, dtype=jnp.float32), rep_sharding)
-        latent_a = jax.device_put(jnp.asarray(init_audio_np, dtype=jnp.float32), rep_sharding)
+        latent_v = make_global_array(np.asarray(init_video_np, dtype=np.float32), rep_sharding)
+        latent_a = make_global_array(np.asarray(init_audio_np, dtype=np.float32), rep_sharding)
 
         prof_dir = args.profile_dir.strip() if run_idx == num_runs - 1 else ""
         prof_step = min(max(0, int(args.profile_step)), max(0, len(video_scheduler.timesteps) - 1))
@@ -2089,7 +2280,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         for step_idx, t_int in enumerate(video_scheduler.timesteps):
           # Exact upstream sampler.py:L162: t_int is int64(sigma * 1000), raw_t = t_int / 1000.0
           raw_t_val = float(np.int64(t_int)) / 1000.0
-          raw_t_j = jax.device_put(jnp.float32(raw_t_val), rep_sharding)
+          raw_t_j = make_global_array(np.float32(raw_t_val), rep_sharding)
 
           if prof_dir and step_idx == prof_step:
             jax.block_until_ready((latent_v, latent_a))
@@ -2115,7 +2306,7 @@ def main(argv: Sequence[str] | None = None) -> None:
           elif use_cfg_skip and step_idx >= cfg_skip_step and cached_delta_v is not None:
             frac_late = (step_idx - cfg_skip_step) / max(1, n_steps_tot - cfg_skip_step)
             decay_val = max(0.30, 1.0 - 0.70 * frac_late)
-            decay_j = jax.device_put(jnp.float32(decay_val), rep_sharding)
+            decay_j = make_global_array(np.float32(decay_val), rep_sharding)
             _cond_fn = (
                 preview_step_fn.sparse_cond_step_fn
                 if step_is_sparse
@@ -2141,7 +2332,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             n_cond_only += 1
             if use_step_cache and prev_v_cfg is not None:
               rv_j, ra_j = _vel_rel_change(v_cfg_video, prev_v_cfg, v_cfg_audio, prev_a_cfg)
-              rv_f, ra_f = float(rv_j), float(ra_j)
+              rv_f, ra_f = float(to_host_numpy(rv_j)), float(to_host_numpy(ra_j))
               last_rel_rate = max(rv_f, 0.7 * ra_f) / float(consec_skips + 1)
               if (step_idx + 1) % 15 == 0:
                 print(
@@ -2178,7 +2369,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             n_full_cfg += 1
             if use_step_cache and prev_v_cfg is not None:
               rv_j, ra_j = _vel_rel_change(v_cfg_video, prev_v_cfg, v_cfg_audio, prev_a_cfg)
-              rv_f, ra_f = float(rv_j), float(ra_j)
+              rv_f, ra_f = float(to_host_numpy(rv_j)), float(to_host_numpy(ra_j))
               last_rel_rate = max(rv_f, 0.7 * ra_f) / float(consec_skips + 1)
               if (step_idx + 1) % 15 == 0:
                 print(
@@ -2214,7 +2405,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             if use_step_cache:
               if prev_v_cfg is not None:
                 rv_j, ra_j = _vel_rel_change(v_cfg_video, prev_v_cfg, v_cfg_audio, prev_a_cfg)
-                rv_f, ra_f = float(rv_j), float(ra_j)
+                rv_f, ra_f = float(to_host_numpy(rv_j)), float(to_host_numpy(ra_j))
                 last_rel_rate = max(rv_f, 0.7 * ra_f) / float(consec_skips + 1)
                 if (step_idx + 1) % 15 == 0:
                   print(
@@ -2285,8 +2476,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
 
         if run_idx == num_runs - 1:
-          stage1_video_np = np.asarray(latent_v, dtype=np.float32)
-          stage1_audio_np = np.asarray(latent_a, dtype=np.float32)
+          stage1_video_np = to_host_numpy(latent_v).astype(np.float32, copy=False)
+          stage1_audio_np = to_host_numpy(latent_a).astype(np.float32, copy=False)
         _free_device_arrays(latent_v, latent_a, prev_v_cfg, prev_a_cfg, cached_delta_v, cached_delta_a)
         del latent_v, latent_a, prev_v_cfg, prev_a_cfg, cached_delta_v, cached_delta_a
 
@@ -2296,7 +2487,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     timings["stage1_steps"] = int(args.steps)
     timings["stage1_run_times"] = run_times
 
-    if args.save_latents:
+    if args.save_latents and is_main_process():
       lat_path = out_dir / f"{tag}_stage1_latents.npz"
       np.savez(
           lat_path,
@@ -2447,9 +2638,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         and refiner_cfg.num_heads_q % (num_chips // 2) == 0
         and refiner_cfg.num_heads_kv % (num_chips // 2) == 0
     )
-    ref_cp = (num_chips // 2) if use_cfg_parallel else num_chips
+    ref_cp = (num_chips // 2) if use_cfg_parallel else tp_size
     ref_mesh = (
-        Mesh(np.array(devices).reshape(2, ref_cp), ("cfg", "cp"))
+        make_2d_host_mesh(2, ("cfg", "cp"), devices=devices)
         if use_cfg_parallel
         else mesh
     )
@@ -2541,22 +2732,22 @@ def main(argv: Sequence[str] | None = None) -> None:
             compute_dtype=dtype,
             attn_impl=ref_attn_impl or None,
         )
-        txt_2_j = jax.device_put(
-            jnp.asarray(np.stack([txt_cond_packed_np, txt_uncond_packed_np], axis=0), dtype=jnp.float32),
+        txt_2_j = make_global_array(
+            np.asarray(np.stack([txt_cond_packed_np, txt_uncond_packed_np], axis=0), dtype=np.float32),
             NamedSharding(ref_mesh, P("cfg", None, None)),
         )
-        rope_2_j = jax.device_put(
-            jnp.asarray(np.stack([layout_cond.rope_96, layout_uncond.rope_96], axis=0), dtype=jnp.float32),
+        rope_2_j = make_global_array(
+            np.asarray(np.stack([layout_cond.rope_96, layout_uncond.rope_96], axis=0), dtype=np.float32),
             NamedSharding(ref_mesh, P("cfg", "cp", None)),
         )
-        kv_blen_2_j = jax.device_put(
-            jnp.asarray(
+        kv_blen_2_j = make_global_array(
+            np.asarray(
                 np.stack([layout_cond.kv_block_valid_lens, layout_uncond.kv_block_valid_lens], axis=0),
-                dtype=jnp.int32,
+                dtype=np.int32,
             ),
             NamedSharding(ref_mesh, P("cfg", None)),
         )
-        ref_cfg_j = jax.device_put(jnp.float32(ref_cfg), ref_rep_sharding)
+        ref_cfg_j = make_global_array(np.float32(ref_cfg), ref_rep_sharding)
         ref_aux_arrays.extend([txt_2_j, rope_2_j, kv_blen_2_j, ref_cfg_j])
       else:
         jitted_refiner, _, refiner_state = make_refiner_jitted_forward(
@@ -2582,28 +2773,28 @@ def main(argv: Sequence[str] | None = None) -> None:
           )
         else:
           jitted_refiner_uncond = jitted_refiner
-        txt_cond_j = jax.device_put(jnp.asarray(txt_cond_packed_np, dtype=jnp.float32), ref_rep_sharding)
-        txt_uncond_j = jax.device_put(
-            jnp.asarray(txt_uncond_packed_np, dtype=jnp.float32), ref_rep_sharding
+        txt_cond_j = make_global_array(np.asarray(txt_cond_packed_np, dtype=np.float32), ref_rep_sharding)
+        txt_uncond_j = make_global_array(
+            np.asarray(txt_uncond_packed_np, dtype=np.float32), ref_rep_sharding
         )
-        rope_cond_j = jax.device_put(
-            jnp.asarray(layout_cond.rope_96, dtype=jnp.float32), ref_seq2d_sharding
+        rope_cond_j = make_global_array(
+            np.asarray(layout_cond.rope_96, dtype=np.float32), ref_seq2d_sharding
         )
-        rope_uncond_j = jax.device_put(
-            jnp.asarray(layout_uncond.rope_96, dtype=jnp.float32), ref_seq2d_sharding
+        rope_uncond_j = make_global_array(
+            np.asarray(layout_uncond.rope_96, dtype=np.float32), ref_seq2d_sharding
         )
-        kv_blen_cond_j = jax.device_put(
-            jnp.asarray(layout_cond.kv_block_valid_lens, dtype=jnp.int32), ref_rep_sharding
+        kv_blen_cond_j = make_global_array(
+            np.asarray(layout_cond.kv_block_valid_lens, dtype=np.int32), ref_rep_sharding
         )
-        kv_blen_uncond_j = jax.device_put(
-            jnp.asarray(layout_uncond.kv_block_valid_lens, dtype=jnp.int32), ref_rep_sharding
+        kv_blen_uncond_j = make_global_array(
+            np.asarray(layout_uncond.kv_block_valid_lens, dtype=np.int32), ref_rep_sharding
         )
         ref_aux_arrays.extend([
             txt_cond_j, txt_uncond_j, rope_cond_j, rope_uncond_j, kv_blen_cond_j, kv_blen_uncond_j
         ])
 
-      vid_src_idx_j = jax.device_put(
-          jnp.asarray(layout_cond.vid_src_idx, dtype=jnp.int32), ref_rep_sharding
+      vid_src_idx_j = make_global_array(
+          np.asarray(layout_cond.vid_src_idx, dtype=np.int32), ref_rep_sharding
       )
       ref_aux_arrays.append(vid_src_idx_j)
 
@@ -2623,7 +2814,7 @@ def main(argv: Sequence[str] | None = None) -> None:
       refiner_scheduler = FlowUniPCMultistepScheduler()
       refiner_scheduler.set_timesteps(args.refiner_steps, shift=args.refiner_shift)
 
-      latent_ref = jax.device_put(jnp.asarray(z_ref_init_np, dtype=jnp.float32), ref_rep_sharding)
+      latent_ref = make_global_array(np.asarray(z_ref_init_np, dtype=np.float32), ref_rep_sharding)
 
       t_ref_start = time.perf_counter()
       t_ref_after_s0 = t_ref_start
@@ -2672,9 +2863,9 @@ def main(argv: Sequence[str] | None = None) -> None:
           if len(refiner_scheduler.timesteps) > 1
           else (t_ref_end - t_ref_start) * 1000.0
       )
-      final_video_latent_np = np.asarray(latent_ref, dtype=np.float32)
+      final_video_latent_np = to_host_numpy(latent_ref).astype(np.float32, copy=False)
 
-    if args.save_latents:
+    if args.save_latents and is_main_process():
       ref_lat_path = out_dir / f"{tag}_refiner_latents.npz"
       np.savez(
           ref_lat_path,
@@ -2775,7 +2966,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         ).astype(jnp.uint8)
         return rgb_u8
 
-      z_vid_tpu = jax.device_put(jnp.asarray(final_video_latent_np, dtype=jnp.float32), devices[0])
+      z_vid_tpu = jax.device_put(jnp.asarray(final_video_latent_np, dtype=jnp.float32), local_dev0)
       frames_bthwc = turbo_vae.decode(
           z_vid_tpu,
           input_layout="ncthw",
@@ -2825,7 +3016,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         return ae.decode(lat_btc, input_layout="btc", output_layout="bct")
 
       t_adec = time.perf_counter()
-      z_aud_tpu = jax.device_put(jnp.asarray(final_audio_latent_np, dtype=jnp.float32), devices[0])
+      z_aud_tpu = jax.device_put(jnp.asarray(final_audio_latent_np, dtype=jnp.float32), local_dev0)
       wav_raw = np.asarray(jax.block_until_ready(_jit_decode_audio(ae_state, z_aud_tpu)), dtype=np.float32)
       audio_44k = resample_audio_25hz_to_44100(wav_raw[0], axis=-1)  # (2, 441_000)
       if args.adaptive_volume_scaling:
@@ -2841,9 +3032,10 @@ def main(argv: Sequence[str] | None = None) -> None:
           flush=True,
       )
 
-      wav_path = out_dir / f"{tag}_audio.wav"
-      save_stereo_wav(audio_44k, wav_path, sample_rate=audio_vae.sample_rate)
-      print(f"  [save] Stereo WAV saved to {wav_path}", flush=True)
+      if is_main_process():
+        wav_path = out_dir / f"{tag}_audio.wav"
+        save_stereo_wav(audio_44k, wav_path, sample_rate=audio_vae.sample_rate)
+        print(f"  [save] Stereo WAV saved to {wav_path}", flush=True)
 
       _free_device_arrays(audio_vae, ae_state, z_aud_tpu)
       del audio_vae, ae_state, ae_graphdef, z_aud_tpu, wav_raw
@@ -2851,31 +3043,32 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     # 3c. Mux video + stereo audio to <out>/<tag>.mp4
     t_mux = time.perf_counter()
-    if args.save_frames_npy:
-      frames_npy = out_dir / f"{tag}_frames.npy"
-      np.save(frames_npy, frames_uint8)
-      print(f"  [save] Raw frames saved to {frames_npy}", flush=True)
+    if is_main_process():
+      if args.save_frames_npy:
+        frames_npy = out_dir / f"{tag}_frames.npy"
+        np.save(frames_npy, frames_uint8)
+        print(f"  [save] Raw frames saved to {frames_npy}", flush=True)
 
-    mp4_path = out_dir / f"{tag}.mp4"
-    muxed = mux_video_and_audio_ffmpeg(
-        frames_uint8,
-        mp4_path,
-        fps=output_fps,
-        wav_path=wav_path,
-        output_width=args.output_width,
-        output_height=args.output_height,
-    )
-    timings["mux_s"] = time.perf_counter() - t_mux
-    if muxed:
-      size_mb = mp4_path.stat().st_size / 1e6
-      print(
-          f"[magi2] Wrote {mp4_path} ({size_mb:.2f} MB, {frames_uint8.shape[0]} frames @ {output_fps:g} fps)",
-          flush=True,
+      mp4_path = out_dir / f"{tag}.mp4"
+      muxed = mux_video_and_audio_ffmpeg(
+          frames_uint8,
+          mp4_path,
+          fps=output_fps,
+          wav_path=wav_path,
+          output_width=args.output_width,
+          output_height=args.output_height,
       )
-    elif not args.save_frames_npy:
-      fallback_npy = out_dir / f"{tag}_frames.npy"
-      np.save(fallback_npy, frames_uint8)
-      print(f"[magi2] Saved fallback raw frames to {fallback_npy}", flush=True)
+      timings["mux_s"] = time.perf_counter() - t_mux
+      if muxed:
+        size_mb = mp4_path.stat().st_size / 1e6
+        print(
+            f"[magi2] Wrote {mp4_path} ({size_mb:.2f} MB, {frames_uint8.shape[0]} frames @ {output_fps:g} fps)",
+            flush=True,
+        )
+      elif not args.save_frames_npy:
+        fallback_npy = out_dir / f"{tag}_frames.npy"
+        np.save(fallback_npy, frames_uint8)
+        print(f"[magi2] Saved fallback raw frames to {fallback_npy}", flush=True)
 
   timings["active_gen_s"] = (
       timings.get("text_encode_s", 0.0)
@@ -2887,6 +3080,7 @@ def main(argv: Sequence[str] | None = None) -> None:
   )
   timings["e2e_s"] = time.perf_counter() - t_e2e_start
   print_timing_summary(timings, devices)
+  sync_global_devices("magi2_done")
 
 
 if __name__ == "__main__":

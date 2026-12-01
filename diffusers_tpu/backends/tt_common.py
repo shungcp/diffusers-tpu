@@ -41,11 +41,18 @@ def setup_v7x_env(
     spmd_safe: str = "1",
     libtpu_init_args: str = _DEFAULT_V7X_LIBTPU_ARGS,
 ) -> None:
-  """Set idempotent ``torch_tpu`` v7x-8 defaults without overriding caller env."""
+  """Set idempotent ``torch_tpu`` v7x defaults without overriding caller env."""
   os.environ.setdefault("TORCH_TPU_TOPOLOGY", topology)
   os.environ.setdefault("DT_SPMD_SAFE", spmd_safe)
   os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "0")
   os.environ.setdefault("LIBTPU_INIT_ARGS", libtpu_init_args)
+
+
+def is_v7x_topology(topo: str | None = None) -> bool:
+  """Return True for any 4D Ironwood (v7x) topology (e.g. ``2,2,1,2`` or ``2,2,2,2``)."""
+  val = (os.environ.get("TORCH_TPU_TOPOLOGY", "") if topo is None else topo).strip()
+  parts = [p for p in val.split(",") if p.strip()]
+  return len(parts) == 4
 
 
 def tpu_sync() -> None:
@@ -233,6 +240,23 @@ def init_tpu_dist_2d(
       "cfg_pg": my_outer_pg,
       "cfg_group_name": my_outer_name,
   }
+
+
+def finalize_tpu_dist() -> None:
+  """Flush stdio, barrier, and exit cleanly without multi-host libtpu atexit hangs."""
+  import sys
+
+  sys.stdout.flush()
+  sys.stderr.flush()
+  if dist.is_initialized():
+    try:
+      dist.barrier()
+    except Exception:
+      pass
+  if int(os.environ.get("WORLD_SIZE", "1")) > 8:
+    os._exit(0)
+  if dist.is_initialized():
+    dist.destroy_process_group()
 
 
 # ---------------------------------------------------------------------------

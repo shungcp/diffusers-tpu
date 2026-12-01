@@ -140,8 +140,9 @@ def quantize_fp8_params(params, mesh=None):
     else:
       out[k] = v
   if mesh is not None:
+    from diffusers_tpu.distributed import make_global_array
     specs = param_specs(out)
-    out = {k: jax.device_put(v, NamedSharding(mesh, specs[k])) for k, v in out.items()}
+    out = {k: make_global_array(v, NamedSharding(mesh, specs[k])) for k, v in out.items()}
   return out
 
 
@@ -463,8 +464,9 @@ def make_step(transformer_dir, mesh, dtype=jnp.bfloat16, scan=False, *,
   if fp8:
     params = quantize_fp8_params(params, mesh=mesh)
   else:
+    from diffusers_tpu.distributed import make_global_array
     specs = param_specs(params)
-    params = {k: jax.device_put(v, NamedSharding(mesh, specs[k])) for k, v in params.items()}
+    params = {k: make_global_array(v, NamedSharding(mesh, specs[k])) for k, v in params.items()}
   fn = jax.jit(
       functools.partial(step, config=config, mesh=mesh,
                         use_fixed_m=use_fixed_m, qk_fp8=qk_fp8),

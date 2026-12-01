@@ -30,6 +30,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from diffusers_tpu.distributed import make_global_array
+
 
 # ---------------------------------------------------------------------------
 # weights
@@ -443,17 +445,17 @@ def place(params, mesh, *, resident=False, fp8=False):
   out = {}
   for k, v in params.items():
     if fp8 and _should_fp8(k, v):
-      w_dev = jax.device_put(v, NamedSharding(mesh, P()))
+      w_dev = make_global_array(v, NamedSharding(mesh, P()))
       qw, sc = _quantize_w_fp8_tpu(w_dev)
       del w_dev
-      out[k] = jax.device_put(qw, NamedSharding(mesh, specs[k]))
+      out[k] = make_global_array(qw, NamedSharding(mesh, specs[k]))
       sc_key = k[:-len(".weight")] + ".scale"
       sc_spec = P() if resident else (
           P(None, "tensor") if any(k.rsplit(".", 1)[0].endswith(c) for c in _COLUMN) else P()
       )
-      out[sc_key] = jax.device_put(sc, NamedSharding(mesh, sc_spec))
+      out[sc_key] = make_global_array(sc, NamedSharding(mesh, sc_spec))
     else:
-      out[k] = jax.device_put(v, NamedSharding(mesh, specs[k]))
+      out[k] = make_global_array(v, NamedSharding(mesh, specs[k]))
   return out
 
 
@@ -481,7 +483,7 @@ def build_mova_sparse_kv_table(grid, window, block_q=1024, block_kv=1024, anchor
 
 def resolve_mova_sparse_blocks(seq, head_dim=128, block_kv=None):
   """Resolve hardware-optimal (block_q, block_kv, block_kv_compute) for MOVA sparse_splash."""
-  if jax.devices()[0].platform != "tpu":
+  if jax.local_devices()[0].platform != "tpu":
     bq = min(1024, int(seq))
     bkv = min(1024 if block_kv is None else int(block_kv), int(seq))
     return bq, bkv, min(512, bkv)
@@ -501,7 +503,7 @@ def resolve_mova_sparse_blocks(seq, head_dim=128, block_kv=None):
 
 def _splash_local(q, k, v, *, qk_fp8=False, pv_fp8=False, block_kv=None, kv_table=None):
   """Device-local splash attention, [B, H, S, D]. Fixed-m softmax with zero-mean keys."""
-  if jax.devices()[0].platform != "tpu":
+  if jax.local_devices()[0].platform != "tpu":
     sc = jnp.einsum("bhqd,bhkd->bhqk", q, k, preferred_element_type=jnp.float32) / np.sqrt(q.shape[-1])
     if kv_table is not None:
       sq, skv = q.shape[2], k.shape[2]
