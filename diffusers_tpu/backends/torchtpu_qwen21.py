@@ -312,6 +312,10 @@ def parse_args():
   p.add_argument("--width", type=int, default=1024)
   p.add_argument("--num_inference_steps", type=int, default=20)
   p.add_argument("--true_cfg_scale", type=float, default=1.0)
+  p.add_argument("--negative_prompt", type=str, default=None,
+                 help="Enables true CFG together with --true_cfg_scale > 1")
+  p.add_argument("--alt_prompt", type=str, default=None,
+                 help="Use this prompt on odd-numbered runs (checks nothing leaks between generations)")
   p.add_argument("--seed", type=int, default=42)
   p.add_argument("--output", type=str, default="qwen_image_21_tt.png")
   p.add_argument("--runs", type=int, default=1)
@@ -507,6 +511,10 @@ def main():
       if rank == 0:
         tag = f"fp8-{args.fp8_mode}" if args.fp8 else "bf16-pretranspose"
         print(f"  [fast-linear] Ulysses replicated blocks fused QKV/SwiGLU ({tag})", flush=True)
+    from . import qwen21_cached_fastpath
+    if qwen21_cached_fastpath.install(pipe.transformer) and rank == 0:
+      print("  [dit] cached steps skip the per-step token-layout rebuild (DT_QWEN_CACHED_FASTPATH=0 to disable)",
+            flush=True)
     from .tp_h3 import init_parallel as _ip
     install_ulysses(pipe.transformer, full_blocks, rank, world, _ip.group_name,
                     verbose=(print if rank == 0 else (lambda *a, **kw: None)),
@@ -535,9 +543,9 @@ def main():
       dist.barrier()
     t0 = time.perf_counter()
     out = pipe(
-        prompt=args.prompt, image=image, height=args.height,
-        width=args.width, num_inference_steps=args.num_inference_steps,
-        true_cfg_scale=args.true_cfg_scale,
+        prompt=(args.alt_prompt if args.alt_prompt and i % 2 else args.prompt), image=image,
+        height=args.height, width=args.width, num_inference_steps=args.num_inference_steps,
+        true_cfg_scale=args.true_cfg_scale, negative_prompt=args.negative_prompt,
         generator=torch.Generator("cpu").manual_seed(args.seed),
     ).images[0]
     torch.accelerator.synchronize()
