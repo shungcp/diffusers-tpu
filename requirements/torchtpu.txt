@@ -1,14 +1,18 @@
 # torch_tpu backend (Python 3.14). JAX is required too: the attention kernel is a Pallas kernel,
 # and without JAX the backend silently falls back to generic attention.
+# torch_tpu stays at 0.2.0 until google-pytorch/torch_tpu#7271 lands (0.3.0 inflates the Qwen VAE
+# decoder's HBM 4-8x; 0.3.0 is otherwise on par). torch_tpu 0.2.0 rejects four-part libtpu
+# versions, hence 0.0.53 here vs 0.0.53.2 in jax.txt. The rest matches requirements/jax.txt.
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.14.1+cpu
 torch_tpu==0.2.0
-jax==0.12.0.1
-jaxlib==0.12.0.1
-libtpu==0.0.52
-transformers==5.20.2
+jax==0.12.1
+jaxlib==0.12.1
+libtpu==0.0.53
+transformers==5.24.1
 safetensors==0.8.0
-accelerate==1.15.0
+huggingface-hub==2.5.0
+accelerate==1.16.0
 numpy==2.5.4
 pillow==13.0.0
-diffusers @ git+https://github.com/huggingface/diffusers@875373ac7f5856071e345a3e394c74efccc6b9e6
+diffusers==0.43.0
