@@ -1,4 +1,5 @@
-"""Bit-identical replacement for diffusers' QwenImage21DupUp3D.forward (the VAE decoder up_block shortcut).
+"""Replacement for diffusers' QwenImage21DupUp3D.forward (the VAE decoder up_block shortcut), bit-identical
+as a standalone op.
 
 The diffusers forward (repeat_interleave -> 8-D view/permute -> view -> [:, :, ft-1:]) is a chain of
 as_strided views. torch_tpu 0.3.0 lowers that chain to broadcasts with a trailing size-2 dim
@@ -9,9 +10,14 @@ each output sub-position with index_select + stack, so no channel repeat and no 
 Measured, decoder up_blocks 0-4 compiled as one program on v6e-1 at a 1024^2 decode:
   torch_tpu 0.3.0: 28.35 -> 3.31 GiB, 286 -> 142 ms
   torch_tpu 0.2.0:  3.78 -> 3.58 GiB, 141 -> 152 ms
-Default: on for torch_tpu >= 0.3.0. DT_QWEN_DUPUP=gather|orig overrides.
+Qwen-Image-2.1 1024^2 end to end on v6e-8, torch_tpu 0.2.0 (two runs, c980b / c990):
+  cold start (run 0) 100.7 / 89.1 -> 76.5 / 77.7 s: the AOT VAE decoder compiles in 33 s instead of 46-55 s
+  warm run 1.00-1.01 -> 1.00-1.02 s: VAE decode 0.19 -> 0.20 s
+  output is not bit-identical to the diffusers forward (PSNR 60.9 dB): the decoder program fuses differently
+On by default for every torch_tpu version: 11-24 s less cold start for about 0.01 s more per image.
+DT_QWEN_DUPUP=orig restores the diffusers forward (bit-identical to before this patch on 0.2.0).
+Upstream fix for the 0.3.0 blow-up: google-pytorch/torch_tpu#7271 (issue #7269).
 """
-import importlib.metadata
 import os
 
 import torch
@@ -35,14 +41,7 @@ def dupup_forward(self, x, first_chunk=False):
 
 
 def wanted():
-  mode = os.environ.get("DT_QWEN_DUPUP")
-  if mode:
-    return mode == "gather"
-  try:
-    major, minor = (int(v) for v in importlib.metadata.version("torch_tpu").split(".")[:2])
-  except Exception:
-    return False
-  return (major, minor) >= (0, 3)
+  return os.environ.get("DT_QWEN_DUPUP", "gather") != "orig"
 
 
 def install():

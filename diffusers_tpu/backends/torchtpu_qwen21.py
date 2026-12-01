@@ -488,7 +488,7 @@ def main():
               flush=True)
   from . import qwen_vae_dupup
   if qwen_vae_dupup.install() and rank == 0:
-    print("  [vae] DupUp3D shortcut -> index_select form (torch_tpu 0.3 as_strided padding)", flush=True)
+    print("  [vae] DupUp3D shortcut -> index_select form (DT_QWEN_DUPUP=orig to disable)", flush=True)
   if args.aot_vae:
     from .aot_dit import AotBlocks
     AotBlocks([pipe.vae.decoder]).install()
