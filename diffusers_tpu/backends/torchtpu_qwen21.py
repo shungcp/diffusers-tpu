@@ -486,6 +486,9 @@ def main():
         print(f"  [ours] DiT attention -> splash kernel "
               f"(BQ={ours_splash_tt.BQ}, BKV={ours_splash_tt.BKV}, qk_fp8={ours_splash_tt.QK_FP8})",
               flush=True)
+  from . import qwen_vae_dupup
+  if qwen_vae_dupup.install() and rank == 0:
+    print("  [vae] DupUp3D shortcut -> index_select form (torch_tpu 0.3 as_strided padding)", flush=True)
   if args.aot_vae:
     from .aot_dit import AotBlocks
     AotBlocks([pipe.vae.decoder]).install()
