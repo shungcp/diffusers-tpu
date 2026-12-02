@@ -42,6 +42,15 @@ import torch
 from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from ...distributed import (
+    device_put_global,
+    init_jax_distributed,
+    is_main_process,
+    make_global_array,
+    sync_global_devices,
+    to_host_numpy,
+)
+from .jax_dit import make_h3_mesh, tp_axis_size
 from .jax_image_pipeline import (
     DEFAULT_MIN_GENERATION_AREA,
     IMAGE_TAG,
@@ -84,7 +93,7 @@ class TorchaxImageTransformer(torch.nn.Module):
         for name, _ in list(model.named_parameters()) + list(model.named_buffers())
     }
     self._params = {
-        name: jax.device_put(_to_jax(tensor), self._device[name])
+        name: make_global_array(tensor, self._device[name])
         for name, tensor in list(model.named_parameters()) + list(model.named_buffers())
     }
     if os.environ.get("DT_SWIGLU_INTERLEAVE", "1") == "1":
@@ -103,11 +112,10 @@ class TorchaxImageTransformer(torch.nn.Module):
     """
     from diffusers.models.activations import SwiGLU
 
-    tp = self._mesh.devices.size
+    tp = tp_axis_size(self._mesh)
     if tp <= 1:
       return
 
-    @jax.jit
     def perm(w):
       two_f, d = w.shape
       return w.reshape(2, tp, two_f // (2 * tp), d).transpose(1, 0, 2, 3).reshape(two_f, d)
@@ -123,7 +131,9 @@ class TorchaxImageTransformer(torch.nn.Module):
       if isinstance(module, SwiGLU) and f"{name}.proj.weight" in self._params:
         key = f"{name}.proj.weight"
         with self._mesh:
-          self._params[key] = jax.device_put(perm(self._params[key]), self._device[key])
+          self._params[key] = jax.jit(perm, out_shardings=self._device[key])(
+              self._params[key]
+          )
         bias = f"{name}.proj.bias"
         if bias in self._params:
           raise NotImplementedError("SwiGLU with a bias")
@@ -237,15 +247,16 @@ def main():
   from ..qwen3_vl import jax_vision as _qv
   from ...safetensors_io import safe_open
 
+  init_jax_distributed()
   torchax.enable_globally()
   devices = jax.devices()[:args.chips or None]
-  mesh = jax.make_mesh(
-      (len(devices),), ("tp",),
-      devices=devices,
-      axis_types=(jax.sharding.AxisType.Auto,),
-  )
+  mesh = make_h3_mesh(devices)
   dtype = jnp.bfloat16
   replicated = NamedSharding(mesh, P())
+  put_rep = lambda x, dt=None: make_global_array(
+      np.asarray(x, dtype=jnp.dtype(dt)) if dt is not None else np.asarray(x),
+      replicated,
+  )
 
   began = time.perf_counter()
   img_snap, text_dir = _resolve_snapshots(args.model_id, args.text_model_id)
@@ -262,11 +273,12 @@ def main():
     vae_cfg = json.load(f)
   lat_mean_np = np.asarray(vae_cfg["latents_mean"], np.float32).reshape(1, -1, 1, 1)
   lat_std_np = np.asarray(vae_cfg["latents_std"], np.float32).reshape(1, -1, 1, 1)
-  lat_mean_jnp = jnp.asarray(lat_mean_np)
-  lat_std_jnp = jnp.asarray(lat_std_np)
+  lat_mean_jnp = put_rep(lat_mean_np, jnp.float32)
+  lat_std_jnp = put_rep(lat_std_np, jnp.float32)
 
   print(f"MiniMax-H3-Image torchax on {len(devices)} device(s) "
-        f"({devices[0].device_kind}), workflow={'edit' if args.reference else 't2i'}",
+        f"({jax.local_devices()[0].device_kind}), mesh={dict(mesh.shape)}, "
+        f"workflow={'edit' if args.reference else 't2i'}",
         flush=True)
 
   # -- 1. Load Qwen3-VL Text & Vision Towers ---------------------------------
@@ -279,7 +291,7 @@ def main():
   if args.reference:
     vision_model, _ = jvision.build(text_dir, dtype=dtype, abstract=True)
     jvision.load(vision_model, text_dir, mesh=mesh, spec_fn=lambda k, n: P())
-    if len(devices) > 1:
+    if tp_axis_size(mesh) > 1:
       _qv.HEAD_SHARD_AXIS = "tp"
   print(f"  text encoder loaded ({time.perf_counter() - t0:.1f}s)", flush=True)
 
@@ -323,9 +335,9 @@ def main():
           dec_params[k] = reader.get_tensor(k)
         elif k.startswith("post_quant_conv."):
           leaf = getattr(post_q, k.split(".")[-1])
-          leaf.value = jax.device_put(
-              jnp.asarray(reader.get_tensor(k)).astype(leaf.value.dtype).reshape(leaf.value.shape),
-              replicated,
+          leaf.value = put_rep(
+              np.asarray(reader.get_tensor(k),
+                         dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape)
           )
         elif args.reference and k.startswith("encoder."):
           enc_params[k] = reader.get_tensor(k)
@@ -352,9 +364,9 @@ def main():
   enc_w = None
   if args.reference:
     jvae.load_encoder(vae_encoder, enc_params, mesh=mesh, spec_for=lambda _n, _d: P())
-    jvae.load_quant_conv(quant_conv, qc_params, prefix="quant_conv.")
+    jvae.load_quant_conv(quant_conv, qc_params, prefix="quant_conv.", mesh=mesh)
     _qc = nnx.state(quant_conv, nnx.Param)
-    nnx.update(quant_conv, jax.tree.map(lambda a: jax.device_put(a, replicated), _qc))
+    nnx.update(quant_conv, device_put_global(_qc, replicated))
     eg_vae, es_vae = nnx.split(vae_encoder)
     qg_vae, qs_vae = nnx.split(quant_conv)
     enc_w = (es_vae, qs_vae)
@@ -396,9 +408,9 @@ def main():
           rope_theta=cfg_text["rope_theta"],
           mrope_section=cfg_text["mrope_section"],
       )
-      cos_j = jax.device_put(jnp.asarray(cos, dtype), replicated)
-      sin_j = jax.device_put(jnp.asarray(sin, dtype), replicated)
-      ids_j = jax.device_put(jnp.asarray(ids_np, jnp.int32), replicated)
+      cos_j = put_rep(cos, dtype)
+      sin_j = put_rep(sin, dtype)
+      ids_j = put_rep(ids_np, jnp.int32)
       p_embeds = _text_jit(encoder, ids_j, cos_j, sin_j)
       return p_embeds, tags, [], []
 
@@ -433,7 +445,7 @@ def main():
       pos3 = r2v.text_positions(img_snap, pres["ids"], pres["grid_thw"], pres["mm_token_type_ids"])
     p_embeds = r2v.encode_text_with_vision(
         encoder, vision_model, pres, pos3, cfg_text, dtype,
-        stop_at_layer=TEXT_ENCODER_LAYER, jit=True,
+        stop_at_layer=TEXT_ENCODER_LAYER, jit=True, mesh=mesh,
     )
     return p_embeds, pres["tags"], ref_imgs, [(im.height // 16 // 2 * 2, im.width // 16 // 2 * 2) for im in ref_imgs]
 
@@ -450,8 +462,8 @@ def main():
       wc = im.width // 16 * 16
       px = np.asarray(im, np.float32)[:hc, :wc].transpose(2, 0, 1)[None, :, None] / 255.0
       px = (px - mean5) / std5
-      moments = _jit_tiled_encode(enc_w, jnp.asarray(px, dtype))
-      moments_4d = np.asarray(moments[:, :, -1], np.float32)
+      moments = _jit_tiled_encode(enc_w, put_rep(px, dtype))
+      moments_4d = to_host_numpy(moments[:, :, -1]).astype(np.float32)
       mu, logvar = np.split(moments_4d, 2, axis=1)
       sd = np.exp(0.5 * np.clip(logvar, -30.0, 20.0))
       with torchax.disable_temporarily():
@@ -474,11 +486,11 @@ def main():
   if n_ref > 0:
     row_step_np[img_idx_np[:n_ref]] = 1
 
-  position_ids_j = jax.device_put(jnp.asarray(pos_np, jnp.float32), replicated)
-  token_tags_j = jax.device_put(jnp.asarray(tags_np, jnp.int64), replicated)
-  image_idx_j = jax.device_put(jnp.asarray(img_idx_np, jnp.int64), replicated)
-  text_idx_j = jax.device_put(jnp.asarray(txt_idx_np, jnp.int64), replicated)
-  row_step_j = jax.device_put(jnp.asarray(row_step_np, jnp.int64), replicated)
+  position_ids_j = put_rep(pos_np, jnp.float32)
+  token_tags_j = put_rep(tags_np, jnp.int64)
+  image_idx_j = put_rep(img_idx_np, jnp.int64)
+  text_idx_j = put_rep(txt_idx_np, jnp.int64)
+  row_step_j = put_rep(row_step_np, jnp.int64)
   with torchax.disable_temporarily():
     token_tags_cpu = torch.from_numpy(tags_np.astype(np.int64))
     row_step_cpu = torch.from_numpy(row_step_np.astype(np.int64))
@@ -512,7 +524,7 @@ def main():
       ).numpy()[:, :, 0]
     target_rows = patchify_2d(target_noise)
     if not n_ref:
-      return jax.device_put(jnp.asarray(target_rows, jnp.float32), replicated)
+      return put_rep(target_rows, jnp.float32)
     cond_list = []
     t0_val = np.float32(0.999)
     one_minus_t0 = np.float32(1.0) - t0_val
@@ -522,17 +534,17 @@ def main():
       noised = t0_val * rlat + one_minus_t0 * c_noise
       cond_list.append(patchify_2d(noised))
     all_rows = np.concatenate(cond_list + [target_rows], axis=1)
-    return jax.device_put(jnp.asarray(all_rows, jnp.float32), replicated)
+    return put_rep(all_rows, jnp.float32)
 
   t_vecs = [
-      jax.device_put(
-          jnp.asarray([timesteps_np[i], np.float32(0.999)] if n_ref else [timesteps_np[i]], jnp.float32),
-          replicated,
+      put_rep(
+          [timesteps_np[i], np.float32(0.999)] if n_ref else [timesteps_np[i]],
+          jnp.float32,
       )
       for i in range(args.steps)
   ]
   dt_scalars = [
-      jax.device_put(jnp.asarray(sigmas_np[i] - sigmas_np[i + 1], jnp.float32), replicated)
+      put_rep(sigmas_np[i] - sigmas_np[i + 1], jnp.float32)
       for i in range(args.steps)
   ]
 
@@ -574,7 +586,7 @@ def main():
       rows = prepare_initial_rows()
       jax.block_until_ready(rows)
       prof = os.environ.get("H3_IMAGE_PROFILE_DIR") if run_idx == args.runs - 1 else None
-      if prof:
+      if prof and is_main_process():
         jax.profiler.start_trace(prof)
       t_den0 = time.perf_counter()
       for i in range(args.steps):
@@ -597,13 +609,13 @@ def main():
       z_4d = unpatchify_and_denorm(rows)
       jax.block_until_ready(z_4d)
       t_den = time.perf_counter() - t_den0
-      if prof:
+      if prof and is_main_process():
         jax.profiler.stop_trace()
         print(f"  [profile] denoise of the last request -> {prof}", flush=True)
 
       t_dec0 = time.perf_counter()
       u8_dev = decode_image_2d(z_4d)
-      u8_host = np.asarray(u8_dev)
+      u8_host = to_host_numpy(u8_dev)
       t_dec = time.perf_counter() - t_dec0
       t_pipe = time.perf_counter() - t_pipe0
       t_total = time.perf_counter() - t_run
@@ -613,7 +625,7 @@ def main():
           flush=True,
       )
 
-  if u8_host is not None:
+  if u8_host is not None and is_main_process():
     os.makedirs(args.out, exist_ok=True)
     with torchax.disable_temporarily():
       pil_img = Image.fromarray(u8_host)
@@ -623,6 +635,7 @@ def main():
       pil_img.save(out_path)
     np.save(os.path.join(args.out, f"{args.tag}.npy"), np.asarray(pil_img))
     print(f"wrote {out_path} ({pil_img.size[0]}x{pil_img.size[1]})", flush=True)
+  sync_global_devices("h3_image_torchax_done")
 
 
 _ENC_ONE = [None]

@@ -151,7 +151,15 @@ def main():
   )
 
   device = torch.device("tpu")
-  rank, world, all_reduce = tp_h3.init_parallel()
+  p2d = tp_h3.init_parallel_2d()
+  rank = p2d["rank"]
+  world = p2d["world"]
+  tp_rank = p2d["tp_rank"]
+  tp_size = p2d["tp_size"]
+  dp_size = p2d["dp_size"]
+  all_reduce = p2d["tp_all_reduce"]
+  all_gather = p2d["tp_all_gather"]
+  dp_all_reduce = p2d["dp_all_reduce"]
   if world > 1:
     device = torch.device("tpu", 0)
   say = (lambda *a, **k: print(*a, **k)) if rank == 0 else (lambda *a, **k: None)
@@ -173,7 +181,8 @@ def main():
       else "transformer"
   )
 
-  say(f"MiniMax-H3-Image torch_tpu on {world} rank(s), "
+  mesh_desc = f"dp={dp_size} x tp={tp_size}" if dp_size > 1 else f"tp={tp_size}"
+  say(f"MiniMax-H3-Image torch_tpu on {world} rank(s) ({mesh_desc}), "
       f"workflow={'edit' if args.reference else 't2i'}", flush=True)
 
   # -- 1. Load & Shard Qwen3-VL Text Encoder (Resident in HBM) ---------------
@@ -195,7 +204,7 @@ def main():
       break
     except AttributeError:
       continue
-  tp_h3.shard_text_encoder(text_encoder, rank, world, all_reduce, verbose=say)
+  tp_h3.shard_text_encoder(text_encoder, tp_rank, tp_size, all_reduce, verbose=say)
   text_encoder.to(device)
   say(f"  text encoder loaded & sharded on TPU ({time.perf_counter() - t0:.1f}s)", flush=True)
 
@@ -205,9 +214,8 @@ def main():
       img_snap, subfolder=dit_sub, torch_dtype=dtype, low_cpu_mem_usage=True
   ).eval()
   transformer.requires_grad_(False)
-  all_gather = getattr(tp_h3.init_parallel, "all_gather", None)
   tp_h3.shard_transformer(
-      transformer, rank, world, all_reduce,
+      transformer, tp_rank, tp_size, all_reduce,
       all_gather=all_gather,
   )
   segmented_mod_tt.install(transformer, verbose=say)
@@ -221,8 +229,8 @@ def main():
           fp8=args.fp8,
           fp8_mode=args.fp8_mode,
           pretranspose=args.pretranspose,
-          all_reduce=all_reduce if world > 1 else None,
-          all_gather=all_gather if world > 1 else None,
+          all_reduce=all_reduce if tp_size > 1 else None,
+          all_gather=all_gather if tp_size > 1 else None,
       )
     transformer.to(device)
     say(f"  [tp-h3-image] converted {n_conv} block linears across "
@@ -579,21 +587,21 @@ def main():
       ]
       n_tiles = len(tiles)
       b_tile = args.vae_tile_batch
-      per_rank = -(-n_tiles // world)
+      per_rank = -(-n_tiles // tp_size)
       # Round per_rank up to a multiple of b_tile (or keep per_rank if <= b_tile)
       if per_rank > b_tile:
         per_rank = -(-per_rank // b_tile) * b_tile
-      total_padded = per_rank * world
+      total_padded = per_rank * tp_size
       padded_tiles = tiles + [tiles[-1]] * (total_padded - n_tiles)
-      my_tiles = torch.cat(padded_tiles[rank * per_rank:(rank + 1) * per_rank], dim=0)
+      my_tiles = torch.cat(padded_tiles[tp_rank * per_rank:(tp_rank + 1) * per_rank], dim=0)
       out_chunks = []
       with torch.no_grad():
         for s in range(0, per_rank, b_tile):
           chunk = my_tiles[s:s + b_tile]
           out_chunks.append(vae.decoder(vae.post_quant_conv(chunk)))
       my_dec = torch.cat(out_chunks, dim=0) if len(out_chunks) > 1 else out_chunks[0]
-      if world > 1:
-        all_dec = tp_h3.init_parallel.all_gather(my_dec, dim=0)[:n_tiles]
+      if tp_size > 1:
+        all_dec = all_gather(my_dec, dim=0)[:n_tiles]
       else:
         all_dec = my_dec[:n_tiles]
       key = (tuple(all_dec.shape), tuple(yo), tuple(xo), len(ys), len(xs))
@@ -739,7 +747,10 @@ def main():
       # 0.84 s after rank 6, and the first collective made every rank wait
       # for it, which showed up as the next request's text encoding. Meet
       # here so each request starts together.
-      all_reduce(torch.zeros(1, device=device))
+      if tp_size > 1:
+        all_reduce(torch.zeros(1, device=device))
+      if dp_size > 1:
+        dp_all_reduce(torch.zeros(1, device=device))
       torch.accelerator.synchronize()
 
   if rank == 0 and u8_host is not None:
@@ -751,6 +762,9 @@ def main():
     pil_img.save(out_path)
     np.save(os.path.join(args.out, f"{args.tag}.npy"), np.asarray(pil_img))
     say(f"wrote {out_path} ({pil_img.size[0]}x{pil_img.size[1]})", flush=True)
+  if world > 1:
+    from . import tt_common
+    tt_common.finalize_tpu_dist()
 
 
 if __name__ == "__main__":

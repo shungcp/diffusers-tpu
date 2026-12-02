@@ -267,6 +267,15 @@ def patchify_2d(latents: np.ndarray) -> np.ndarray:
 
 
 def main():
+  from ...distributed import (
+      device_put_global,
+      init_jax_distributed,
+      is_main_process,
+      make_global_array,
+      sync_global_devices,
+      to_host_numpy,
+  )
+
   args = parse_args()
   # Modulate every head run (the text, an edit's reference rows) by selecting
   # it in place: the 53-row text head written back with a dynamic-update-slice
@@ -287,6 +296,7 @@ def main():
   if args.chips and os.environ.get("DT_VISIBLE_CHIPS") == "1":
     os.environ.setdefault("TPU_VISIBLE_DEVICES",
                           ",".join(str(i) for i in range(args.chips)))
+  init_jax_distributed()
 
   import jax
   import jax.numpy as jnp
@@ -313,13 +323,19 @@ def main():
   from ...safetensors_io import safe_open
 
   devices = jax.devices()[:args.chips or None]
-  mesh = jax.make_mesh(
-      (len(devices),), ("tp",),
-      devices=devices,
-      axis_types=(jax.sharding.AxisType.Auto,),
-  )
+  mesh = dit.make_h3_mesh(devices)
   dtype = jnp.bfloat16
   replicated = NamedSharding(mesh, P())
+
+  def put_rep(arr, dt=None):
+    if isinstance(arr, jax.Array):
+      out = make_global_array(arr, replicated)
+      if dt is not None and out.dtype != dt:
+        out = out.astype(dt)
+      return out
+    np_arr = np.asarray(arr, dtype=jnp.dtype(dt)) if dt is not None else np.asarray(arr)
+    return make_global_array(np_arr, replicated)
+
   dit_host = "pinned_host" if args.offload else None
   text_host = "pinned_host" if (args.offload or args.text_offload) else None
 
@@ -339,12 +355,14 @@ def main():
     vae_cfg = json.load(f)
   lat_mean_np = np.asarray(vae_cfg["latents_mean"], np.float32).reshape(1, -1, 1, 1)
   lat_std_np = np.asarray(vae_cfg["latents_std"], np.float32).reshape(1, -1, 1, 1)
-  lat_mean_jnp = jnp.asarray(lat_mean_np)
-  lat_std_jnp = jnp.asarray(lat_std_np)
+  lat_mean_jnp = put_rep(lat_mean_np)
+  lat_std_jnp = put_rep(lat_std_np)
 
-  print(f"MiniMax-H3-Image JAX on {len(devices)} device(s) "
-        f"({devices[0].device_kind}), workflow={'edit' if args.reference else 't2i'}",
-        flush=True)
+  if is_main_process():
+    print(f"MiniMax-H3-Image JAX on {len(devices)} device(s) "
+          f"({jax.local_devices()[0].device_kind}, mesh={dict(mesh.shape)}), "
+          f"workflow={'edit' if args.reference else 't2i'}",
+          flush=True)
 
   # -- 1. Load Text & Vision Towers ------------------------------------------
   from transformers import AutoProcessor, AutoTokenizer
@@ -396,9 +414,9 @@ def main():
     cos, sin = qwen_text.mrope_cos_sin(
         pos, head_dim=cfg_text["head_dim"], rope_theta=cfg_text["rope_theta"],
         mrope_section=cfg_text["mrope_section"])
-    cos_j = jax.device_put(jnp.asarray(cos, dtype), replicated)
-    sin_j = jax.device_put(jnp.asarray(sin, dtype), replicated)
-    ids_j = jax.device_put(jnp.asarray(ids_np, jnp.int32), replicated)
+    cos_j = put_rep(cos, dtype)
+    sin_j = put_rep(sin, dtype)
+    ids_j = put_rep(ids_np, jnp.int32)
     return _text_jit(encoder, ids_j, cos_j, sin_j), tags, [], []
 
   cached_text = None
@@ -480,7 +498,7 @@ def main():
   if adaln_mods_host is not None:
     # Put precomputed (6, 50, levels, 6*5376*3) modulations in HBM replicated
     adaln_mods = [
-        jax.device_put(jnp.asarray(m, dtype), replicated)
+        put_rep(m, dtype)
         for m in adaln_mods_host
     ]
   print(f"  DiT loaded ({time.perf_counter() - t_dit:.1f}s)", flush=True)
@@ -506,9 +524,8 @@ def main():
           dec_params[k] = reader.get_tensor(k)
         elif k.startswith("post_quant_conv."):
           leaf = getattr(post_q, k.split(".")[-1])
-          leaf.value = jax.device_put(
-              jnp.asarray(reader.get_tensor(k)).astype(leaf.value.dtype).reshape(leaf.value.shape),
-              replicated,
+          leaf.value = put_rep(
+              np.asarray(reader.get_tensor(k), dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape),
           )
         elif args.reference and k.startswith("encoder."):
           enc_params[k] = reader.get_tensor(k)
@@ -537,9 +554,7 @@ def main():
   enc_w = None
   if args.reference:
     jvae.load_encoder(vae_encoder, enc_params, mesh=mesh, spec_for=lambda _n, _d: P())
-    jvae.load_quant_conv(quant_conv, qc_params, prefix="quant_conv.")
-    _qc = nnx.state(quant_conv, nnx.Param)
-    nnx.update(quant_conv, jax.tree.map(lambda a: jax.device_put(a, replicated), _qc))
+    jvae.load_quant_conv(quant_conv, qc_params, prefix="quant_conv.", mesh=mesh)
     eg_vae, es_vae = nnx.split(vae_encoder)
     qg_vae, qs_vae = nnx.split(quant_conv)
     enc_w = (es_vae, qs_vae)
@@ -558,7 +573,6 @@ def main():
   # -- 4. Configure Pallas FlashAttention & Compile DiT Step -----------------
   sdpa = None
   if not args.dense_attention:
-    from ...kernels import mesh_attention
     from ...kernels import splash as csa
 
     local_attn = functools.partial(
@@ -578,12 +592,13 @@ def main():
     # which costs a heads-to-sequence exchange and a gather on every block.
     keep_heads = os.environ.get("DT_STREAM_SHARD") == "whole" and os.environ.get(
         "DT_ATTN_KEEP_HEADS", "1") == "1"
+    tp_size = dit.tp_axis_size(mesh)
 
     def sdpa(q, k, v, kv_len=None):
       k = k - jnp.mean(k, axis=2, keepdims=True)
       with jax.default_matmul_precision("default"):
-        if keep_heads and q.shape[1] % mesh.size == 0:
-          qs, kvs, _ = mesh_attention._partition_specs(mesh, q.shape, True)
+        if keep_heads and q.shape[1] % tp_size == 0:
+          qs, kvs, _ = dit.tp_attn_specs(mesh, q.shape, True)
           if kv_len is not None:
             # Bucketed prompts (`--requests`): keys past the true length masked.
             return jax.shard_map(lambda a, b, c, n: local_attn(a, b, c, kv_len=n), mesh=mesh,
@@ -593,7 +608,7 @@ def main():
                                out_specs=qs, check_vma=False)(q, k, v)
         if kv_len is not None:
           raise NotImplementedError("--requests needs DT_STREAM_SHARD=whole (keep-heads attention)")
-        return mesh_attention._on_mesh(local_attn, mesh, q, k, v, True)
+        return dit.on_tp_mesh(local_attn, mesh, q, k, v, True)
 
   out_w, out_h, gen_w, gen_h, latent_h, latent_w = prepare_canvas(
       args.width, args.height, args.min_generation_area
@@ -692,7 +707,7 @@ def main():
       wc = im.width // 16 * 16
       px = np.asarray(im, np.float32)[:hc, :wc].transpose(2, 0, 1)[None, :, None] / 255.0
       px = (px - mean5) / std5
-      x_j = jnp.asarray(px, dtype)
+      x_j = put_rep(px, dtype)
       mkey = ("moments", im.size, hash(im.tobytes())) if _ref_cache.get("on") else None
       if mkey is not None and mkey in _ref_cache:
         moments = _ref_cache[mkey]
@@ -701,13 +716,14 @@ def main():
       else:
         moments = _jit_tiled_encode(enc_w, x_j)
         if os.environ.get("DT_ENC_CHECK") == "1":
-          ref = np.asarray(_eager_tiled_encode(enc_w, x_j)[:, :, -1], np.float32).ravel()
-          got = np.asarray(moments[:, :, -1], np.float32).ravel()
-          print(f"  [enc-check] jit vs eager cos {float(got @ ref / np.linalg.norm(got) / np.linalg.norm(ref)):.6f} "
-                f"max|d| {float(np.abs(got - ref).max()):.3g}", flush=True)
+          ref = to_host_numpy(_eager_tiled_encode(enc_w, x_j)[:, :, -1]).astype(np.float32).ravel()
+          got = to_host_numpy(moments[:, :, -1]).astype(np.float32).ravel()
+          if is_main_process():
+            print(f"  [enc-check] jit vs eager cos {float(got @ ref / np.linalg.norm(got) / np.linalg.norm(ref)):.6f} "
+                  f"max|d| {float(np.abs(got - ref).max()):.3g}", flush=True)
       if mkey is not None:
         _ref_cache[mkey] = moments
-      moments_4d = np.asarray(moments[:, :, -1], np.float32)
+      moments_4d = to_host_numpy(moments[:, :, -1]).astype(np.float32)
       mu, logvar = np.split(moments_4d, 2, axis=1)
       sd = np.exp(0.5 * np.clip(logvar, -30.0, 20.0))
       eps = randn_tensor(
@@ -732,11 +748,11 @@ def main():
   if n_ref > 0:
     row_step_np[img_idx_np[:n_ref]] = 1
 
-  position_ids = jax.device_put(jnp.asarray(pos_np), replicated)
-  token_tags = jax.device_put(jnp.asarray(tags_np), replicated)
-  image_idx = jax.device_put(jnp.asarray(img_idx_np), replicated)
-  text_idx = jax.device_put(jnp.asarray(txt_idx_np), replicated)
-  row_step = jax.device_put(jnp.asarray(row_step_np), replicated)
+  position_ids = put_rep(pos_np)
+  token_tags = put_rep(tags_np)
+  image_idx = put_rep(img_idx_np)
+  text_idx = put_rep(txt_idx_np)
+  row_step = put_rep(row_step_np)
 
   _idx = (row_step_np * dit.MODALITY_NUM + tags_np).astype(np.int64)
   _edges = np.flatnonzero(_idx[1:] != _idx[:-1]) + 1
@@ -799,7 +815,7 @@ def main():
     ).numpy()[:, :, 0]
     target_rows = patchify_2d(target_noise)
     if not n_ref:
-      return jax.device_put(jnp.asarray(target_rows, jnp.float32), replicated)
+      return put_rep(target_rows, jnp.float32)
     cond_list = []
     t0 = np.float32(0.999)
     one_minus_t0 = np.float32(1.0) - t0
@@ -810,23 +826,20 @@ def main():
       noised = t0 * rlat + one_minus_t0 * c_noise
       cond_list.append(patchify_2d(noised))
     all_rows = np.concatenate(cond_list + [target_rows], axis=1)
-    return jax.device_put(jnp.asarray(all_rows, jnp.float32), replicated)
+    return put_rep(all_rows, jnp.float32)
 
   def step_t_vec(i: int):
     if n_ref:
-      return jax.device_put(
-          jnp.asarray([timesteps_np[i], np.float32(0.999)], jnp.float32),
-          replicated,
-      )
-    return jax.device_put(jnp.asarray([timesteps_np[i]], jnp.float32), replicated)
+      return put_rep([timesteps_np[i], np.float32(0.999)], jnp.float32)
+    return put_rep([timesteps_np[i]], jnp.float32)
 
   t_vecs = [step_t_vec(i) for i in range(args.steps)]
   dt_scalars = [
-      jax.device_put(jnp.asarray(sigmas_np[i] - sigmas_np[i + 1], jnp.float32), replicated)
+      put_rep(sigmas_np[i] - sigmas_np[i + 1], jnp.float32)
       for i in range(args.steps)
   ]
   pdd_indices = [
-      jax.device_put(jnp.asarray(i, jnp.int32), replicated)
+      put_rep(i, jnp.int32)
       for i in range(args.steps)
   ]
 
@@ -841,13 +854,14 @@ def main():
       z0 = unpatchify_and_denorm(v0)
       u0 = decode_image_2d(z0)
       jax.block_until_ready(u0)
-      print(f"  warmup {time.perf_counter() - t_w:.2f}s", flush=True)
+      if is_main_process():
+        print(f"  warmup {time.perf_counter() - t_w:.2f}s", flush=True)
       del v0, z0, u0
 
     u8_host = None
     whole = os.environ.get("H3_IMAGE_PROFILE_WHOLE") == "1"
     for run_idx in range(args.runs):
-      prof = os.environ.get("H3_IMAGE_PROFILE_DIR") if run_idx == args.runs - 1 else None
+      prof = os.environ.get("H3_IMAGE_PROFILE_DIR") if (run_idx == args.runs - 1 and is_main_process()) else None
       if prof and whole:
         jax.profiler.start_trace(prof)
       t_run = time.perf_counter()
@@ -877,23 +891,24 @@ def main():
 
       t_dec0 = time.perf_counter()
       u8_dev = decode_image_2d(z_4d)
-      u8_host = np.asarray(u8_dev)
+      u8_host = to_host_numpy(u8_dev)
       t_dec = time.perf_counter() - t_dec0
       t_pipe = time.perf_counter() - t_pipe0
       t_total = time.perf_counter() - t_run
       if prof and whole:
         jax.profiler.stop_trace()
         print(f"  [profile] the whole last request -> {prof}", flush=True)
-      print(
-          f"run {run_idx}: e2e {t_total:.3f}s | pipeline (warm cond) {t_pipe:.3f}s "
-          f"[text_encoder {t_te:.3f}s  prepare {t_prep:.3f}s  denoise {t_den:.3f}s  vae_decode {t_dec:.3f}s]",
-          flush=True,
-      )
+      if is_main_process():
+        print(
+            f"run {run_idx}: e2e {t_total:.3f}s | pipeline (warm cond) {t_pipe:.3f}s "
+            f"[text_encoder {t_te:.3f}s  prepare {t_prep:.3f}s  denoise {t_den:.3f}s  vae_decode {t_dec:.3f}s]",
+            flush=True,
+        )
 
   if args.requests:
     serve_requests(args, locals())
 
-  if u8_host is not None:
+  if u8_host is not None and is_main_process():
     from PIL import Image
     from diffusers.image_processor import VaeImageProcessor
 
@@ -905,6 +920,7 @@ def main():
     pil_img.save(out_path)
     np.save(os.path.join(args.out, f"{args.tag}.npy"), np.asarray(pil_img))
     print(f"wrote {out_path} ({pil_img.size[0]}x{pil_img.size[1]})", flush=True)
+  sync_global_devices("h3_image_jax_done")
 
 
 def serve_requests(args, env):
@@ -1070,7 +1086,17 @@ def serve_requests(args, env):
             f"{'default' if kib is None else f'{kib} KiB'}", flush=True)
     return step_jit(kib)(*a, **kw)
 
-  put = lambda a, dt=None: jax.device_put(jnp.asarray(a, dt), replicated)
+  from ...distributed import is_main_process, make_global_array, to_host_numpy
+
+  def put(a, dt=None):
+    if isinstance(a, jax.Array):
+      out = make_global_array(a, replicated)
+      if dt is not None and out.dtype != dt:
+        out = out.astype(dt)
+      return out
+    np_arr = np.asarray(a, dtype=jnp.dtype(dt)) if dt is not None else np.asarray(a)
+    return make_global_array(np_arr, replicated)
+
   lat_mean, lat_std, dtype = e["lat_mean_jnp"], e["lat_std_jnp"], e["dtype"]
 
   @functools.partial(jax.jit, out_shardings=replicated)
@@ -1091,8 +1117,9 @@ def serve_requests(args, env):
     def _t2i_scan(se_, stacked, ids_, c_, s_):
       return nnx.merge(_ge, se_)(ids_, c_, s_, stop_at_layer=TEXT_ENCODER_LAYER,
                                  scan_layers=(text_scan[0], stacked, 3))
-    print("  [scan] text layers 3..50 stacked; HBM in use on chip 0: "
-          f"{jax.devices()[0].memory_stats().get('bytes_in_use', 0) / 2**30:.1f} GiB", flush=True)
+    if is_main_process():
+      print("  [scan] text layers 3..50 stacked; HBM in use on local chip 0: "
+            f"{(jax.local_devices()[0].memory_stats() or {}).get('bytes_in_use', 0) / 2**30:.1f} GiB", flush=True)
 
   def encode_t2i(prompt):
     ids = tokenizer(prompt, add_special_tokens=False)["input_ids"][:4096]
@@ -1125,7 +1152,7 @@ def serve_requests(args, env):
   # A new reference size then skips the ~18 s encoder compile.
   from jax.sharding import NamedSharding, PartitionSpec as P
   enc_w, enc_one = e.get("enc_w"), _ENC_ONE[0]
-  tile_sh = NamedSharding(mesh, P(mesh.axis_names[0]))
+  tile_sh = NamedSharding(mesh, P(dit.tp_axis_name(mesh)))
 
   @functools.partial(jax.jit, compiler_options=_vmem_opts("DT_ENC_VMEM_KIB", 16384))
   def enc_batch(w, tiles):
@@ -1159,7 +1186,7 @@ def serve_requests(args, env):
     def _warm_enc():
       with jax.set_mesh(mesh):
         for nb in sorted({args.enc_tile_bucket * k for k in (1, 2) if args.enc_tile_bucket * k <= 64}):
-          jax.block_until_ready(enc_batch(enc_w, jnp.zeros((nb, 1, 3, 1, 256, 256), e["dtype"])))
+          jax.block_until_ready(enc_batch(enc_w, put(np.zeros((nb, 1, 3, 1, 256, 256), dtype=jnp.dtype(e["dtype"])))))
     threading.Thread(target=_warm_enc, daemon=True).start()
   # `--vision-bucket`: the reference's patches padded too, so references of
   # different shapes share one text+vision program (with coarse text, ref
@@ -1359,7 +1386,7 @@ def serve_requests(args, env):
 
       def enc_job():
         with jax.set_mesh(mesh):
-          jax.block_until_ready(enc_batch(enc_w, jnp.zeros((nb, 1, 3, 1, 256, 256), e["dtype"])))
+          jax.block_until_ready(enc_batch(enc_w, put(np.zeros((nb, 1, 3, 1, 256, 256), dtype=jnp.dtype(e["dtype"])))))
       jobs.append(enc_job)
     threads = [threading.Thread(target=f) for f in jobs]
     for t in threads:
@@ -1383,7 +1410,7 @@ def serve_requests(args, env):
     with jax.set_mesh(mesh):
       emb, tags_real, ref_imgs, ref_grids = (encode_edit(req["prompt"], refs) if refs
                                              else encode_t2i(req["prompt"]))
-      emb = jax.device_put(emb, replicated)
+      emb = make_global_array(emb, replicated)
       jax.block_until_ready(emb)
     for t in threads:
       t.join()
@@ -1421,22 +1448,23 @@ def serve_requests(args, env):
       jax.block_until_ready(z)
       t_den = time.perf_counter() - t1
       t2 = time.perf_counter()
-      u8 = np.asarray(e["decode_image_2d"](z))
+      u8 = to_host_numpy(e["decode_image_2d"](z))
     t_dec = time.perf_counter() - t2
     key = (tb, rb)
     first = key not in seen
     seen.add(key)
-    img = Image.fromarray(u8)
-    if (e["out_w"], e["out_h"]) != (e["gen_w"], e["gen_h"]):
-      img = VaeImageProcessor().resize(img, height=e["out_h"], width=e["out_w"])
     t_gen = time.perf_counter() - t0
-    os.makedirs(args.out, exist_ok=True)
-    path = os.path.join(args.out, f"{args.tag}_req{k}.png")
-    pending.append(saver.submit(img.save, path))
-    kind = f"edit, {len(refs)} ref" if refs else "t2i"
-    print(f"[req {k}] {kind}, text {n}->{tb} tokens{' (new shape)' if first else ''}: "
-          f"{t_gen:.3f}s = text {t_text:.3f} + prepare {t_prep:.3f} + denoise {t_den:.3f} "
-          f"+ decode {t_dec:.3f}  -> {path}", flush=True)
+    if is_main_process():
+      img = Image.fromarray(u8)
+      if (e["out_w"], e["out_h"]) != (e["gen_w"], e["gen_h"]):
+        img = VaeImageProcessor().resize(img, height=e["out_h"], width=e["out_w"])
+      os.makedirs(args.out, exist_ok=True)
+      path = os.path.join(args.out, f"{args.tag}_req{k}.png")
+      pending.append(saver.submit(img.save, path))
+      kind = f"edit, {len(refs)} ref" if refs else "t2i"
+      print(f"[req {k}] {kind}, text {n}->{tb} tokens{' (new shape)' if first else ''}: "
+            f"{t_gen:.3f}s = text {t_text:.3f} + prepare {t_prep:.3f} + denoise {t_den:.3f} "
+            f"+ decode {t_dec:.3f}  -> {path}", flush=True)
   for f in pending:
     f.result()
   saver.shutdown()
