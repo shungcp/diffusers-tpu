@@ -103,6 +103,74 @@ def _tp_size():
   return dict(jax.sharding.get_abstract_mesh().shape).get("tp", 1)
 
 
+def make_h3_mesh(devices=None):
+  """Build 1D ``('tp',)`` on ``<= 8`` cores, 2D host-aware ``('dp', 'tp')`` on ``> 8`` cores.
+
+  On v7x-16 (2 hosts x 8 cores = 16 devices), returns ``('dp', 'tp') = (2, 8)``
+  so 56 DiT heads, 8 Qwen3-VL KV heads, and 8 Agnes MoE experts shard 100%
+  intra-host across ``tp=8``.
+  """
+  import jax
+  from ...distributed import make_2d_host_mesh
+
+  devs = list(jax.devices() if devices is None else devices)
+  if len(devs) > 8 and len(devs) % 8 == 0:
+    return make_2d_host_mesh(len(devs) // 8, ("dp", "tp"), devices=devs)
+  return jax.make_mesh(
+      (len(devs),), ("tp",),
+      axis_types=(jax.sharding.AxisType.Auto,),
+      devices=devs,
+  )
+
+
+def tp_axis_name(mesh) -> str:
+  """Return the intra-host TP axis name on 1D ``('tp',)`` or 2D ``('dp', 'tp')`` meshes."""
+  if "tp" in mesh.axis_names:
+    return "tp"
+  return mesh.axis_names[-1]
+
+
+def tp_axis_size(mesh) -> int:
+  """Return the size of the intra-host TP axis (``8`` on v7x-16 ``2x8``)."""
+  if mesh is None:
+    return 1
+  return int(dict(mesh.shape)[tp_axis_name(mesh)])
+
+
+def tp_attn_specs(mesh, query_shape, self_attention=True):
+  """Compute ``(query_spec, kv_spec, output_constraint)`` sharded over intra-host ``tp``."""
+  from jax.sharding import PartitionSpec as P
+
+  ax = tp_axis_name(mesh)
+  tp = int(dict(mesh.shape)[ax])
+  num_heads = query_shape[1]
+  if tp <= 1 or num_heads < tp or num_heads % tp != 0:
+    return P(), P(), P()
+  if self_attention:
+    spec = P(None, ax, None, None)
+    return spec, spec, P(None, None, ax, None)
+  spec = P(None, None, ax, None)
+  return spec, P(None, None, None, None), spec
+
+
+def on_tp_mesh(local_attention, mesh, query, key, value, self_attention=True, keep_heads=False):
+  """Run a local splash attention kernel sharded over the intra-host ``tp`` axis."""
+  import jax
+  from jax.experimental.shard_map import shard_map
+
+  qs, kvs, out_c = tp_attn_specs(mesh, query.shape, self_attention)
+  out = shard_map(
+      local_attention,
+      mesh=mesh,
+      in_specs=(qs, kvs, kvs),
+      out_specs=qs,
+      check_rep=False,
+  )(query, key, value)
+  if keep_heads:
+    return out
+  return jax.lax.with_sharding_constraint(out, out_c)
+
+
 def _constrain(x, *spec):
   """`with_sharding_constraint`, or the identity when the flag is off."""
   if not _STREAM:
@@ -943,6 +1011,7 @@ def build_sharded(mesh, dtype=None, config=None):
   import jax
   import jax.numpy as jnp
   from flax import nnx
+  from ...distributed import make_global_array
 
   _, Transformer = _build_modules()
   dtype = dtype or jnp.bfloat16
@@ -953,8 +1022,8 @@ def build_sharded(mesh, dtype=None, config=None):
   for path, leaf in nnx.to_flat_state(state):
     name = ".".join(str(part) for part in path).removesuffix(".value")
     sharding = jax.sharding.NamedSharding(mesh, _spec_for(name))
-    leaf.value = jax.device_put(
-        jnp.zeros(leaf.value.shape, leaf.value.dtype), sharding)
+    leaf.value = make_global_array(
+        np.zeros(leaf.value.shape, dtype=jnp.dtype(leaf.value.dtype)), sharding)
   nnx.update(model, state)
   return model
 
@@ -1037,9 +1106,10 @@ def cache_put(name, arr):
   import os
 
   import numpy as np
+  from ...distributed import is_main_process
 
   d = CACHE_WRITE.get("dir")
-  if not d:
+  if not d or not is_main_process():
     return
   os.makedirs(d, exist_ok=True)
   arr = np.asarray(arr)
@@ -1053,10 +1123,11 @@ def cache_finish(extra=None):
   """Write the index for everything `cache_put` saved; turn writing off."""
   import json
   import os
+  from ...distributed import is_main_process
 
   d = CACHE_WRITE.pop("dir", None)
   dtypes = CACHE_WRITE.pop("dtypes", {})
-  if not d:
+  if not d or not is_main_process():
     return
   for key, arr in (extra or {}).items():
     CACHE_WRITE["dir"] = d
@@ -1087,6 +1158,7 @@ def load_param_cache(model, cache_dir, mesh, spec_fn, memory_kind=None):
   import numpy as np
   from flax import nnx
   from jax.sharding import NamedSharding, PartitionSpec as P
+  from ...distributed import make_global_array
 
   with open(os.path.join(cache_dir, "index.json")) as f:
     index = json.load(f)
@@ -1119,6 +1191,7 @@ def load_param_cache(model, cache_dir, mesh, spec_fn, memory_kind=None):
   names = list(index["params"])
   pool = cf.ThreadPoolExecutor(int(os.environ.get("DT_CACHE_READ_THREADS", "4")))
   pending = {n: pool.submit(get, n) for n in names[:8]}
+  mesh_shape = dict(mesh.shape) if mesh is not None else {}
   for i, name in enumerate(names):
     if i + 8 < len(names):
       pending[names[i + 8]] = pool.submit(get, names[i + 8])
@@ -1129,11 +1202,15 @@ def load_param_cache(model, cache_dir, mesh, spec_fn, memory_kind=None):
       node = node[int(part)] if part.isdigit() else getattr(node, part)
     spec = spec_fn(name, arr.ndim) if spec_fn else P()
     if mesh is not None and any(
-        ax is not None and d % mesh.devices.size for d, ax in zip(arr.shape, spec)):
+        ax is not None and d % (
+            int(np.prod([mesh_shape[a] for a in ax])) if isinstance(ax, tuple)
+            else mesh_shape.get(ax, mesh.devices.size)
+        )
+        for d, ax in zip(arr.shape, spec)):
       spec = P()
     kind = memory_kind(name) if callable(memory_kind) else memory_kind
-    value = jax.device_put(np.ascontiguousarray(arr),
-                           NamedSharding(mesh, spec, memory_kind=kind))
+    value = make_global_array(np.ascontiguousarray(arr),
+                              NamedSharding(mesh, spec, memory_kind=kind))
     del arr
     current = getattr(node, parts[-1], None)
     if isinstance(current, nnx.Param):
@@ -1262,12 +1339,14 @@ def load_transformer(model, transformer_dir, mesh=None, verbose=False,
         value = value.astype(want.dtype)
         value = value.reshape(want.shape)
         if place is not None:
-          value = jax.device_put(value, place)
+          from ...distributed import make_global_array
+          value = make_global_array(value, place)
         elif mesh is not None:
+          from ...distributed import make_global_array
           # `memory_kind` may be a callable deciding per tensor, so only as
           # many weights as needed are offloaded to host memory.
           kind = memory_kind(name) if callable(memory_kind) else memory_kind
-          value = jax.device_put(
+          value = make_global_array(
               value, jax.sharding.NamedSharding(mesh, _spec_for(name),
                                                 memory_kind=kind))
         if hasattr(param, "value"):
@@ -1290,7 +1369,7 @@ def _load_transformer_parallel(model, shards, mesh, memory_kind, resolve,
   """Parallel `load_transformer`: one thread per safetensors file.
 
   Tensors are read as host numpy (bf16 via a zero-copy ml_dtypes view) and
-  `device_put` with a NamedSharding, so each chip receives only its shard.
+  `make_global_array` with a NamedSharding, so each chip receives only its shard.
   The serial `framework="flax"` path instead lands every tensor whole on
   chip 0 before splitting it, which is much slower at cold start.
   """
@@ -1301,6 +1380,7 @@ def _load_transformer_parallel(model, shards, mesh, memory_kind, resolve,
   import numpy as np
   import torch
   from flax import nnx
+  from ...distributed import make_global_array
   from ...safetensors_io import safe_open
 
   want_dtypes = {}
@@ -1334,11 +1414,11 @@ def _load_transformer_parallel(model, shards, mesh, memory_kind, resolve,
           q, sc = _quantize_int8(t)
           cache_put(name, q.numpy().reshape(want.shape))
           cache_put(name[:-len("weight")] + "weight_scale", sc.numpy())
-          value = jax.device_put(
+          value = make_global_array(
               q.numpy().reshape(want.shape),
               jax.sharding.NamedSharding(mesh, _spec_for(name), memory_kind=kind))
           s_name = name[:-len("weight")] + "weight_scale"
-          scale = jax.device_put(
+          scale = make_global_array(
               sc.numpy(),
               jax.sharding.NamedSharding(mesh, _spec_for(s_name), memory_kind=kind))
           out.append((name, (value, scale)))
@@ -1349,7 +1429,7 @@ def _load_transformer_parallel(model, shards, mesh, memory_kind, resolve,
           arr = t.numpy()
         arr = arr.astype(np.dtype(want.dtype), copy=False).reshape(want.shape)
         cache_put(name, arr)
-        value = jax.device_put(
+        value = make_global_array(
             arr, jax.sharding.NamedSharding(mesh, _spec_for(name),
                                             memory_kind=kind))
         out.append((name, value))
@@ -1376,10 +1456,10 @@ def _load_transformer_parallel(model, shards, mesh, memory_kind, resolve,
         # A placeholder keeps the module whole without 26 GB behind it.
         cache_put(name, np.zeros((1,) * len(param.value.shape),
                                  np.dtype(param.value.dtype)))
-        ph = jax.device_put(np.zeros((1,) * len(param.value.shape),
-                                     np.dtype(param.value.dtype)),
-                            jax.sharding.NamedSharding(
-                                mesh, jax.sharding.PartitionSpec()))
+        ph = make_global_array(np.zeros((1,) * len(param.value.shape),
+                                        np.dtype(param.value.dtype)),
+                               jax.sharding.NamedSharding(
+                                   mesh, jax.sharding.PartitionSpec()))
         param.value = ph
         loaded += 1
         continue
@@ -1452,9 +1532,11 @@ def load_transformer_from(model, params, mesh=None, place=None):
     want = param.value if hasattr(param, "value") else param[...]
     value = value.astype(want.dtype).reshape(want.shape)
     if place is not None:
-      value = jax.device_put(value, place)
+      from ...distributed import make_global_array
+      value = make_global_array(value, place)
     elif mesh is not None:
-      value = jax.device_put(
+      from ...distributed import make_global_array
+      value = make_global_array(
           value, jax.sharding.NamedSharding(mesh, _spec_for(name)))
     if hasattr(param, "value"):
       param.value = value
@@ -1505,6 +1587,7 @@ def quantize_transformer_fp8(model, mesh=None):
   import jax
   import jax.numpy as jnp
   from flax import nnx
+  from ...distributed import make_global_array
 
   f8_max = jnp.float32(448.0)
 
@@ -1540,19 +1623,19 @@ def quantize_transformer_fp8(model, mesh=None):
       s_name = f"transformer_blocks.{i}.{parent_attr}.{leaf_attr}.weight_scale"
       # Compute on device then place back in original memory_kind if offloaded
       if mesh is not None and mem_kind == "pinned_host":
-        w_dev = jax.device_put(
+        w_dev = make_global_array(
             w, jax.sharding.NamedSharding(mesh, _spec_for(w_name), memory_kind="device"))
         qw_dev, scale_dev = _quant_w(w_dev)
-        qw = jax.device_put(
+        qw = make_global_array(
             qw_dev, jax.sharding.NamedSharding(mesh, _spec_for(w_name), memory_kind="pinned_host"))
-        scale = jax.device_put(
+        scale = make_global_array(
             scale_dev, jax.sharding.NamedSharding(mesh, _spec_for(s_name), memory_kind="pinned_host"))
       else:
         qw, scale = _quant_w(w)
         if mesh is not None:
-          qw = jax.device_put(
+          qw = make_global_array(
               qw, jax.sharding.NamedSharding(mesh, _spec_for(w_name), memory_kind=mem_kind))
-          scale = jax.device_put(
+          scale = make_global_array(
               scale, jax.sharding.NamedSharding(mesh, _spec_for(s_name), memory_kind=mem_kind))
       lin.weight = nnx.Param(qw)
       lin.weight_scale = nnx.data(nnx.Param(scale))
@@ -1574,8 +1657,9 @@ def interleave_swiglu_weights(model, mesh=None):
   import jax
   import jax.numpy as jnp
   from flax import nnx
+  from ...distributed import make_global_array
 
-  tp = mesh.devices.size if mesh is not None else 1
+  tp = tp_axis_size(mesh) if mesh is not None else 1
   if tp <= 1:
     for blk in (*model.token_refiner.refiner_blocks, *model.transformer_blocks):
       blk.ff.swiglu_tp = 1
@@ -1598,18 +1682,18 @@ def interleave_swiglu_weights(model, mesh=None):
     mem = getattr(sh, "memory_kind", None)
     if mem == "pinned_host":
       dev_sh = jax.sharding.NamedSharding(mesh, sh.spec, memory_kind="device")
-      w_p = jax.device_put(_perm_w(jax.device_put(w, dev_sh)), sh)
+      w_p = make_global_array(_perm_w(make_global_array(w, dev_sh)), sh)
     else:
-      w_p = jax.device_put(_perm_w(w), sh)
+      w_p = make_global_array(_perm_w(w), sh)
     lin.weight = nnx.Param(w_p)
     if lin.weight_scale is not None and lin.weight_scale[...] is not None:
       s = lin.weight_scale[...]
       s_sh = s.sharding
       if getattr(s_sh, "memory_kind", None) == "pinned_host":
         s_dev = jax.sharding.NamedSharding(mesh, s_sh.spec, memory_kind="device")
-        s_p = jax.device_put(_perm_s(jax.device_put(s, s_dev)), s_sh)
+        s_p = make_global_array(_perm_s(make_global_array(s, s_dev)), s_sh)
       else:
-        s_p = jax.device_put(_perm_s(s), s_sh)
+        s_p = make_global_array(_perm_s(s), s_sh)
       lin.weight_scale = nnx.data(nnx.Param(s_p))
     blk.ff.swiglu_tp = tp
   print(f"  [swiglu] interleaved ff.proj weights across tp={tp}", flush=True)

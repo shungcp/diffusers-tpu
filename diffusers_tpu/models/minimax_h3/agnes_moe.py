@@ -462,8 +462,10 @@ def install(transformer, snapshot, base_transformer_dir, mesh, dtype=None, verbo
   with safe_open(os.path.join(snap, "step-60.safetensors"), "pt") as f:
     lora_all = {k: f.get_tensor(k).float() for k in f.keys()}
   get_base = _tensor_reader(base_transformer_dir)
+  from ...distributed import local_hbm_gib, make_global_array
+
   tp = dict(mesh.shape).get("tp", 1)
-  _hbm_gib = (jax.devices()[0].memory_stats() or {}).get("bytes_limit", 0) / 2**30
+  _hbm_gib = local_hbm_gib()
   use_dp = (DP_ENV == "1") or (DP_ENV == "auto" and not EP and tp > 1 and _hbm_gib >= 64.0)
   if use_dp and tp > 1:
     mode = "dp"
@@ -484,9 +486,9 @@ def install(transformer, snapshot, base_transformer_dir, mesh, dtype=None, verbo
   def put(t, spec, dt):
     if FAST_LOAD and jnp.dtype(dt) == jnp.dtype(jnp.bfloat16):
       arr = t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().view(jnp.bfloat16)
-      return jax.device_put(arr, NamedSharding(mesh, spec))
-    arr = t.to(torch.float32).numpy()
-    return jax.device_put(jnp.asarray(arr, dt), NamedSharding(mesh, spec))
+      return make_global_array(arr, NamedSharding(mesh, spec))
+    arr = t.to(torch.float32).numpy().astype(jnp.dtype(dt), copy=False)
+    return make_global_array(arr, NamedSharding(mesh, spec))
 
   @jax.jit
   def _quant_fp8_dev(w):

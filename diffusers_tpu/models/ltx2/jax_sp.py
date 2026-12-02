@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from diffusers_tpu.distributed import make_global_array
 from diffusers_tpu.models.ltx2 import jax_dit as jd
 
 
@@ -43,7 +44,7 @@ def place(params, mesh, axis="sp", resident=(), fp8=False):
   specs = param_specs(params, axis, mesh.shape[axis], resident)
   if fp8:
     return jd.quantize_fp8(params, mesh=mesh, specs=specs)
-  return jax.tree.map(lambda v, s: jax.device_put(v, NamedSharding(mesh, s)), params, specs)
+  return jax.tree.map(lambda v, s: make_global_array(v, NamedSharding(mesh, s)), params, specs)
 
 
 def _splash(q, k, v, qk_fp8=False):

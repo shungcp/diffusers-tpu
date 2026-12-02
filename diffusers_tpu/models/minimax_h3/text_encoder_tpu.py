@@ -196,10 +196,13 @@ def _splash_full(module, query, key, value, attention_mask, **kwargs):
     return jax.vmap(lambda a, b, c: splash(a, b, c, segment_ids=segments))(q_, k_, v_)
 
   q = q * module.scaling
-  if VISION_MESH is not None and heads % VISION_MESH.devices.size == 0:
-    # Heads split over the mesh (16 heads, 2 a chip): each chip runs its
-    # own heads' attention on the replicated sequence.
-    spec = P(None, "tp", None, None)
+  _v_tp = (dict(VISION_MESH.shape).get("tp", VISION_MESH.devices.size)
+           if VISION_MESH is not None else 1)
+  if VISION_MESH is not None and _v_tp > 1 and heads % _v_tp == 0:
+    # Heads split over the intra-host tp axis (16 heads, 2 a chip): each chip
+    # runs its own heads' attention on the replicated sequence.
+    _v_ax = "tp" if "tp" in VISION_MESH.axis_names else VISION_MESH.axis_names[-1]
+    spec = P(None, _v_ax, None, None)
     out = jax.shard_map(local, mesh=VISION_MESH, in_specs=(spec, spec, spec),
                         out_specs=spec, check_vma=False)(q, k, v)
   else:
@@ -297,7 +300,9 @@ class TextModelOnMesh:
     # One chip, not the mesh. The replicated weights make the split
     # pointless, and a Pallas kernel under an eight-device mesh raises
     # "Mosaic kernels cannot be automatically partitioned".
-    chips = list(jax.devices())
+    from ...distributed import make_global_array
+
+    chips = list(jax.local_devices())
     chip = chips[0]
     host_kind = jax.sharding.SingleDeviceSharding(
         chip, memory_kind="pinned_host"
@@ -326,8 +331,8 @@ class TextModelOnMesh:
       # starve H3 -- only the stream splits.
       self._streamed = [
           {
-              name: jax.device_put(
-                  _to_jax(tensor), host_named(spec_for(name))
+              name: make_global_array(
+                  tensor, host_named(spec_for(name))
               )
               for name, tensor in layer.named_parameters()
           }
@@ -379,16 +384,18 @@ class TextModelOnMesh:
         else device_kind
     )
     self._norm = {
-        name: jax.device_put(_to_jax(tensor), norm_kind)
+        name: (make_global_array(tensor, norm_kind) if tensor_parallel
+               else jax.device_put(_to_jax(tensor), norm_kind))
         for name, tensor in text_model.norm.named_parameters()
     }
     total = sum(
         v.size * v.dtype.itemsize
         for layer in self._streamed for v in layer.values()
     )
+    tp_sz = dict(mesh.shape).get("tp", mesh.devices.size)
     if tensor_parallel:
-      where = (f"sharded by head over {len(chips)} chips, streaming "
-               f"{total / len(chips) / 1e9:.1f} GB per chip")
+      where = (f"sharded by head over {tp_sz} chips, streaming "
+               f"{total / tp_sz / 1e9:.1f} GB per chip")
     elif resident:
       where = (f"first {resident} layers resident round-robin in HBM of "
                f"{len(chips)} chips ("
@@ -513,9 +520,11 @@ class TextModelOnMesh:
         causal = torch.full((length, length), low, dtype=inputs_embeds.dtype)
         causal = torch.triu(causal, diagonal=1)[None, None]
 
+    from ...distributed import make_global_array, to_host_numpy
+
     if self._tp:
       replicated = jax.sharding.NamedSharding(self._mesh, P())
-      put = lambda t: jax.device_put(_to_jax(t), replicated)
+      put = lambda t: make_global_array(t, replicated)
     else:
       put = lambda t: jax.device_put(_to_jax(t), self._device_for(None))
     # Rows the image occupies, broadcast to the deepstack adds. A zero
@@ -592,11 +601,11 @@ class TextModelOnMesh:
     self.seconds.append(elapsed)
     print(f"  [text_encoder] {length} tokens: {elapsed:.2f}s", flush=True)
 
-    hidden = torch.from_numpy(jax.device_get(out).astype("float32")).to(
+    hidden = torch.from_numpy(to_host_numpy(out).astype("float32")).to(
         inputs_embeds.dtype
     )
     hidden_pre = torch.from_numpy(
-        jax.device_get(pre).astype("float32")).to(inputs_embeds.dtype)
+        to_host_numpy(pre).astype("float32")).to(inputs_embeds.dtype)
     if self._tp:
       # Hand the chips back their memory before the denoise starts.
       # Measured: the sharded stack leaves 0.98 GiB resident, free HBM
@@ -661,21 +670,24 @@ class VisionTowerOnChip:
 
   def __init__(self, tower, mesh=None):
     import torchax
+    from ...distributed import make_global_array
 
     global VISION_MESH
     self._tower = tower
     self._env = torchax.default_env()
     if mesh is not None and mesh.devices.size > 1:
-      # Replicated over the mesh; attention splits heads across it.
+      # Replicated over the mesh; attention splits heads across intra-host tp.
       self._device = jax.sharding.NamedSharding(mesh, P())
       VISION_MESH = mesh
     else:
-      chip = jax.devices()[0]
+      chip = jax.local_devices()[0]
       self._device = jax.sharding.SingleDeviceSharding(chip, memory_kind="device")
     self._blocks = list(tower.blocks)
     self._params = [
         {
-            name: jax.device_put(_to_jax(tensor), self._device)
+            name: (make_global_array(tensor, self._device)
+                   if isinstance(self._device, jax.sharding.NamedSharding)
+                   else jax.device_put(_to_jax(tensor), self._device))
             for name, tensor in block.named_parameters()
         }
         for block in self._blocks
@@ -711,7 +723,12 @@ class VisionTowerOnChip:
     def forward(hidden_states, cu_seqlens=None, max_seqlen=None,
                 position_embeddings=None, **kwargs):
       del kwargs
-      put = lambda t: jax.device_put(_to_jax(t), self._device)
+      from ...distributed import make_global_array, to_host_numpy
+
+      if isinstance(self._device, jax.sharding.NamedSharding):
+        put = lambda t: make_global_array(t, self._device)
+      else:
+        put = lambda t: jax.device_put(_to_jax(t), self._device)
       if index == 0:
         # A fresh pass through the tower. Dropping the old entries keeps
         # the cache from matching a recycled `id`.
@@ -767,7 +784,7 @@ class VisionTowerOnChip:
       if not needed_on_host:
         return _OnDevice(out)
       return torch.from_numpy(
-          jax.device_get(out).astype("float32")
+          to_host_numpy(out).astype("float32")
       ).to(self._dtype)
 
     return forward

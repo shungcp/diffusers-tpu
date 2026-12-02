@@ -18,6 +18,8 @@ so the 60 GiB of blocks becomes 15 at four chips rather than 60 on each.
 56 heads divides by 1, 2, 4, 7 and 8.
 """
 
+import os
+
 import torch
 
 
@@ -193,6 +195,7 @@ from .tt_common import (  # noqa: E402
     all_gather_wait as _all_gather_wait,
     all_reduce_sum as _all_reduce_sum,
     init_tpu_dist_1d as _init_tpu_dist_1d,
+    init_tpu_dist_2d as _init_tpu_dist_2d,
     quantize_linear_fp8_t as _quantize_linear_fp8_t,
 )
 
@@ -284,21 +287,15 @@ def convert_transformer_linears(
   return total
 
 
-def init_parallel():
-  """Brings up the distributed group. Returns (rank, world, all_reduce).
+_PARALLEL_2D_STATE = None
 
-  Falls back to one rank when the launcher did not start a group, so the
-  single-chip path keeps working unchanged.
-  """
-  rank, world, device_group, group_name = _init_tpu_dist_1d()
-  if world == 1:
-    init_parallel.all_gather = lambda t, dim=-1: t
-    return 0, 1, lambda t: t
+
+def _make_collectives(group_size: int, device_group, group_name: str):
+  """Return ``(all_reduce, all_gather)`` callables bound to a ``tpu_dist`` group."""
+  if group_size <= 1 or device_group is None:
+    return (lambda t: t), (lambda t, dim=-1: t)
 
   import torch.distributed as dist
-
-  init_parallel.group_name = group_name
-  init_parallel.device_group = device_group
 
   def _all_reduce(input_: torch.Tensor) -> torch.Tensor:
     if torch.compiler.is_compiling():
@@ -311,15 +308,15 @@ def init_parallel():
       dim += input_.dim()
     if torch.compiler.is_compiling():
       input_size = list(input_.size())
-      output = _all_gather_wait(input_, world, group_name)
+      output = _all_gather_wait(input_, group_size, group_name)
       if dim != 0:
-        output = output.reshape([world] + input_size)
+        output = output.reshape([group_size] + input_size)
         output = output.movedim(0, dim)
-      input_size[dim] *= world
+      input_size[dim] *= group_size
       return output.reshape(input_size)
     input_size = list(input_.size())
     output_tensor = torch.empty(
-        [world * input_size[0]] + input_size[1:],
+        [group_size * input_size[0]] + input_size[1:],
         dtype=input_.dtype,
         device=input_.device,
     )
@@ -327,15 +324,113 @@ def init_parallel():
         output_tensor, input_.contiguous(), group=device_group
     )
     if dim != 0:
-      output_tensor = output_tensor.reshape([world] + input_size)
+      output_tensor = output_tensor.reshape([group_size] + input_size)
       output_tensor = output_tensor.movedim(0, dim)
-      input_size[dim] *= world
+      input_size[dim] *= group_size
       output_tensor = output_tensor.reshape(input_size)
     return output_tensor
 
-  init_parallel.all_gather = _all_gather
-  init_parallel.group_name = group_name
-  return rank, world, _all_reduce
+  return _all_reduce, _all_gather
+
+
+def init_parallel_2d(dp_size: int | None = None) -> dict:
+  """Initialize a 2D ``(dp, tp)`` ``tpu_dist`` process mesh, keeping ``tp`` intra-host.
+
+  On single-host slices (``WORLD_SIZE <= 8``), ``dp_size`` defaults to ``1`` and
+  ``tp_size == WORLD_SIZE`` (identical to 1D TP). On multi-host v7x-16
+  (``WORLD_SIZE == 16``, 2 hosts x 8 cores), ``dp_size`` defaults to ``2`` and
+  ``tp_size == 8`` so all transformer / Qwen3-VL TP collectives stay 100%
+  intra-host (``[0..7]`` and ``[8..15]``) and head counts divisible by 8 (e.g.
+  56 DiT heads, 8 Qwen3-VL KV heads) shard cleanly.
+
+  Idempotent: repeated calls return the cached state and populate
+  ``init_parallel``'s compatibility attributes (``group_name``, ``device_group``,
+  ``all_gather``) with the intra-host TP group.
+  """
+  global _PARALLEL_2D_STATE
+  if _PARALLEL_2D_STATE is not None:
+    if dp_size is None or int(dp_size) == _PARALLEL_2D_STATE["dp_size"]:
+      return _PARALLEL_2D_STATE
+
+  world = int(os.environ.get("WORLD_SIZE", "1"))
+  local_world = int(os.environ.get("LOCAL_WORLD_SIZE", str(world)) or str(world))
+  if dp_size is None:
+    if world > 8:
+      if 0 < local_world <= 8 and world % local_world == 0:
+        outer = world // local_world
+      elif world % 8 == 0:
+        outer = world // 8
+      else:
+        outer = 1
+    else:
+      outer = 1
+  else:
+    outer = int(dp_size)
+
+  mesh2d = _init_tpu_dist_2d(outer_size=outer, require_exact=True)
+  global_rank = mesh2d["rank"]
+  global_world = mesh2d["world"]
+  dp = mesh2d["outer_size"]
+  dp_rank = mesh2d["outer_rank"]
+  dp_pg = mesh2d["outer_pg"]
+  dp_group_name = mesh2d["outer_group_name"]
+  tp = mesh2d["inner_size"]
+  tp_rank = mesh2d["inner_rank"]
+  tp_pg = mesh2d["inner_pg"]
+  tp_group_name = mesh2d["inner_group_name"]
+
+  tp_all_reduce, tp_all_gather = _make_collectives(tp, tp_pg, tp_group_name)
+  dp_all_reduce, dp_all_gather = _make_collectives(dp, dp_pg, dp_group_name)
+
+  # Populate legacy attributes on `init_parallel` with the intra-host TP group so
+  # `segmented_mod_tt`, `text_bucket_tt`, `ours_splash_tt`, and callers reading
+  # `init_parallel.group_name` / `.device_group` / `.all_gather` stay intra-host.
+  init_parallel.all_gather = tp_all_gather
+  init_parallel.all_reduce = tp_all_reduce
+  init_parallel.group_name = tp_group_name if tp > 1 else None
+  init_parallel.device_group = tp_pg
+  init_parallel.tp_rank = tp_rank
+  init_parallel.tp_size = tp
+  init_parallel.dp_rank = dp_rank
+  init_parallel.dp_size = dp
+  init_parallel.dp_group = dp_pg
+  init_parallel.dp_group_name = dp_group_name if dp > 1 else None
+  init_parallel.dp_all_reduce = dp_all_reduce
+  init_parallel.dp_all_gather = dp_all_gather
+  init_parallel.global_rank = global_rank
+  init_parallel.global_world = global_world
+
+  state = {
+      "rank": global_rank,
+      "world": global_world,
+      "device": mesh2d["device"],
+      "tp_rank": tp_rank,
+      "tp_size": tp,
+      "tp_pg": tp_pg,
+      "tp_group_name": tp_group_name,
+      "tp_all_reduce": tp_all_reduce,
+      "tp_all_gather": tp_all_gather,
+      "dp_rank": dp_rank,
+      "dp_size": dp,
+      "dp_pg": dp_pg,
+      "dp_group_name": dp_group_name,
+      "dp_all_reduce": dp_all_reduce,
+      "dp_all_gather": dp_all_gather,
+  }
+  _PARALLEL_2D_STATE = state
+  return state
+
+
+def init_parallel():
+  """Brings up the distributed TP group. Returns ``(tp_rank, tp_size, tp_all_reduce)``.
+
+  On single-host slices (``<= 8`` ranks), ``tp_rank == rank`` and
+  ``tp_size == world``. On multi-host v7x-16 (``16`` ranks), delegates to
+  :func:`init_parallel_2d` and returns the intra-host ``tp=8`` group so 56-head
+  DiTs and 8-KV-head Qwen3-VL shard cleanly with zero cross-host TP traffic.
+  """
+  state = init_parallel_2d()
+  return state["tp_rank"], state["tp_size"], state["tp_all_reduce"]
 
 
 def shard_text_encoder(encoder, rank, world, all_reduce, verbose=print):

@@ -26,18 +26,23 @@ class VideoDecoder:
     import jax.numpy as jnp
     from flax import nnx
 
-    from ...kernels import mesh_attention as ma
+    from ...distributed import make_global_array, to_host_numpy
     from ...kernels import splash as csa
     from ...safetensors_io import safe_open
+    from . import jax_dit as jdit
     from . import jax_vae as jvae
 
     self.mesh, self.overlap_px, self.chunk_cap = mesh, overlap_px, chunk_cap
     self.jvae = jvae
+    self._to_host_numpy = to_host_numpy
     dtype = jnp.bfloat16
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     with open(os.path.join(snapshot, "vae", "config.json")) as f:
       cfg = json.load(f)
-    self.lat_mean = jnp.asarray(cfg["latents_mean"], jnp.float32).reshape(1, -1, 1, 1, 1)
-    self.lat_std = jnp.asarray(cfg["latents_std"], jnp.float32).reshape(1, -1, 1, 1, 1)
+    self.lat_mean = make_global_array(
+        np.asarray(cfg["latents_mean"], np.float32).reshape(1, -1, 1, 1, 1), replicated)
+    self.lat_std = make_global_array(
+        np.asarray(cfg["latents_std"], np.float32).reshape(1, -1, 1, 1, 1), replicated)
 
     local = functools.partial(csa.attention, scale=None, block_q=block_q,
                               block_kv=block_kv, block_kv_compute=block_kv,
@@ -46,7 +51,7 @@ class VideoDecoder:
     def sdpa(q, k, v, kv_len=None):
       k = k - jnp.mean(k, axis=2, keepdims=True)
       with jax.default_matmul_precision("default"):
-        return ma._on_mesh(local, mesh, q, k, v, True)
+        return jdit.on_tp_mesh(local, mesh, q, k, v, True)
 
     decoder = nnx.eval_shape(
         lambda: jvae.ViTDecoder(**jvae.CONFIG, dtype=dtype, rngs=nnx.Rngs(0)))
@@ -60,12 +65,11 @@ class VideoDecoder:
             params[k] = reader.get_tensor(k)
           elif k.startswith("post_quant_conv."):
             leaf = getattr(post_q, k.split(".")[-1])
-            leaf.value = jnp.asarray(reader.get_tensor(k)).astype(
-                leaf.value.dtype).reshape(leaf.value.shape)
+            arr = np.asarray(reader.get_tensor(k), dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape)
+            leaf.value = make_global_array(arr, replicated)
     jvae.load_decoder(decoder, params, mesh=mesh)
     dec_graph, self.dec_state = nnx.split(decoder)
     pq_graph, pq_state = nnx.split(post_q)
-    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
 
     @functools.partial(jax.jit, out_shardings=replicated)
     def decode(state, z, pq=pq_state):
@@ -97,6 +101,7 @@ class VideoDecoder:
 
   def _decode_in_mesh(self, latents):
     import jax.numpy as jnp
+    from . import jax_dit as jdit
     from .jax_pipeline import decode_chunk_batch
 
     clip_length, token_drop, ratio = 17, 3, 4
@@ -105,7 +110,8 @@ class VideoDecoder:
     tok_overlap = (-token_drop) % tokens_chunk
     frame_overlap = max(tok_overlap * ratio - pre_pad, 0)
     chunk_frames = tokens_chunk * ratio
-    jvae, dec_state, decode, n_dev = self.jvae, self.dec_state, self._decode, self.mesh.devices.size
+    jvae, dec_state, decode = self.jvae, self.dec_state, self._decode
+    n_dev = jdit.tp_axis_size(self.mesh)
 
     def decode_tiled(z):
       return jvae.tiled_decode(lambda t_: decode(dec_state, t_), z, tile_px=256,
@@ -151,4 +157,4 @@ class VideoDecoder:
                        else ratio for k in range(pad_tokens))
       frames = frames[:, :, :-pad_frames]
     shape = (frames.shape[2], frames.shape[3], frames.shape[4], frames.shape[1])
-    return np.asarray(self._to_uint8(frames)).reshape(shape)
+    return self._to_host_numpy(self._to_uint8(frames)).reshape(shape)

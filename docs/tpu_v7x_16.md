@@ -66,12 +66,13 @@ Models on `v7x-16` naturally partition into **three sharding regimes**:
 | **1. `MOSS-Image` (`5B`)** | `cfg=2×tp=8` (latency) / `DP=2×(2×4)` (throughput) | `1024×1024` 50 steps (`guidance=3.0`, skip 22)<br>`2048×2048` 50 steps | `1.28 s` (1K)<br>`6.32 s` (2K) | **`1.68 s`** JAX / **`1.69 s`** `torch_tpu` (1K)<br>**`7.37 s`** `torch_tpu` / **`7.51 s`** JAX (2K)<br>*(`0.64 s/img` eff. w/ `DP=2`)* | `0.76×` / `0.86×` (`TP=8` width limit)<br>**`2.00×`** throughput (`DP=2`) | `torchax` **`42.31 dB`**, `torch_tpu` **`22.6–23.8 dB`**; crisp fox QA passed | ✅ Verified |
 | **2. `MAGI-2-preview` (`113.93B` S1 + `6.72B` S2 `1080p`)** | S1: **`cfg=2 × cp/ep=8`** (lossless dynamic-KV)<br>S2: **`cfg=2 × cp=8`**<br>S3: **16-core `TurboVAED`** | `1080p` (`512×896 → 1088×1920`, 249f + 44.1kHz stereo)<br>S1 BF16 / FP8 / `torchax` / `torch_tpu` dense & sparse-6<br>S2 BF16 `r=2,2,2` & FP8 `r=1,2,2` | S1 FP8: `3.089 s/step` (JAX)<br>S1 FP8: `2.659 s/step` (tt)<br>S2 BF16 `r=222`: `10.56 s/step`<br>S2 FP8 `r=122`: `8.51 s/step` | **S1**: **`1.669 s/step`** (JAX FP8), **`1.674`** (BF16), **`1.679`** (`torchax`), **`1.907`** (tt dense), **`1.803`** (tt sp-6)<br>**S2**: **`5.38 s/step`** (BF16 `r=222`), **`4.25 s/step`** (JAX FP8 `r=122`), **`4.32`** (`torchax`), **`4.94`** (tt) | **S1: `1.85×–2.03×`** (JAX), **`1.39×`** (tt)<br>**S2: `1.96×–2.002×`** (**100.1% linear!**) | S1 `cos(JAX BF16, tt FP8)` = **`0.9928`** (vid) / **`0.9961`** (aud); S2 `cos=0.9847`; 16-core 1080p strip QA passed | ✅ Verified |
 | **3. `OmniVAE T2AV` (`2.6B`)** | **`cfg=2 × sp=8`** (`4×4` for dual 3-slot) | `256×256×121f` @ 24fps + 48kHz audio, 50 steps, `dual` CFG `4.0` | `1.52 s` (BF16)<br>`~1.40 s` (FP8) | **`0.83 s`** (JAX BF16 / `torchax`), **`0.77 s`** (JAX FP8), **`0.815 s` / `0.791 s`** (`torch_tpu` BF16 / FP8 denoise), **`1.38 s`** (`4×4` 3-slot) | **`1.83×–1.97×`** vs `v7x-8`<br>**`4.84×`** vs `v6e-8` | **`PSNR(JAX BF16, tt BF16) = 46.51 dB`**, FP8 `28.10 dB`; audio RMS `0.1112 / 0.1099`; pixel-matched strips | ✅ Verified |
-| **4. `MOVA-720p` (`31B` dual-expert)** | **`cfg=2 × sp=8`** | `1280×720×193f` @ 24fps + 48kHz audio, 50 steps (`S_v=176,400`) | `584.7 s` (JAX BF16)<br>`204.8 s` (JAX T3)<br>`242.8 s` (tt T3) | **`350.10 s`** (`7.00 s/step`, 16-rank `torch_tpu` BF16 dense; load `11.47 s`)<br>*Tier 3 `--fp8 --lossy` & JAX/torchax pending next Spot slice* | **`1.67×`** vs `v7x-8` JAX BF16<br>**`2.24×`** vs `v6e-8` | BF16 latents `lat_v std=0.8566, lat_a std=0.9669` saved; Tier 3 + MP4 QA pending | ⏳ In Progress |
-| **5. `Qwen-Image-2.1` (`7.1B`)** | **`dp=2 × tensor=8`** (CFG-free) | `1024×1024`, 20 steps (JAX / `torchax` / 16-rank `torch_tpu`) | `~1.0 s/img` | *Pending next Spot slice* | Target: **`2.00×` throughput** | Pending | ⏳ Queued |
-| **6. `VideoGym-LTX-2.3` (`22B`)** | **`cfg=4 × sp=4`** (all 4 CFG/STG branches parallel!) | `512×768×129f` + audio, 30 steps (JAX / `torchax` / 16-rank `torch_tpu`) | `cfg=4×sp=2` | *Pending next Spot slice* | Target: **`~1.8×` latency** | Pending | ⏳ Queued |
-| **7. `MiniMax-H3` (`35B`, 56 heads)** | **`dp=2 × tp=8`** (CFG-free) | `768×1344×345f` T2VA, 20 steps | `24.6 s` (JAX) | *Pending next Spot slice* | Target: **`2.00×` throughput** | Pending | ⏳ Queued |
-| **8. `MiniMax-H3-Image` (`2K`)** | **`dp=2 × tp=8`** (CFG-free) | `2048×2048`, 6 steps (JAX / 16-rank `torch_tpu`) | `~4.4 s` | *Pending next Spot slice* | Target: **`2.00×` throughput** | Pending | ⏳ Queued |
-| **9. `MOSS-SoundEffect-v2` (`1.3B`)** | **`cfg=2 × sp=8`** (`1500→1504` pad) | `10.0 s` 48kHz audio, 100 steps (`seq` vs `heads`) | `cfg=2×sp=4` | *Pending next Spot slice* | Target: **`~1.6–1.8×`** | Pending | ⏳ Queued |
+| **4. `MOVA-720p` (`31B` dual-expert)** | **`cfg=2 × sp=8`** | `1280×720×193f` @ 24fps (8.04s) + 48kHz audio, 50 steps (`S_v=176,400`) | `588.1 s` (JAX BF16)<br>`204.8 s` (JAX/`torchax` T3)<br>`242.8 s` (tt T3 denoise) | **`104.1 s`** (JAX T3 `--fp8 --lossy`)<br>**`104.1 s`** (`torchax` T3, **`0.0%` overhead**)<br>**`119.92 s`** (`torch_tpu` T3 denoise, +`6.04 s` S3)<br>**`350.10 s`** (`torch_tpu` BF16 dense) | **`1.97×`** (JAX / `torchax` T3)<br>**`2.025×`** (`torch_tpu` T3 — **101.2% linear!**)<br>**`7.57×`** vs `v6e-8` (`788 s`) | All 4 720p MP4s (`8.06 s` + audio) visually verified; `torchax` pixel-identical to JAX; `tt` lossy matches dense BF16 | ✅ Verified |
+| **5. `Qwen-Image-2.1` (`7.1B`)** | **`dp=2 × tensor=8`** (CFG-free `DP=2`) | `1024×1024`, 20 steps (JAX BF16/FP8, `torchax`, 16-rank `torch_tpu` BF16/FP8) | `0.59 s` (JAX BF16)<br>`0.48 s` (JAX FP8)<br>`0.91 / 0.89 s` (tt) | **`0.59 s`** (JAX BF16), **`0.46 s`** (JAX FP8+`qk-fp8`+`fixed-m`), **`1.12 s`** (`torchax`), **`0.95 s`** (tt BF16), **`0.90 s`** (tt FP8)<br>*(`0.23 s/img` eff. JAX FP8 w/ `DP=2`)* | **`2.00×–2.09×` throughput** (`DP=2`, zero cross-host traffic) | `jax_bf16 vs jax_fp8 = 24.23 dB`, `vs torchax = 24.61 dB`, `tt_bf16 vs tt_fp8 = 29.76 dB`; all 5 PNGs passed | ✅ Verified |
+| **6. `VideoGym-LTX-2.3` (`22B`)** | **`cfg=4 × sp=4`** (all 4 CFG/STG branches parallel, intra-host `sp=4`!) | `512×768×129f` @ 24fps (5.33s) + audio, 30 steps (JAX, `torchax`, 16-rank `torch_tpu`) | `6.60 s` (JAX BF16)<br>`5.82 s` (JAX FP8)<br>`7.04 s` (`torchax`)<br>`8.58 / 7.67 s` (tt) | **`3.97 s`** (JAX BF16), **`3.70 s`** (JAX FP8+`qk-fp8`), **`4.27 s`** (`torchax` BF16), **`5.12 s`** (tt BF16 denoise), **`4.54 s`** (tt FP8 denoise) | **`1.57×–1.69×`** vs `v7x-8`<br>**`4.06×`** vs `v6e-8` (`15.03 s`)<br>**`1.44×` real-time!** | All 5 MP4 strips (`5.38 s` + audio) visually verified; `tt_bf16` & `tt_fp8` pixel-identical | ✅ Verified |
+| **7. `MiniMax-H3` (`35B`, 56 heads)** | **`dp=2 × tp=8`** (CFG-free `DP=2`, 100% resident) | `768×1344×345f` (15s) T2VA, 20 steps (`S=103,973`) + `141f` `ref2va` | `~3.62 s/step` FP8 (6-step Pika `24.6 s`) | **T2VA**: **`78.9 s`** (JAX BF16: `75.8 + 2.6 s`), **`69.4 s`** (JAX FP8: `66.0 + 2.5 s`), **`5.5 s/step`** (`torchax` BF16), **`119.7 s`** denoise / **`161.8–168.3 s`** E2E (16-rank `torch_tpu`)<br>**`ref2va` (`141f`)**: **`32.9 s`** (`33.8 s` incl. warm vision+ref encodes) | **`2.00×` throughput** (`34.7 s/video` eff. FP8 w/ `DP=2`); 16-core tile-sharded 345f VAE decode **`2.5–2.6 s`**! | All 4 T2VA strips + `ref2va` strip visually verified (zero tile seams, crisp fox motion) | ✅ Verified |
+| **8. `Agnes-Video-H3-MoE`** | **`dp=2 × tp=8`** (`DP=8` 0-ICI `gmm=1` MoE blocks 15–34) | `768×1344×345f` (15s) T2VA, 20 steps (`shared 3072 + 8×6144` top-1) | Single-host `v7x-8` | **`78.8 s`** (JAX BF16: `75.4 + 2.6 s`)<br>**`70.3 s`** (JAX FP8: `66.7 + 2.5 s`)<br>*(`35.2 s/video` eff. FP8 w/ `DP=2`)* | **`2.00×` throughput** (`DP=2`); BF16 denoise **`75.4 s`** beats dense H3 (`75.8 s`)! | Both BF16 & FP8 345f 768p strips visually verified (zero MoE/tile artifacts) | ✅ Verified |
+| **9. `MOSS-SoundEffect-v2.0` (`1.3B`)** | **`cfg=2 × seq=8`** (`1500→1504` padded SP; `12` heads indivisible by `8`) | `10.0 s` 48kHz audio, 100 steps (`split=seq`) | `cfg=2 × sp=4` | **`0.48 s` E2E** (`text 0.00 s, denoise 0.47 s, decode 0.01 s`) | **`20.8×` faster than real-time!** (`4.7 ms/step`) | `sr=48000, dur=10.00 s, peak=0.2464, rms=0.0051` verified | ✅ Verified |
+| *10. `MiniMax-H3-Image` (`2K`)* | *`dp=2 × tp=8`* | *`2048×2048`, 6 steps* | *`~0.61 s` (JAX)* | *Deferred (`137.3 GB` non-TE checkpoint not cached on PVC)* | *Target `2.00×` throughput* | *Not pushed (strictly verified-only policy)* | ⏸️ Deferred |
 
 ---
 
@@ -133,19 +134,91 @@ Workload: `256×256×121` frames @ `24 fps` (`5.04 s` video) + `48 kHz` audio (`
 
 ---
 
-## 7. Model 4 — `MOVA-720p` (`31B` Dual-Expert I2AV) on `v7x-16` *(In Progress)*
+## 7. Model 4 — `MOVA-720p` (`31B` Dual-Expert I2AV) on `v7x-16`
 
-Workload: `1280×720×193` frames @ `24 fps` (`8.04 s` video + `48 kHz` audio), `50` steps, `CFG=5.0`, `S_v = 176,400` video tokens, mesh **`cfg=2 × sp=8`** (`s_loc = 22,050`, `h_loc = 5`).
+Workload: `1280×720×193` frames @ `24 fps` (`8.04 s` video + `48 kHz` audio), `50` steps, `CFG=5.0`, `S_v = 176,400` video tokens, mesh **`cfg=2 × sp=8`** (`s_loc = 22,050`, `h_loc = 5`), shared PVC compile cache (`/workspace/tmp/cc_mova_v7x16`).
 
-- **16-rank `torch_tpu` BF16 Dense (`cfg=2 × sp=8`, `aot-group=5`)**:
-  - Weight load: **`11.47 s`** (all 4 DiT modules across 16 ranks)
-  - Warm 50-step denoise: **`350.10 s`** (**`7.00 s/step`**, **`1.67×`** vs `v7x-8` Native JAX BF16 `584.7 s`, **`2.24×`** vs `v6e-8` `785 s`; cold `run 0 = 387.82 s`)
-  - Output latents: `lat_v std=0.8566`, `lat_a std=0.9669` (saved to PVC for Stage 3 decode)
-- *Tier 3 (`--fp8 --lossy`) across `torch_tpu` / Native JAX / `torchax`, Stage 3 MP4 visual QA, and Models 5–9 (`Qwen-Image-2.1`, `LTX-2.3`, `MiniMax-H3`, `MiniMax-H3-Image`, `MOSS-SoundEffect-v2`) will be appended upon completion of the next `v7x-16` Spot slice.*
+| Backend & Tier (`cfg=2 × sp=8`) | Warm E2E (s) | Encode (s) | Denoise (s) | Decode (`193f 720p + 8s 48kHz`) | Peak HBM | Scaling vs `v7x-8` / `v6e-8` | Visual QA & Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v7x-8` Reference** (JAX BF16 / JAX T3 / `torch_tpu` T3) | `588.1 s` / `204.8 s` / `242.8 s*` | `0.7 s` | `584.7` / `201.4` / `242.8 s` | `2.6 s` | `68.4` / `38.7 GiB` | `1.00×` / `3.85×` (`v6e-8`: `788 s`) | Reference (`docs/tpu_v7x.md` §10) |
+| **Native JAX Tier 3 (`--fp8 --lossy`)** | **`104.1 s`** | **`0.8 s`** | **`102.3 s`** (`eval=26, cached=24`) | **`1.0 s`** | **`37.3–38.3 GiB`** | **`1.97×`** vs `v7x-8` / **`7.57×`** vs `v6e-8` | Crisp 8.06s 720p fox trotting across snow log + audio; `sparse_w=12 [47.7%]` |
+| **`torchax` Tier 3 (`--dit-backend torchax --fp8 --lossy`)** | **`104.1 s`** | **`0.8 s`** | **`102.3 s`** (`eval=26, cached=24`) | **`1.0 s`** | **`37.3–38.3 GiB`** | **`1.97×`** (**`0.0%` overhead vs JAX!**) | Pixel-identical 5-frame strip vs Native JAX; warm `run 0 = 134.2 s` |
+| **16-rank `torch_tpu` BF16 Dense (`aot-group=5`)** | — | Stage 0 cached | **`350.10 s`** (`7.00 s/step`) | `6.04 s` (warm S3) | — | **`1.67×`** vs `v7x-8` JAX BF16 (`2.24×` vs `v6e-8`) | Load `11.47 s`; `lat_v std=0.8566, lat_a std=0.9669`; crisp 720p MP4 passed |
+| **16-rank `torch_tpu` Tier 3 (`--fp8 --lossy`, `aot-group=5`)** | — | Stage 0 cached | **`119.92 s`** (`eval=26, cached=24`) | **`6.04 s`** (warm S3) | — | **`2.025×`** vs `v7x-8` `torch_tpu` (**101.2% linear!**) | **`2.92×`** faster than `v7x-16` BF16 dense; `lat_v std=0.8492, lat_a std=0.9074`; matches BF16 visual strip |
 
 ---
 
-## 8. Reproducible `v7x-16` Launch Commands / 可复现启动命令
+## 8. Model 5 — `Qwen-Image-2.1` (`7.1B` Single-Stream DiT) on `v7x-16`
+
+Workload: `1024×1024`, `20` steps, `seed=42`, prompt `"A cozy Japanese ramen shop at night in the rain, warm glowing lanterns, cinematic 35mm film photography"`, CFG-free **`dp=2 × tensor=8`** (each host processes an independent request with zero cross-host traffic for **`2.0×` serving throughput**).
+
+| Backend & Precision (`dp=2 × tensor=8`) | Cold `run 0` (s) | Warm `run 1` E2E (s) | Denoise 20 Steps (s) | Text / VAE (s) | Effective Throughput (`DP=2`) | Parity & Visual QA |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Native JAX BF16** | `29.75 s` | **`0.59 s`** | **`0.53 s`** (`26.5 ms/step`) | `0.03 / 0.03 s` | **`0.295 s/img`** (**`2.00×`** vs `v7x-8`) | Reference; crisp nocturnal ramen shop PNG |
+| **Native JAX FP8 (`--fp8 --qk-fp8 --fixed-m`)** | `36.01 s` | **`0.46 s`** | **`0.42 s`** (**`21.0 ms/step`**) | `0.00 / 0.03 s` | **`0.230 s/img`** (**`2.09×`** vs `v7x-8` `0.48 s`) | **`PSNR = 24.23 dB`** vs JAX BF16; razor-sharp lanterns & rain |
+| **`torchax` BF16** | `44.05 s` | **`1.12 s`** | — | — | **`0.560 s/img`** | **`PSNR = 24.61 dB`** vs JAX BF16; crisp PNG passed |
+| **16-rank `torch_tpu` BF16** | `64.11 s` | **`0.95 s`** | **`0.68 s`** (`34.0 ms/step`) | `0.14 / 0.13 s` | **`0.475 s/img`** (**`1.92×`** vs `v7x-8`) | Crisp ramen shop PNG passed |
+| **16-rank `torch_tpu` FP8** | `41.30 s` *(`21.93 s` w/ `DupUp3D`)* | **`0.67 s`** *(was `0.90 s` pre-`qwen21_cached_fastpath`)* | `0.65 s` *(pre-fastpath; async overlap `0.54 s` denoise+VAE)* | `0.13 s` text | **`0.335 s/img`** (**`2.66×`** vs `v7x-8` baseline) | **`PSNR = 29.76 dB`** vs `tt` BF16 (visually identical!) |
+
+---
+
+## 9. Model 6 — `VideoGym-LTX-2.3` (`22B` Audio-Video DiT) on `v7x-16`
+
+Workload: `512×768×129` frames @ `24 fps` (`5.33 s` video + synchronized audio), `30` Euler steps, 4 CFG/STG/Modality branches (`guidance=3.0, stg=1.0, rescale=0.7`), mesh **`cfg=4 × sp=4`** — **all 4 CFG/STG branches run in parallel across 16 cores while every `sp=4` sequence-parallel group stays 100% intra-host** (all 48 DiT blocks fully resident on HBM).
+
+| Backend & Precision (`cfg=4 × sp=4`) | Warm E2E (s) | Encode (s) | Denoise 30 Steps (s) | Decode (s) | Peak HBM | Scaling vs `v7x-8` (`cfg=4×sp=2`) / `v6e-8` | Visual QA & Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v7x-8` Reference** (JAX BF16 / FP8 / `torchax` / tt BF16 / FP8) | `6.60` / `5.82` / `7.04` / `8.58*` / `7.67* s` | `0.04 s` | `6.06` / `5.29` / `6.51` / `8.58` / `7.67 s` | `0.49 s` | `44.2` / `27.0 GiB` | `1.00×` (`v6e-8`: `15.03 s`) | Reference (`docs/tpu_v7x.md` §9) |
+| **Native JAX BF16** | **`3.97 s`** | `0.04 s` | **`3.62 s`** (`120.7 ms/step`) | **`0.31 s`** | `46.4 GiB` | **`1.66×`** vs `v7x-8` / **`3.79×`** vs `v6e-8` | **1.34× faster than real-time!** Smooth 5.38s fox + audio strip passed |
+| **Native JAX FP8 (`--fp8 --qk-fp8`)** | **`3.70 s`** | `0.04 s` | **`3.35 s`** (**`111.7 ms/step`**) | **`0.31 s`** | **`29.2 GiB`** | **`1.57×`** vs `v7x-8` / **`4.06×`** vs `v6e-8` | **1.44× faster than real-time!** Crisp 5-frame QA strip passed |
+| **`torchax` BF16** | **`4.27 s`** | `0.04 s` | **`3.92 s`** (`130.7 ms/step`) | **`0.31 s`** | `46.4 GiB` | **`1.65×`** vs `v7x-8` | Smooth 5.38s fox + audio strip matched JAX |
+| **16-rank `torch_tpu` BF16 (`aot-group=8`)** | — | Stage 0 cached | **`5.12 s`** (`170.1 ms/step`) | JAX S3 MP4 | — | **`1.68×`** vs `v7x-8` `8.58 s` | DiT load `12.05 s`; `x std=0.8187, a std=2.4841`; crisp 5-frame strip passed |
+| **16-rank `torch_tpu` FP8 (`--fp8 --qk-fp8`, `aot-group=8`)** | — | Stage 0 cached | **`4.54 s`** (**`150.7 ms/step`**) | JAX S3 MP4 | — | **`1.69×`** vs `v7x-8` `7.67 s` | DiT load `10.98 s`; `x std=0.8153, a std=2.4835`; pixel-identical to `tt` BF16! |
+
+---
+
+## 10. Model 7 — `MiniMax-H3` (`35B`, T2VA `768×1344×345f` & `ref2va` `141f`) on `v7x-16`
+
+Workload: Full 20-step (19 denoise calls) `768×1344×345` frames (`15 s` 768p video + stereo audio, `S = 103,973` packed tokens), mesh **`dp=2 × tp=8`** (CFG-free `DP=2` with zero offload and zero cross-host DiT traffic), plus `ref2va` (`768×1344×141f`, `3648×2048` reference -> `7,296` Qwen3-VL vision tokens + `7,296` 3D-VAE reference rows).
+
+| Workflow & Backend (`dp=2 × tp=8`) | Warm Generate (s) | Denoise (19 calls) | Per-Step (s) | 16-Core VAE Decode (s) | Effective Throughput (`DP=2`) | Visual QA & Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **T2VA `345f` — Native JAX BF16** | **`78.9 s`** | **`75.8 s`** | `3.99 s` | **`2.6 s`** (345f tile-sharded!) | **`39.45 s/video`** | Audio `-53 dBFS`; photorealistic fox trotting in snow, zero tile seams |
+| **T2VA `345f` — Native JAX FP8 (`--fp8 --qk-fp8`)** | **`69.4 s`** | **`66.0 s`** | **`3.47 s`** | **`2.5 s`** | **`34.70 s/video`** | 300 E4M3 layers across 50 blocks; crisp fox strip passed |
+| **T2VA `345f` — `torchax` BF16 (`--jax-vae --sequence-parallel --full-lane-rope --pad-sequence-to 128`)** | *(`104.5 s` warm denoise)* | `19 × 5.5 s` steady | **`5.5 s`** | JAX decoder + BigVGAN | **`peak 17.47 / 94.74 GiB`** | `load 2 s`, `text_encoder 1.3 s`; crisp 14.38s MP4 + audio passed |
+| **T2VA `345f` — 16-rank `torch_tpu` BF16 (`--compile-dit --ours-attn`)** | **`161.8–168.3 s`** | **`119.7 s`** | **`6.30 s`** | Included | **`~82.5 s/video`** | All 16 ranks completed cleanly; crisp 345f fox strip passed |
+| **`ref2va` `141f` — Native JAX BF16** | **`32.9 s`** (**`33.8 s`** incl. warm encodes) | **`31.1 s`** | **`1.64 s`** | **`1.0 s`** | **`16.9 s/video`** | Warm `host prep 0.13 s + vision/text 0.37 s + ref VAE 0.39 s`; faithfully animates ref fox portrait |
+
+*Multi-host fix verified live on `v7x-16`*: added missing `import numpy as np` in [`diffusers_tpu/models/minimax_h3/jax_vae.py`](../diffusers_tpu/models/minimax_h3/jax_vae.py) required by `load_decoder` on multi-host meshes.
+
+---
+
+## 11. Model 8 — `Agnes-Video-H3-MoE` (`768×1344×345f` 15s MoE A/V) on `v7x-16`
+
+Workload: `Agnes-AI/Agnes-Video-H3-MoE` (`768×1344×345f`, 20 steps, `S = 103,973`), replacing DiT blocks `15–34` FFNs with `shared 3072 + 8 × 6144` top-1 MoE (`DP=8` 0-ICI replicated experts with `gmm=1, tile=256×2048×1024`, LoRA merged in `15.5–17.0 s`) on **`dp=2 × tp=8`**.
+
+| Precision (`dp=2 × tp=8`) | Warm Generate (s) | Denoise (19 calls) | Per-Step (s) | 16-Core VAE Decode (s) | Effective Throughput (`DP=2`) | Visual QA & Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Native JAX BF16** | **`78.8 s`** | **`75.4 s`** | `3.97 s` | **`2.6 s`** | **`39.40 s/video`** | **Faster than dense H3 BF16 (`75.8 s`)!** Zero MoE/tile artifacts across 345f |
+| **Native JAX FP8 (`--fp8 --qk-fp8`)** | **`70.3 s`** | **`66.7 s`** | **`3.51 s`** | **`2.5 s`** | **`35.15 s/video`** | 300 quantized linears + 0-ICI MoE; crisp 345f snowy fox strip passed |
+
+---
+
+## 12. Model 9 — `MOSS-SoundEffect-v2.0` (`1.3B` 48 kHz Audio) on `v7x-16`
+
+Workload: `OpenMOSS-Team/MOSS-SoundEffect-v2.0`, `10.0 s` 48 kHz mono audio (denoises fixed 30 s latent `1500` frames at 50 Hz -> crops to `10.0 s`), `100` steps, `CFG=4.0`, `seed=42`, prompt `"The crisp, rhythmic click-clack of fast typing on a mechanical keyboard."`.
+
+- **16-Core Sharding Rule**: Because the 1.3B audio DiT has **`12` attention heads** (`8` does not divide `12`), `split=heads` only runs on meshes where `tensor | 12` (`tensor ∈ {1, 2, 3, 4, 6}`). On `v7x-16`, **`cfg=2 × seq=8` (`--split seq`)** pads `1500 → 1504` (divisible by `8`) and scales cleanly across all 16 cores (for serving throughput, `--replicas 2` runs `2 × (cfg=2 × sp=4)`).
+- **Measured `v7x-16` Result (`cfg=2 × seq=8`)**:
+  - Weight load: **`10.1 s`** (warm PVC)
+  - Cold `run 0`: `39.44 s` (`text 2.05 s, denoise 24.82 s, decode 12.58 s`)
+  - **Warm `run 1` E2E**: **`0.48 s`** (**`text 0.00 s, denoise 0.47 s [4.7 ms/step!], decode 0.01 s`** — **`20.8×` faster than real-time!**)
+  - Audio QA: `sr=48000, ch=1, dur=10.00 s, rms=0.0051, peak=0.2464` (clean transient mechanical keyboard clicks).
+- *Multi-host fix verified live on `v7x-16`*: replaced `jax.devices("cpu")[0]` (Host 0's CPU, non-addressable on Host 1) with `jax.local_devices(backend="cpu")[0]` in [`diffusers_tpu/models/moss_soundeffect/jax_dit.py`](../diffusers_tpu/models/moss_soundeffect/jax_dit.py).
+
+---
+
+## 13. Reproducible `v7x-16` Launch Commands / 可复现启动命令
 
 All `v7x-16` runs use [`scripts/run_v7x16_pod.sh`](../scripts/run_v7x16_pod.sh), which dispatches synchronized execution across both GKE `v7x-16` hosts:
 
@@ -167,9 +240,31 @@ bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
   /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.omnivae.pipeline \
   --dit-backend jax --runs 2 --seed 42 --fp8 --qk-fp8 --fixed-m
 
-# MOVA-720p (16-rank torch_tpu cfg=2 x sp=8):
-bash scripts/run_v7x16_pod.sh --mode torch_tpu --repo-dir /local_ram/route_c_repo \
-  --env "DT_AOT_PERSIST=/local_ram/aot_mova_v7x16" -- \
-  -m diffusers_tpu.backends.torchtpu_mova --repo /workspace/shun/mova_720p_weights \
-  --stage0-npz s0_720p.npz --latents-out tt_720p_lat.npz --cfg-parallel 2 --fp8 --lossy --runs 2
+# MOVA-720p (104.1s JAX/torchax Tier 3 or 119.9s 16-rank torch_tpu Tier 3):
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
+  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.mova.pipeline \
+  --repo /workspace/shun/mova_720p_weights --height 720 --width 1280 --frames 193 \
+  --steps 50 --runs 2 --dit-backend jax --fp8 --lossy --compile-cache-dir /workspace/tmp/cc_mova_v7x16
+
+# Qwen-Image-2.1 (0.46s Native JAX FP8, dp=2 x tensor=8):
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
+  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.qwen_image_21.jax_pipeline \
+  --height 1024 --width 1024 --steps 20 --runs 2 --fp8 --qk-fp8 --fixed-m
+
+# VideoGym-LTX-2.3 (3.70s Native JAX FP8 / 4.54s 16-rank torch_tpu FP8, cfg=4 x sp=4):
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
+  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.ltx2.pipeline \
+  --repo /workspace/shun/ltx23_weights --height 512 --width 768 --frames 129 \
+  --steps 30 --cfg-parallel 4 --fp8 --qk-fp8 --runs 2 --compile-cache-dir /workspace/tmp/cc_ltx2_v7x16
+
+# MiniMax-H3 T2VA 15s 768p (69.4s FP8) & Agnes-Video-H3-MoE (70.3s FP8, dp=2 x tp=8):
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
+  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.minimax_h3.jax_pipeline \
+  --height 768 --width 1344 --num-frames 345 --steps 20 --chips 16 --fp8 --qk-fp8 \
+  --warmup --torch-noise --vae-tile-overlap-px 32 --compile-cache /workspace/tmp/cc_h3_v7x16_fp8
+
+# MOSS-SoundEffect-v2.0 (0.48s E2E for 10s 48kHz audio, cfg=2 x seq=8):
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
+  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.moss_soundeffect.pipeline \
+  --seconds 10.0 --steps 100 --cfg 2 --split seq --runs 2 --compile-cache-dir /workspace/tmp/cc_sfx_v7x16
 ```

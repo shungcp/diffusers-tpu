@@ -264,8 +264,8 @@ class _LazyPut:
     self.items, self.sharding = items, sharding
 
   def __getitem__(self, i):
-    import jax
-    return jax.device_put(self.items[i], self.sharding)
+    from ...distributed import make_global_array
+    return make_global_array(self.items[i], self.sharding)
 
   def __len__(self):
     return len(self.items)
@@ -391,6 +391,16 @@ _ENC_ONE = [None]
 
 
 def main():
+  from ...distributed import (
+      device_put_global,
+      init_jax_distributed,
+      is_main_process,
+      local_hbm_gib,
+      make_global_array,
+      sync_global_devices,
+      to_host_numpy,
+  )
+
   args = parse_args()
   os.environ.setdefault(
       "LIBTPU_INIT_ARGS",
@@ -404,6 +414,7 @@ def main():
   if args.chips and os.environ.get("DT_VISIBLE_CHIPS") == "1":
     os.environ.setdefault("TPU_VISIBLE_DEVICES",
                           ",".join(str(i) for i in range(args.chips)))
+  init_jax_distributed()
 
   import jax
   import jax.numpy as jnp
@@ -423,7 +434,7 @@ def main():
     os.environ["DT_PALLAS_FFN"] = "1"
   # Branch on per-device HBM: v6e has 32 GiB, v7x ~95 GiB per TensorCore (defaults
   # tuned on v7x regress on v6e).
-  _hbm = (jax.devices()[0].memory_stats() or {}).get("bytes_limit", 0) / 2**30
+  _hbm = local_hbm_gib()
   _small_hbm = _hbm < 48
   if (args.runs > 1 and (_small_hbm or args.chips == 1)
       and "DT_DECODE_TILE_SHARD" not in os.environ):
@@ -448,14 +459,26 @@ def main():
                else (jnp.bfloat16 if args.decode_dtype == "bfloat16"
                      else jnp.float32))
   devices = jax.devices()[:args.chips] if args.chips else jax.devices()
-  mesh = jax.make_mesh((len(devices),), ("tp",),
-                       devices=devices,
-                       axis_types=(jax.sharding.AxisType.Auto,))
+  mesh = dit.make_h3_mesh(devices)
+  replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+  def _put_rep(arr, target_dtype=None):
+    if isinstance(arr, jax.Array):
+      out = make_global_array(arr, replicated)
+      if target_dtype is not None and out.dtype != target_dtype:
+        out = out.astype(target_dtype)
+      return out
+    np_arr = (np.asarray(arr, dtype=jnp.dtype(target_dtype))
+              if target_dtype is not None else np.asarray(arr))
+    return make_global_array(np_arr, replicated)
+
   # Log every argument (prompt, seed, ...) so runs can be compared reliably.
-  print("  [args] " + "  ".join(
-      f"{k}={v}" for k, v in sorted(vars(args).items())), flush=True)
-  print(f"{devices[0].device_kind} x {len(devices)}  dtype={args.dtype}"
-        f"  offload={args.offload}", flush=True)
+  if is_main_process():
+    print("  [args] " + "  ".join(
+        f"{k}={v}" for k, v in sorted(vars(args).items())), flush=True)
+    print(f"{jax.local_devices()[0].device_kind} x {len(devices)} "
+          f"(mesh={dict(mesh.shape)})  dtype={args.dtype}"
+          f"  offload={args.offload}", flush=True)
 
   snapshot = dit.find_snapshot()
   began = time.perf_counter()
@@ -592,7 +615,7 @@ def main():
       eg, est = nnx.split(encoder)
       vg, vst = nnx.split(vision)
       est_dev, vst_dev = to_device(est), to_device(vst)
-      x_in = r2v.text_inputs(pres, pos3, cfg_text, dtype)
+      x_in = r2v.text_inputs(pres, pos3, cfg_text, dtype, mesh=mesh)
 
       @jax.jit
       def _encode_r2v(est_, vst_, x_):
@@ -628,18 +651,19 @@ def main():
         pos, head_dim=cfg_text["head_dim"],
         rope_theta=cfg_text["rope_theta"],
         mrope_section=cfg_text["mrope_section"])
-    cos, sin = jnp.asarray(cos, dtype), jnp.asarray(sin, dtype)
+    cos, sin = _put_rep(cos, dtype), _put_rep(sin, dtype)
+    ids_dev = _put_rep(ids, jnp.int32)
     if text_host is None:
       # One compiled program, not op-by-op dispatch: eager takes 5.8 s for 7
       # tokens, almost all per-op launch overhead.
       _enc_jit = nnx.jit(
           lambda m, i, c, s_: m(i, c, s_, stop_at_layer=TEXT_ENCODER_LAYER))
       with jax.set_mesh(mesh):
-        prompt_embeds = _enc_jit(encoder, jnp.asarray(ids), cos, sin)
+        prompt_embeds = _enc_jit(encoder, ids_dev, cos, sin)
         prompt_embeds = jax.block_until_ready(prompt_embeds)
       _t = time.perf_counter()
       with jax.set_mesh(mesh):
-        jax.block_until_ready(_enc_jit(encoder, jnp.asarray(ids), cos, sin))
+        jax.block_until_ready(_enc_jit(encoder, ids_dev, cos, sin))
       print(f"  [t2va] text tower warm {time.perf_counter() - _t:.2f}s", flush=True)
       del _enc_jit
     else:
@@ -657,7 +681,7 @@ def main():
                                    stop_at_layer=TEXT_ENCODER_LAYER)
 
       prompt_embeds = jax.block_until_ready(
-          encode(st, jnp.asarray(ids), cos, sin))
+          encode(st, ids_dev, cos, sin))
       del st, gd
   # The 62 GiB tower (7.75 GiB per chip on 8 chips) must be freed before
   # compiling the DiT step or compilation OOMs. Dropping the name is not
@@ -692,7 +716,7 @@ def main():
     # Debug aid: substitute another backend's text embedding to separate
     # text-tower differences from everything downstream.
     ref = np.load(os.path.join(args.init_text, "encoder_hidden_states.npy"))
-    mine = np.asarray(prompt_embeds, np.float64)
+    mine = to_host_numpy(prompt_embeds).astype(np.float64)
     if ref.shape != mine.shape:
       raise SystemExit(
           f"[text] shape mismatch: local {mine.shape} vs reference {ref.shape} "
@@ -702,8 +726,8 @@ def main():
                    * np.linalg.norm(ref.astype(np.float64)) + 1e-30))
     print(f"  [text] loaded from {args.init_text} {ref.shape}, vs local "
           f"cos={cos:.6f}", flush=True)
-    prompt_embeds = jax.device_put(
-        jnp.asarray(ref, prompt_embeds.dtype), prompt_embeds.sharding)
+    prompt_embeds = make_global_array(
+        np.asarray(ref, dtype=jnp.dtype(prompt_embeds.dtype)), prompt_embeds.sharding)
 
   # -- ref2va: the reference's conditioning latents ---------------------
   # Encoded after the text tower is freed and before the DiT is loaded, so
@@ -729,17 +753,18 @@ def main():
             _params[k] = reader.get_tensor(k).to(_torch.float32).numpy()
     _ecfg = jvae.encoder_config(vae_dir)
     _enc = jvae.Encoder3d(dtype=jnp.float32, rngs=nnx.Rngs(0), **_ecfg)
-    jvae.load_encoder(_enc, _params)
+    jvae.load_encoder(_enc, _params, mesh=mesh,
+                      spec_for=lambda _n, _d: jax.sharding.PartitionSpec())
     _qc = jvae.PostQuantConv(_ecfg["latent_channels"] * 2, dtype=jnp.float32,
                              rngs=nnx.Rngs(0))
-    jvae.load_quant_conv(_qc, _params, prefix="quant_conv.")
+    jvae.load_quant_conv(_qc, _params, prefix="quant_conv.", mesh=mesh)
     del _params
     _eg, _es = nnx.split(_enc)
     _qg, _qs = nnx.split(_qc)
     # Replicated, so the tile axis can be split over the chips.
     from jax.sharding import NamedSharding as _NS, PartitionSpec as _PS
-    _es = jax.device_put(_es, _NS(mesh, _PS()))
-    _qs = jax.device_put(_qs, _NS(mesh, _PS()))
+    _es = device_put_global(_es, _NS(mesh, _PS()))
+    _qs = device_put_global(_qs, _NS(mesh, _PS()))
 
     # Weights as arguments, not closed over (see the decoder below).
     @jax.jit
@@ -772,7 +797,7 @@ def main():
                          batch=args.vae_tile_batch, mesh=mesh,
                          weights=(_es, _qs) if _jit_enc else None)
     r2v_enc_warm = time.perf_counter() - _t
-    if os.environ.get("DT_DUMP_COND"):
+    if os.environ.get("DT_DUMP_COND") and is_main_process():
       np.save(os.environ["DT_DUMP_COND"], cond)
     del _enc, _qc, _es, _qs, _encode_one
     jax.clear_caches()
@@ -856,17 +881,22 @@ def main():
         audio_tag=2,
         video_tag=0,
     )
-  position_ids, token_tags, video_idx, audio_idx, text_idx = layout[:5]
-  to_jax = lambda t: jnp.asarray(np.asarray(t))
+  position_ids_np = np.asarray(layout[0], np.float32)
+  token_tags_np = np.asarray(layout[1], np.int32)
+  video_idx_np = np.asarray(layout[2], np.int32)
+  audio_idx_np = np.asarray(layout[3], np.int32)
+  text_idx_np = np.asarray(layout[4], np.int32)
   # float32, not int32: the reference builds continuous mRoPE coordinates
   # (e.g. `[10.0, 3.905, -5.166]`), and casting to int would truncate them.
-  position_ids = to_jax(position_ids).astype(jnp.float32)
-  token_tags = to_jax(token_tags).astype(jnp.int32)
-  video_idx, audio_idx, text_idx = (to_jax(t).astype(jnp.int32)
-                                    for t in (video_idx, audio_idx, text_idx))
+  position_ids = _put_rep(position_ids_np, jnp.float32)
+  token_tags = _put_rep(token_tags_np, jnp.int32)
+  video_idx = _put_rep(video_idx_np, jnp.int32)
+  audio_idx = _put_rep(audio_idx_np, jnp.int32)
+  text_idx = _put_rep(text_idx_np, jnp.int32)
   seq = position_ids.shape[0]
-  print(f"packed sequence {seq}: text {text_idx.shape[0]}, "
-        f"audio {audio_idx.shape[0]}, video {video_idx.shape[0]}", flush=True)
+  if is_main_process():
+    print(f"packed sequence {seq}: text {text_idx.shape[0]}, "
+          f"audio {audio_idx.shape[0]}, video {video_idx.shape[0]}", flush=True)
 
   # -- transformer -----------------------------------------------------
   transformer, trunk, pika, _mods_host = _load_dit(args, snapshot, mesh, dtype,
@@ -876,11 +906,9 @@ def main():
     if len(devices) == 1 and _small_hbm:
       # One small chip: keep every step's modulation on the host and move one
       # step's 18 MB in per call instead of holding all of it in HBM.
-      adaln_mods = _LazyPut(list(_mods_host), jax.sharding.NamedSharding(
-          mesh, jax.sharding.PartitionSpec()))
+      adaln_mods = _LazyPut(list(_mods_host), replicated)
     else:
-      adaln_mods = [jax.device_put(m, jax.sharding.NamedSharding(
-          mesh, jax.sharding.PartitionSpec())) for m in _mods_host]
+      adaln_mods = [make_global_array(m, replicated) for m in _mods_host]
   if args.fp8:
     dit.quantize_transformer_fp8(transformer, mesh=mesh)
   if (args.pallas_ffn or os.environ.get("DT_PALLAS_FFN") == "1"
@@ -911,7 +939,6 @@ def main():
 
   sdpa = None
   if not args.dense_attention:
-    from ...kernels import mesh_attention
     from ...kernels import splash as csa
 
     # Attention dominates the step (~69% on the 345-frame t2va layout), so
@@ -933,15 +960,8 @@ def main():
       # does its own accumulation, so precision is reset for this call only.
       k = k - jnp.mean(k, axis=2, keepdims=True)
       with jax.default_matmul_precision("default"):
-        if args.attn_keep_heads:
-          # `_on_mesh` shards heads for the kernel and then constrains the
-          # result back to the sequence layout; this drops the output
-          # constraint and lets XLA choose the layout.
-          from jax.experimental.shard_map import shard_map
-          qs, kvs, _ = mesh_attention._partition_specs(mesh, q.shape, True)
-          return shard_map(local, mesh=mesh, in_specs=(qs, kvs, kvs),
-                           out_specs=qs, check_rep=False)(q, k, v)
-        return mesh_attention._on_mesh(local, mesh, q, k, v, True)
+        return dit.on_tp_mesh(local, mesh, q, k, v, True,
+                              keep_heads=args.attn_keep_heads)
 
   # -- block-sparse temporal window (lossy) ------------------------------
   # Same as torchax's `--sparse-window`: from call `--sparse-dense-steps` on,
@@ -955,8 +975,8 @@ def main():
     # [text][reference frame rows][audio][generated video]; all rows before
     # the generated video are global (attend to and are attended by all).
     # Including reference rows would make the window cover everything.
-    _vi = np.asarray(video_idx)[n_ref:]
-    _times = np.asarray(position_ids)[_vi, 0]
+    _vi = video_idx_np[n_ref:]
+    _times = position_ids_np[_vi, 0]
     _vs, _rpf = int(_vi.min()), int((_times == _times[0]).sum())
     assert np.all(np.diff(_vi) == 1) and _vi.max() == seq - 1, "generated video rows must be contiguous and at the end of the sequence"
     _qlen = (-(-seq // dit.PAD_SEQUENCE_TO) * dit.PAD_SEQUENCE_TO
@@ -992,13 +1012,8 @@ def main():
           return sdpa(q, k, v)
         k = k - jnp.mean(k, axis=2, keepdims=True)
         with jax.default_matmul_precision("default"):
-          if args.attn_keep_heads:
-            # As in `sdpa`: shard heads and let XLA choose the output layout.
-            from jax.experimental.shard_map import shard_map
-            qs, kvs, _ = mesh_attention._partition_specs(mesh, q.shape, True)
-            return shard_map(_local_sp, mesh=mesh, in_specs=(qs, kvs, kvs),
-                             out_specs=qs, check_rep=False)(q, k, v)
-          return mesh_attention._on_mesh(_local_sp, mesh, q, k, v, True)
+          return dit.on_tp_mesh(_local_sp, mesh, q, k, v, True,
+                                keep_heads=args.attn_keep_heads)
     else:
       print("  [sparse] equivalent to dense (window covers the whole sequence), not applied", flush=True)
 
@@ -1007,13 +1022,13 @@ def main():
   # bfloat16 resolution and yields only ~128 distinct values. Latents stay
   # float32 through the loop like the reference; the DiT casts as needed.
   key = jax.random.key(args.seed)
-  video = jax.random.normal(
+  video = _put_rep(jax.random.normal(
       key, (1, video_idx.shape[0] - n_ref, dit.CONFIG_FULL["in_channels"] * 4),
-      jnp.float32)
-  audio = jax.random.normal(
+      jnp.float32))
+  audio = _put_rep(jax.random.normal(
       jax.random.fold_in(key, 1),
       (1, audio_idx.shape[0], dit.CONFIG_FULL["audio_in_channels"]),
-      jnp.float32)
+      jnp.float32))
   if args.torch_noise:
     # The reference's own draws (`MiniMaxH3PrepareLatentsStep`): the video
     # as a latent tensor then patchified, the audio directly in rows, from
@@ -1025,8 +1040,8 @@ def main():
                   latent_w), generator=tgen, dtype=_torch.float32)
     _a = _randn2((audio_idx.shape[0], dit.CONFIG_FULL["audio_in_channels"]),
                  generator=tgen, dtype=_torch.float32)
-    video = jnp.asarray(_patchify2(_v, (1, 2, 2)).numpy())[None]
-    audio = jnp.asarray(_a.numpy())[None]
+    video = _put_rep(_patchify2(_v, (1, 2, 2)).numpy()[None], jnp.float32)
+    audio = _put_rep(_a.numpy()[None], jnp.float32)
     if video.shape[1] != video_idx.shape[0] - n_ref:
       raise ValueError(f"torch noise {video.shape} does not match {video_idx.shape[0] - n_ref} rows")
   pika_eps = None
@@ -1043,12 +1058,12 @@ def main():
     _ach = dit.CONFIG_FULL["audio_in_channels"]
 
     def _vrows(x):
-      return jnp.asarray(_patchify3(x.permute(0, 2, 1, 3, 4), (1, 2, 2))
-                         .reshape(1, -1, 4 * _vs[2]).numpy())
+      return _put_rep(_patchify3(x.permute(0, 2, 1, 3, 4), (1, 2, 2))
+                      .reshape(1, -1, 4 * _vs[2]).numpy(), jnp.float32)
 
     def _arows(x):
-      return jnp.asarray(x.view(1, _T, 2, _ach).permute(0, 2, 1, 3)
-                         .reshape(1, 2 * _T, _ach).numpy())
+      return _put_rep(x.view(1, _T, 2, _ach).permute(0, 2, 1, 3)
+                      .reshape(1, 2 * _T, _ach).numpy(), jnp.float32)
 
     _g = _torch.Generator().manual_seed(args.seed)
     video = _vrows(_torch.randn(_vs, generator=_g, dtype=_torch.float32))
@@ -1063,15 +1078,15 @@ def main():
       pika_eps.append((_ev, _ea))
   if n_ref:
     # ref2va: the reference's rows lead the video block, held at t = 0.999.
-    video = jnp.concatenate([jnp.asarray(cond_rows)[None], video], axis=1)
+    video = jnp.concatenate([_put_rep(np.asarray(cond_rows)[None], jnp.float32), video], axis=1)
   if args.init_latents:
     v = np.load(os.path.join(args.init_latents, "hidden_states.npy"))
     a = np.load(os.path.join(args.init_latents, "audio_hidden_states.npy"))
     if v.shape != video.shape or a.shape != audio.shape:
       raise ValueError(f"shape mismatch: video {v.shape} vs {video.shape}, "
                        f"audio {a.shape} vs {audio.shape}")
-    video = jnp.asarray(v, jnp.float32)
-    audio = jnp.asarray(a, jnp.float32)
+    video = _put_rep(v, jnp.float32)
+    audio = _put_rep(a, jnp.float32)
     print(f"  [init] initial latents from {args.init_latents}", flush=True)
 
   # Video and audio rows follow different schedules. The reference builds a
@@ -1088,17 +1103,19 @@ def main():
   # Row 0 of `timestep` is the video level, row 1 the audio one;
   # `adaln_indices = timestep_index * MODALITY_NUM + tag` picks the pair.
   # Only index and value must agree; `torch.unique` ordering is not needed.
-  row_step = jnp.zeros((seq,), jnp.int32).at[audio_idx].set(1)
+  row_step_np = np.zeros((seq,), np.int32)
+  row_step_np[audio_idx_np] = 1
   if n_ref:
     # The reference rows' own level, `max(t, 0.999)`, as a third entry.
     # Fixed at shape (3,) so every step uses one program.
-    row_step = row_step.at[video_idx[:n_ref]].set(2)
+    row_step_np[video_idx_np[:n_ref]] = 2
+  row_step = _put_rep(row_step_np, jnp.int32)
 
   def step_levels(i):
     lv = [timesteps[i], a_timesteps[i]]
     if n_ref:
       lv.append(max(float(timesteps[i]), r2v.NOISE_AUG))
-    return jnp.asarray(lv, jnp.float32)
+    return _put_rep(lv, jnp.float32)
 
   def pika_step(x, v, sigma, sigma_next, eps):
     """Re-noising step: x0 = x + sigma v, then fresh noise at sigma_next."""
@@ -1130,8 +1147,8 @@ def main():
   # modulation row per run instead of gathering per token. Off by default on
   # multiple chips: slicing short runs out of a sequence-sharded tensor and
   # scattering them back made the request 2.8x slower (658.1 vs 233.9 s).
-  _idx = (np.asarray(row_step) * dit.MODALITY_NUM
-          + np.asarray(token_tags)).astype(np.int64)
+  _idx = (row_step_np * dit.MODALITY_NUM
+          + token_tags_np).astype(np.int64)
   _edges = np.flatnonzero(_idx[1:] != _idx[:-1]) + 1
   _bounds = [0, *_edges.tolist(), int(_idx.shape[0])]
   segments = tuple((a, b, int(_idx[a])) for a, b in zip(_bounds, _bounds[1:]))
@@ -1191,7 +1208,7 @@ def main():
   cache = None
   if args.cache_threshold > 0:
     te = transformer.time_embedder
-    _w = [np.asarray(a, np.float64) for a in (
+    _w = [to_host_numpy(a).astype(np.float64) for a in (
         te.linear_1.weight[...], te.linear_1.bias[...],
         te.linear_2.weight[...], te.linear_2.bias[...])]
     _half = dit.CONFIG_FULL["freq_dim"] // 2
@@ -1232,28 +1249,35 @@ def main():
       tt = step_levels(i)
       # `H3_PROFILE_DIR=<dir>`: profile a single step (default step 8, after
       # sparsity and step skipping have kicked in).
-      if _prof and i == _prof_step:
+      if _prof and i == _prof_step and is_main_process():
         jax.profiler.start_trace(_prof)
       if os.environ.get("H3_DUMP_EVERY"):
-        _e = os.environ["H3_DUMP_EVERY"]
-        os.makedirs(_e, exist_ok=True)
-        np.save(os.path.join(_e, f"hs_{i:03d}.npy"),
-                np.asarray(video, np.float32))
+        _v_np = to_host_numpy(video).astype(np.float32)
+        if is_main_process():
+          _e = os.environ["H3_DUMP_EVERY"]
+          os.makedirs(_e, exist_ok=True)
+          np.save(os.path.join(_e, f"hs_{i:03d}.npy"), _v_np)
       if i == int(os.environ.get("H3_DUMP_STEP", "0")) and os.environ.get(
           "H3_DUMP_INPUTS"):
         _d = os.environ["H3_DUMP_INPUTS"]
-        os.makedirs(_d, exist_ok=True)
-        for _k, _v in (("hidden_states", video), ("audio_hidden_states", audio),
-                       ("encoder_hidden_states", prompt_embeds),
-                       ("timestep", tt), ("timestep_indices", row_step),
-                       ("token_tags", token_tags), ("position_ids", position_ids),
-                       ("video_indices", video_idx),
-                       ("audio_indices", audio_idx), ("text_indices", text_idx)):
-          np.save(os.path.join(_d, f"{_k}.npy"), np.asarray(_v, np.float32))
-        print(f"  [dump] saved 10 tensors to {_d}", flush=True)
+        _dumped = [
+            (_k, to_host_numpy(_v).astype(np.float32))
+            for _k, _v in (
+                ("hidden_states", video), ("audio_hidden_states", audio),
+                ("encoder_hidden_states", prompt_embeds),
+                ("timestep", tt), ("timestep_indices", row_step),
+                ("token_tags", token_tags), ("position_ids", position_ids),
+                ("video_indices", video_idx),
+                ("audio_indices", audio_idx), ("text_indices", text_idx))
+        ]
+        if is_main_process():
+          os.makedirs(_d, exist_ok=True)
+          for _k, _arr in _dumped:
+            np.save(os.path.join(_d, f"{_k}.npy"), _arr)
+          print(f"  [dump] saved 10 tensors to {_d}", flush=True)
       skip = False
       if cache is not None:
-        cur = indicator(np.asarray(tt))
+        cur = indicator(to_host_numpy(tt))
         if cache["last_mod"] is not None and cache["last_out"] is not None:
           cache["drift"] += float(np.abs(cur - cache["last_mod"]).mean()
                                   / (np.abs(cache["last_mod"]).mean() + 1e-9))
@@ -1281,7 +1305,7 @@ def main():
         audio = scheduler_step(audio, da, float(a_timesteps[i]),
                                float(a_sigmas[i]), float(a_sigmas[i + 1]))
       jax.block_until_ready(video)
-      if _prof and i == _prof_step:
+      if _prof and i == _prof_step and is_main_process():
         jax.profiler.stop_trace()
         print(f"  [profile] step {i} -> {_prof}", flush=True)
       print(f"  step {i + 1}/{len(timesteps)}"
@@ -1294,7 +1318,7 @@ def main():
       cache = None
     # Free the DiT before building the decoder: the jitted function and its
     # graphdef hold references too, so delete all of them and clear caches.
-    video = jax.device_get(video)
+    video = to_host_numpy(video)
     if os.environ.get("DT_KEEP_DIT") == "1":
       # Keep the DiT resident through decode (needed to serve multiple requests).
       live = sum(x.nbytes for x in jax.live_arrays()) / 2**30
@@ -1306,7 +1330,7 @@ def main():
       _release_host_memory()
       live = sum(x.nbytes for x in jax.live_arrays()) / 2**30
       print(f"  freed the transformer, {live:.1f} GiB still live", flush=True)
-    video = jnp.asarray(video)
+    video = _put_rep(video)
 
     # -- decode ----------------------------------------------------------
     # Decoder setup (weight read + compile) happens here, after the DiT is
@@ -1333,8 +1357,10 @@ def main():
               params[k] = reader.get_tensor(k)
             elif k.startswith("post_quant_conv."):
               leaf = getattr(post_q, k.split(".")[-1])
-              leaf.value = jnp.asarray(reader.get_tensor(k)).astype(
-                  leaf.value.dtype).reshape(leaf.value.shape)
+              leaf.value = _put_rep(
+                  np.asarray(reader.get_tensor(k),
+                             dtype=jnp.dtype(leaf.value.dtype)).reshape(
+                                 leaf.value.shape))
               pq_seen += 1
       if pq_seen != 2:
         raise ValueError(f"post_quant_conv should have 2 tensors, read {pq_seen}")
@@ -1344,8 +1370,10 @@ def main():
       # output. DT_DECODE_TILE_SHARD=0 uses tensor-parallel weights instead.
       tile_shard = os.environ.get(
           "DT_DECODE_TILE_SHARD", "1" if args.decode_tile_shard else "0") == "1"
-      filled, skipped = jvae.load_decoder(decoder, params,
-                                          mesh=None if tile_shard else mesh)
+      filled, skipped = jvae.load_decoder(
+          decoder, params, mesh=mesh,
+          spec_for=((lambda _n, _d: jax.sharding.PartitionSpec())
+                    if tile_shard else None))
       print(f"vae decoder: {filled} tensors, skipped {skipped}", flush=True)
 
     # Inverse of the patchify, matching the reference
@@ -1362,21 +1390,25 @@ def main():
 
     with open(os.path.join(snapshot, "vae", "config.json")) as f:
       vae_cfg = _json.load(f)
-    lat_mean = jnp.asarray(vae_cfg["latents_mean"], jnp.float32).reshape(
-        1, -1, 1, 1, 1)
-    lat_std = jnp.asarray(vae_cfg["latents_std"], jnp.float32).reshape(
-        1, -1, 1, 1, 1)
+    lat_mean = _put_rep(
+        np.asarray(vae_cfg["latents_mean"], np.float32).reshape(1, -1, 1, 1, 1),
+        jnp.float32)
+    lat_std = _put_rep(
+        np.asarray(vae_cfg["latents_std"], np.float32).reshape(1, -1, 1, 1, 1),
+        jnp.float32)
     latents = latents.astype(jnp.float32) * lat_std + lat_mean
     if args.dump_latents:
       # Saved before `--decode-npy` swaps the latent, so a run always records
       # its own. Same tensor the traced backend's `--dump-latents` saves (the
       # un-normalised input to `vae.decode`).
-      np.save(args.dump_latents, np.asarray(latents, np.float32))
-      print(f"  [latents] {tuple(latents.shape)} -> {args.dump_latents}",
-            flush=True)
+      _lat_np = to_host_numpy(latents).astype(np.float32)
+      if is_main_process():
+        np.save(args.dump_latents, _lat_np)
+        print(f"  [latents] {tuple(_lat_np.shape)} -> {args.dump_latents}",
+              flush=True)
     if args.decode_npy:
       # Debug aid: decode a fixed latent so only the decoder varies.
-      latents = jnp.asarray(np.load(args.decode_npy), jnp.float32)
+      latents = _put_rep(np.load(args.decode_npy), jnp.float32)
       print(f"  [decode-npy] latent from {args.decode_npy} "
             f"{tuple(latents.shape)}, replacing the denoised one", flush=True)
     # The decoder uses the same attention kernel as the DiT: without `sdpa`
@@ -1392,9 +1424,8 @@ def main():
       dec_graph, dec_state = nnx.split(decoder)
       pq_graph, pq_state = nnx.split(post_q)
       if tile_shard:
-        from jax.sharding import NamedSharding as _NS2, PartitionSpec as _PS2
-        dec_state = jax.device_put(dec_state, _NS2(mesh, _PS2()))
-        pq_state = jax.device_put(pq_state, _NS2(mesh, _PS2()))
+        dec_state = device_put_global(dec_state, NamedSharding(mesh, P()))
+        pq_state = device_put_global(pq_state, NamedSharding(mesh, P()))
 
       _dec_out_sharding = None if tile_shard else NamedSharding(mesh, P())
 
@@ -1480,12 +1511,13 @@ def main():
       if args.warmup:
         # Warm the decode program too (it is built after the denoise loop).
         warm = time.perf_counter()
-        # Scale auto cap by mesh size so each chip processes <= ~35 tiles/call.
-        _cap = (max(1, (DECODE_CHUNK_CAP * mesh.devices.size) // 8)
+        # Scale auto cap by TP axis size so each chip processes <= ~35 tiles/call.
+        _tp_sz = dit.tp_axis_size(mesh)
+        _cap = (max(1, (DECODE_CHUNK_CAP * _tp_sz) // 8)
                 if tile_shard else DECODE_CHUNK_CAP)
         _cb = decode_chunk_batch(latents.shape[2], int(os.environ.get(
             "DT_DECODE_CHUNK_BATCH",
-            args.decode_chunk_batch or (1 if mesh.devices.size == 1 else 0))),
+            args.decode_chunk_batch or (1 if _tp_sz == 1 else 0))),
             cap=_cap)
         _w_out = decode_tiled(
             dec_state,
@@ -1516,11 +1548,22 @@ def main():
           # The uint8 conversion is a program of its own (71 s to compile
           # at 768p): compile it here, outside `generate`, on input laid out
           # as the decoder leaves it (rows split across chips).
-          jax.block_until_ready(_frames_to_uint8(jax.device_put(
-              jnp.zeros((1, 3, args.num_frames, args.height, args.width),
-                        _w_out.dtype),
-              jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(
-                  None, None, None, "tp" if tile_shard else None)))))
+          _warm_sh = jax.sharding.NamedSharding(
+              mesh,
+              jax.sharding.PartitionSpec(
+                  None, None, None,
+                  dit.tp_axis_name(mesh) if tile_shard else None,
+              ),
+          )
+          _warm_z = jax.jit(
+              lambda: jnp.zeros(
+                  (1, 3, args.num_frames, args.height, args.width),
+                  _w_out.dtype,
+              ),
+              out_shardings=_warm_sh,
+          )()
+          jax.block_until_ready(_frames_to_uint8(_warm_z))
+          del _warm_z
         del _w_out
         print(f"  decode warmup {time.perf_counter() - warm:.1f}s", flush=True)
     if run == 0 and not args.no_audio:
@@ -1537,7 +1580,7 @@ def main():
     # Dispatched first so it queues with the video decode instead of after
     # it; `audio` is final once the last step has run.
     pending_audio = (None if args.no_audio else
-                     audio_dec.start(np.asarray(jax.device_get(audio))[0]))
+                     audio_dec.start(to_host_numpy(audio)[0]))
     # Follows `AutoencoderKLMiniMaxH3._decode`: the VAE encodes 17 pixel
     # frames per chunk and drops `token_drop = 3` trailing latents, so
     # consecutive decoded chunks overlap and are cross-faded, and each carries
@@ -1563,12 +1606,13 @@ def main():
     host_pieces = mesh.devices.size == 1 and _small_hbm
     # DT_DECODE_CHUNK_BATCH=K stacks K temporal chunks along the batch axis per
     # decode call. Chunks are independent (cross-fading happens afterwards).
-    # Scale auto cap by mesh size so each chip processes <= ~35 tiles/call.
-    _cap = (max(1, (DECODE_CHUNK_CAP * mesh.devices.size) // 8)
+    # Scale auto cap by TP axis size so each chip processes <= ~35 tiles/call.
+    _tp_sz = dit.tp_axis_size(mesh)
+    _cap = (max(1, (DECODE_CHUNK_CAP * _tp_sz) // 8)
             if tile_shard else DECODE_CHUNK_CAP)
     chunk_batch = decode_chunk_batch(frames_lat, int(os.environ.get(
         "DT_DECODE_CHUNK_BATCH",
-        args.decode_chunk_batch or (1 if mesh.devices.size == 1 else 0))),
+        args.decode_chunk_batch or (1 if _tp_sz == 1 else 0))),
         cap=_cap)
     print(f"  decode: {num_chunks} chunks, {chunk_batch} per call", flush=True)
 
@@ -1689,20 +1733,21 @@ def main():
     else:
       # uint8 on TPU, matching the torch pipeline's output (4x smaller PCIe transfer).
       _shape = (frames.shape[2], frames.shape[3], frames.shape[4], frames.shape[1])
-      frames = np.asarray(_frames_to_uint8(frames)).reshape(_shape)
+      frames = to_host_numpy(_frames_to_uint8(frames)).reshape(_shape)
       mesh_ctx.__exit__(None, None, None)
 
-    os.makedirs(args.out, exist_ok=True)
     path = os.path.join(args.out, f"{args.tag}_frames.npy")
     # `generate:` is the per-request time. One-off decoder setup is
     # subtracted and printed separately.
     wall = time.perf_counter() - began_request
     request = wall - decoder_setup
-    np.save(path, frames)
-    if wave is not None:
-      # Stereo float32 `(2, samples)` at `audio_dec.sampling_rate`;
-      # scripts/frames_to_mp4.py muxes it when it sits next to the frames.
-      np.save(os.path.join(args.out, f"{args.tag}_audio.npy"), wave)
+    if is_main_process():
+      os.makedirs(args.out, exist_ok=True)
+      np.save(path, frames)
+      if wave is not None:
+        # Stereo float32 `(2, samples)` at `audio_dec.sampling_rate`;
+        # scripts/frames_to_mp4.py muxes it when it sits next to the frames.
+        np.save(os.path.join(args.out, f"{args.tag}_audio.npy"), wave)
     print(f"generate: {request:.1f}s" + (f"  [run {run}]" if args.runs > 1 else ""),
           flush=True)
     if args.reference:
@@ -1720,7 +1765,9 @@ def main():
           flush=True)
     print(f"  (wall {wall:.1f}s, of which one-off decoder setup {decoder_setup:.1f}s "
           f"is excluded from generate)", flush=True)
-    print(f"wrote {path}  {tuple(frames.shape)}", flush=True)
+    if is_main_process():
+      print(f"wrote {path}  {tuple(frames.shape)}", flush=True)
+  sync_global_devices("h3_jax_done")
 
 
 if __name__ == "__main__":

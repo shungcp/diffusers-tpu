@@ -38,23 +38,26 @@ def to_jax(tensor: torch.Tensor) -> jax.Array:
 
 
 def to_torch(array: jax.Array) -> torch.Tensor:
+  from ...distributed import to_host_numpy
+
   if array.dtype == jnp.bfloat16:
     # Move the raw 16-bit words: half the bytes of a float32 round trip.
-    bits = np.asarray(jax.lax.bitcast_convert_type(array, jnp.uint16))
+    bits = to_host_numpy(jax.lax.bitcast_convert_type(array, jnp.uint16))
     return torch.from_numpy(bits).view(torch.bfloat16)
-  return torch.from_numpy(np.asarray(array))
+  return torch.from_numpy(to_host_numpy(array))
 
 
 class Placement:
   """The one chip, its HBM and its pinned host memory."""
 
   def __init__(self):
-    devices = jax.devices()
+    devices = jax.local_devices()
     if len(devices) != 1:
       print(f"warning: {len(devices)} chips visible; set TPU_VISIBLE_CHIPS")
     self.device = devices[0]
     self.mesh = jax.make_mesh(
-        (1,), ("tp",), axis_types=(jax.sharding.AxisType.Auto,)
+        (1,), ("tp",), axis_types=(jax.sharding.AxisType.Auto,),
+        devices=[self.device],
     )
     self.hbm = jax.sharding.SingleDeviceSharding(
         self.device, memory_kind="device"

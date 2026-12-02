@@ -223,7 +223,7 @@ def text_positions(snapshot, ids, grid_thw, mm_token_type_ids):
   return position_ids[:, 0].numpy()          # (3, seq)
 
 
-def text_inputs(p, positions, cfg_text, dtype):
+def text_inputs(p, positions, cfg_text, dtype, mesh=None):
   """Host side of `encode_text_with_vision`: arrays that depend only on shapes and tokens."""
   import jax.numpy as jnp
   from ..qwen3_vl import jax_text as qwen_text
@@ -236,14 +236,24 @@ def text_inputs(p, positions, cfg_text, dtype):
       rope_theta=cfg_text["rope_theta"],
       mrope_section=cfg_text["mrope_section"])
   vpos = np.flatnonzero(p["ids"] == int(p["image_pad_id"]))
+
+  def _put(arr, dt=None):
+    if mesh is not None:
+      from jax.sharding import NamedSharding, PartitionSpec as P
+      from ...distributed import make_global_array
+
+      np_arr = np.asarray(arr, dtype=jnp.dtype(dt)) if dt is not None else np.asarray(arr)
+      return make_global_array(np_arr, NamedSharding(mesh, P()))
+    return jnp.asarray(arr, dt) if dt is not None else jnp.asarray(arr)
+
   return dict(
-      pixels=jnp.asarray(p["pixel_values"], dtype),
-      interp_indices=jnp.asarray(vmeta["interp_indices"]),
-      interp_weights=jnp.asarray(vmeta["interp_weights"]),
-      vcos=jnp.asarray(vcos, dtype), vsin=jnp.asarray(vsin, dtype),
-      ids=jnp.asarray(p["ids"])[None],
-      cos=jnp.asarray(cos, dtype), sin=jnp.asarray(sin, dtype),
-      visual_positions=jnp.asarray(vpos))
+      pixels=_put(p["pixel_values"], dtype),
+      interp_indices=_put(vmeta["interp_indices"]),
+      interp_weights=_put(vmeta["interp_weights"]),
+      vcos=_put(vcos, dtype), vsin=_put(vsin, dtype),
+      ids=_put(np.asarray(p["ids"])[None]),
+      cos=_put(cos, dtype), sin=_put(sin, dtype),
+      visual_positions=_put(vpos))
 
 
 def text_forward(encoder, vision_model, x, stop_at_layer):
@@ -271,10 +281,15 @@ def text_forward(encoder, vision_model, x, stop_at_layer):
 
 
 def encode_text_with_vision(encoder, vision_model, p, positions, cfg_text,
-                            dtype, stop_at_layer, jit=False):
+                            dtype, stop_at_layer, jit=False, mesh=None):
   """`text_inputs` + `text_forward`. `jit=True` compiles it as one program:
   op-by-op execution takes 72 s on 8 chips vs 38.8 s for the torch_tpu text tower."""
-  x = text_inputs(p, positions, cfg_text, dtype)
+  if mesh is None:
+    from jax.sharding import NamedSharding
+    sh = getattr(encoder.embed_tokens[...], "sharding", None)
+    if isinstance(sh, NamedSharding):
+      mesh = sh.mesh
+  x = text_inputs(p, positions, cfg_text, dtype, mesh=mesh)
   if not jit:
     return text_forward(encoder, vision_model, x, stop_at_layer)
   # Split once and call a plain `jax.jit` on the states: `nnx.jit` walks both
@@ -335,7 +350,15 @@ def encode_condition(encode_one, image, latents_mean, latents_std, batch=0,
   mean = np.asarray(PIXEL_MEAN, np.float32).reshape(1, 3, 1, 1, 1)
   std = np.asarray(PIXEL_STD, np.float32).reshape(1, 3, 1, 1, 1)
   px = (px - mean) / std
-  x = jnp.asarray(px, dtype or jnp.float32)
+  target_dt = dtype or jnp.float32
+  if mesh is not None:
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from ...distributed import make_global_array
+
+    x = make_global_array(
+        np.asarray(px, dtype=jnp.dtype(target_dt)), NamedSharding(mesh, P()))
+  else:
+    x = jnp.asarray(px, target_dt)
   if weights is not None:
     # Compile the whole tiled encode (tiling, vmap, blending) as one program;
     # op-by-op dispatch takes 2.4 s, dominated by small ops. Weights are
@@ -371,14 +394,21 @@ def precompile_condition(encode_one, image_hw, weights_avals, batch=0, mesh=None
   so it can overlap other work; the later `encode_condition` call then
   finds it in the persistent compilation cache."""
   import jax
-  x = jax.ShapeDtypeStruct((1, 3, 1) + tuple(image_hw), np.float32)
+  if mesh is not None:
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    x = jax.ShapeDtypeStruct((1, 3, 1) + tuple(image_hw), np.float32,
+                             sharding=NamedSharding(mesh, P()))
+  else:
+    x = jax.ShapeDtypeStruct((1, 3, 1) + tuple(image_hw), np.float32)
   _enc_jit().lower(weights_avals, x, encode_one, batch, mesh).compile()
 
 
 def _finish_condition(moments, latents_mean, latents_std):
   import torch
   from diffusers.utils.torch_utils import randn_tensor
-  moments = np.asarray(moments, np.float32)
+  from ...distributed import to_host_numpy
+
+  moments = to_host_numpy(moments).astype(np.float32, copy=False)
   mu, logvar = np.split(moments, 2, axis=1)
   logvar = np.clip(logvar, -30.0, 20.0)
   sd = np.exp(0.5 * logvar)

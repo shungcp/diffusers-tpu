@@ -958,8 +958,8 @@ def main(argv: list[str] | None = None) -> None:
       say(f"[torchtpu_ltx2] Saved denoised latents to {out_p}")
 
   if world > 1:
-    dist.barrier()
-    dist.destroy_process_group()
+    from . import tt_common
+    tt_common.finalize_tpu_dist()
 
 
 if __name__ == "__main__":

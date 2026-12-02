@@ -369,6 +369,7 @@ def load_text_model(model, text_encoder_dir, mesh=None, spec_fn=None):
   from flax import nnx
   from safetensors import safe_open
   from jax.sharding import NamedSharding
+  from ...distributed import make_global_array
 
   shards = sorted(glob.glob(os.path.join(text_encoder_dir, "*.safetensors")))
   if not shards:
@@ -390,7 +391,7 @@ def load_text_model(model, text_encoder_dir, mesh=None, spec_fn=None):
           raise ValueError(
               f"{key}: checkpoint {value.shape} vs model {param[...].shape}")
         if mesh is not None and spec_fn is not None:
-          value = jax.device_put(
+          value = make_global_array(
               value, NamedSharding(mesh, spec_fn(name.split("."), value.ndim)))
         param[...] = value
         loaded += 1

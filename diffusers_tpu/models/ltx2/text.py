@@ -84,8 +84,8 @@ class TextEncoder:
       env.default_device_or_sharding = NamedSharding(mesh, P())
       _move_module(self.core, env)
       self.core = torchax.compile(self.core)
-      every = tuple(mesh.axis_names)  # split over all chips: 24 GB in bf16
-      rules = {k: tuple(every if a == "tp" else a for a in v) for k, v in TP_RULES.items()}
+      tp_axis = "sp" if (mesh.size > 8 and "sp" in mesh.shape and mesh.shape["sp"] >= 4) else tuple(mesh.axis_names)
+      rules = {k: tuple(tp_axis if a == "tp" else a for a in v) for k, v in TP_RULES.items()}
       self.core.params = _shard(self.core.params, rules, mesh)
       self.core.buffers = _shard(self.core.buffers, {}, mesh)
       torchax.disable_globally()
@@ -118,10 +118,14 @@ class TextEncoder:
         out = self.core(*args).float().numpy()
       else:
         import torchax
+        from jax.sharding import NamedSharding
+        from jax.sharding import PartitionSpec as P
+        from diffusers_tpu.distributed import make_global_array
 
         torchax.enable_globally()
         try:
-          h = self.core(*[self.env.to_xla(a) for a in args])
+          rep = NamedSharding(self.mesh, P())
+          h = self.core(*[self.env.j2t_iso(make_global_array(a, rep)) for a in args])
           out = self.env.t2j_iso(h)  # stays on the chips
         finally:
           torchax.disable_globally()

@@ -137,7 +137,8 @@ def _splash_attention(q, k, v):
                          block_kv_compute=SPLASH_BKV, use_fixed_m=SPLASH_FIXED_M,
                          kv_len=kv_len, qk_fp8=SPLASH_QK_FP8)
 
-  spec = P(None, ATTN_MESH.axis_names[0], None, None)
+  axis = "tensor" if "tensor" in ATTN_MESH.axis_names else ATTN_MESH.axis_names[-1]
+  spec = P(None, axis, None, None)
   with jax.default_matmul_precision("default"):
     out = shard_map(local, mesh=ATTN_MESH, in_specs=(spec, spec, spec),
                     out_specs=spec, check_rep=False)(qh, kh, vh)
@@ -145,8 +146,10 @@ def _splash_attention(q, k, v):
 
 
 def _use_splash(q):
-  return (ATTN_MESH is not None and q.shape[1] % 128 == 0
-          and q.shape[2] % ATTN_MESH.size == 0)
+  if ATTN_MESH is None:
+    return False
+  axis = "tensor" if "tensor" in ATTN_MESH.axis_names else ATTN_MESH.axis_names[-1]
+  return q.shape[1] % 128 == 0 and q.shape[2] % ATTN_MESH.shape[axis] == 0
 
 
 def _build_modules():
@@ -697,20 +700,30 @@ def build_metadata(img_mask, img_shapes, encoder_hidden_states_mask=None,
   return meta
 
 
-def to_device(meta):
+def to_device(meta, mesh=None):
   """`build_metadata`'s numpy output as jax arrays.
 
   Pass the result to the module as a *closure* rather than as a traced
   argument: the segment boundaries are Python ints and have to stay static,
   since they index the sequence.
   """
+  import jax
   import jax.numpy as jnp
+
+  target_mesh = mesh if mesh is not None else (ATTN_MESH if jax.process_count() > 1 else None)
+  rep = None
+  if target_mesh is not None:
+    from jax.sharding import NamedSharding, PartitionSpec
+    from ...distributed import make_global_array
+    rep = NamedSharding(target_mesh, PartitionSpec())
 
   def convert(value):
     if isinstance(value, int) or value is None:
       return value
     if isinstance(value, tuple):  # segments
       return tuple((bounds, convert(mask)) for bounds, mask in value)
+    if rep is not None:
+      return make_global_array(value, rep)
     return jnp.asarray(value)
 
   return {key: convert(value) for key, value in meta.items()}
@@ -1021,11 +1034,12 @@ def shard_model(model, mesh):
   import jax
   from flax import nnx
   from jax.sharding import NamedSharding
+  from ...distributed import make_global_array
 
   def rule(path, leaf):
     keys = [str(getattr(k, "key", k)) for k in path]
-    return jax.device_put(leaf,
-                          NamedSharding(mesh, param_spec(keys, leaf.ndim)))
+    return make_global_array(leaf,
+                             NamedSharding(mesh, param_spec(keys, leaf.ndim)))
 
   state = nnx.state(model, nnx.Param)
   nnx.update(model, jax.tree.map_with_path(rule, state))
@@ -1070,6 +1084,7 @@ def load_transformer(model, model_dir, mesh=None):
   import jax
   from safetensors import safe_open
   from jax.sharding import NamedSharding
+  from ...distributed import make_global_array
 
   shards = sorted(glob.glob(os.path.join(model_dir, "*.safetensors")))
   if not shards:
@@ -1089,7 +1104,7 @@ def load_transformer(model, model_dir, mesh=None):
           raise ValueError(
               f"{key}: checkpoint {value.shape} vs model {param[...].shape}")
         if mesh is not None:
-          value = jax.device_put(
+          value = make_global_array(
               value, NamedSharding(mesh, param_spec(keys, value.ndim)))
         param[...] = value
         loaded += 1
@@ -1111,6 +1126,7 @@ def quantize_fp8_blocks(model, mesh=None):
   import jax.numpy as jnp
   from flax import nnx
   from jax.sharding import NamedSharding, PartitionSpec as P
+  from ...distributed import make_global_array
 
   def _quant_linear(lin, name):
     w = lin.weight[...]
@@ -1126,8 +1142,8 @@ def quantize_fp8_blocks(model, mesh=None):
         w_spec, s_spec = P("tensor", None), P()
       else:
         w_spec, s_spec = P(), P()
-      qw_t = jax.device_put(qw_t, NamedSharding(mesh, w_spec))
-      scale = jax.device_put(scale, NamedSharding(mesh, s_spec))
+      qw_t = make_global_array(qw_t, NamedSharding(mesh, w_spec))
+      scale = make_global_array(scale, NamedSharding(mesh, s_spec))
     lin.weight_q_t = nnx.data(nnx.Param(qw_t))
     lin.weight_scale = nnx.data(nnx.Param(scale))
     del lin.weight

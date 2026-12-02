@@ -13,6 +13,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from diffusers_tpu.distributed import make_global_array
 from diffusers_tpu.models.ltx2 import jax_dit as jd
 
 
@@ -55,7 +56,7 @@ def place(params, mesh, axis):
     return out
 
   sp = {s: specs(params[s]) for s in params}
-  return jax.tree.map(lambda v, s: jax.device_put(v, NamedSharding(mesh, s)), params, sp)
+  return jax.tree.map(lambda v, s: make_global_array(v, NamedSharding(mesh, s)), params, sp)
 
 
 def rope_1d(length, dim, heads, base_seq_len=4096, theta=10000.0):

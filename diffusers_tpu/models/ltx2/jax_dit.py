@@ -28,6 +28,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from diffusers_tpu.distributed import make_global_array
+
 STREAMS = ("video", "audio")
 
 
@@ -97,7 +99,7 @@ def quantize_fp8(params, mesh=None, specs=None):
     from jax.sharding import PartitionSpec as P
 
     rep = NamedSharding(mesh, P())
-    out = {k: jax.device_put(v, NamedSharding(mesh, specs[k])) for k, v in params.items() if k != "blocks"}
+    out = {k: make_global_array(v, NamedSharding(mesh, specs[k])) for k, v in params.items() if k != "blocks"}
     blocks = []
     for i, blk in enumerate(params["blocks"]):
       nb = {}
@@ -105,11 +107,11 @@ def quantize_fp8(params, mesh=None, specs=None):
       for k, v in blk.items():
         if v.ndim == 2 and k.endswith(".weight") and min(v.shape) >= 512:
           # Quantize on-device (replicated temporarily for one matrix: <= 128 MB) then shard.
-          qw, sc = _quantize_w_fp8_tpu(jax.device_put(v, jax.devices()[0]))
-          nb[k] = jax.device_put(qw, NamedSharding(mesh, bs[k]))
-          nb[k[:-len(".weight")] + ".scale"] = jax.device_put(sc, rep)
+          qw, sc = _quantize_w_fp8_tpu(jax.device_put(v, jax.local_devices()[0]))
+          nb[k] = make_global_array(qw, NamedSharding(mesh, bs[k]))
+          nb[k[:-len(".weight")] + ".scale"] = make_global_array(sc, rep)
         else:
-          nb[k] = jax.device_put(v, NamedSharding(mesh, bs[k]))
+          nb[k] = make_global_array(v, NamedSharding(mesh, bs[k]))
       blocks.append(nb)
     out["blocks"] = blocks
     return out
@@ -454,7 +456,7 @@ def place(params, mesh, axis="tp", fsdp=None):
   from jax.sharding import NamedSharding
 
   specs = param_specs(params, axis, fsdp)
-  return jax.tree.map(lambda v, s: jax.device_put(v, NamedSharding(mesh, s)), params, specs)
+  return jax.tree.map(lambda v, s: make_global_array(v, NamedSharding(mesh, s)), params, specs)
 
 
 def make_attention(mesh, axis="tp", seq=None):

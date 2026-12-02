@@ -16,6 +16,8 @@ import jax
 import jax.numpy as jnp
 import torch
 
+from diffusers_tpu.distributed import make_global_array
+
 from . import jax_sp
 from .torch_dit import (
     LTX2TpuHooks,
@@ -78,14 +80,14 @@ def load_and_place_torchax_dit(
     else:
       arr = jnp.asarray(arr_cpu.numpy())
     if fp8 and _should_fp8_param(name, arr):
-      w_dev = jax.device_put(arr, NamedSharding(mesh, P()))
+      w_dev = make_global_array(arr, NamedSharding(mesh, P()))
       qw, sc = _quantize_w_fp8_jit(w_dev)
       del w_dev
-      params[name] = jax.device_put(qw, NamedSharding(mesh, _spec(name, qw.shape)))
+      params[name] = make_global_array(qw, NamedSharding(mesh, _spec(name, qw.shape)))
       sc_key = name[:-len(".weight")] + ".scale"
-      params[sc_key] = jax.device_put(sc, NamedSharding(mesh, P()))
+      params[sc_key] = make_global_array(sc, NamedSharding(mesh, P()))
     else:
-      params[name] = jax.device_put(arr, NamedSharding(mesh, _spec(name, arr.shape)))
+      params[name] = make_global_array(arr, NamedSharding(mesh, _spec(name, arr.shape)))
 
   # Release CPU weights from nn.Module shell (keeps structure only for functional tracing).
   for mod in model.modules():

@@ -36,8 +36,15 @@ from jax.sharding import PartitionSpec as P
 import numpy as np
 import torch
 
+from ...distributed import device_put_global, make_global_array, to_host_numpy
+
 REPO = "MiniMaxAI/MiniMax-H3"
 VAE_SPATIAL, VAE_TEMPORAL = 16, 4
+
+
+def _tp_axis_size(mesh: jax.sharding.Mesh) -> tuple[str, int]:
+  ax = "tp" if "tp" in mesh.axis_names else mesh.axis_names[-1]
+  return ax, int(dict(mesh.shape)[ax])
 
 
 def _to_jax(tensor: torch.Tensor) -> jax.Array:
@@ -49,6 +56,19 @@ def _to_jax(tensor: torch.Tensor) -> jax.Array:
   if t.is_floating_point():
     return jnp.asarray(t.float().numpy())
   return jnp.asarray(t.numpy())
+
+
+def _to_np_dtype(tensor: torch.Tensor, target_dtype) -> np.ndarray:
+  t = tensor.detach().cpu().contiguous()
+  if target_dtype == jnp.bfloat16:
+    if t.dtype == torch.bfloat16:
+      return t.view(torch.uint16).numpy().view(jnp.bfloat16)
+    return t.float().numpy().astype(jnp.bfloat16)
+  if target_dtype == jnp.float32:
+    return t.float().numpy()
+  if target_dtype == jnp.float16:
+    return t.half().numpy()
+  return t.numpy()
 
 
 _JAX_DTYPE = {
@@ -187,11 +207,12 @@ class FastVideoVAEDecoder:
     self._pixel_mean = tuple(float(x) for x in pixel_mean)
     self._pixel_std = tuple(float(x) for x in pixel_std)
     self._inner = torch.nn.Sequential(vae.post_quant_conv, vae.decoder).eval()
-    self._tp_sharding = NamedSharding(mesh, P("tp"))
+    self._tp_ax, _ = _tp_axis_size(mesh)
+    self._tp_sharding = NamedSharding(mesh, P(self._tp_ax))
     self._rep_sharding = NamedSharding(mesh, P())
     self._params = {
-        name: jax.device_put(
-            _to_jax_dtype(
+        name: make_global_array(
+            _to_np_dtype(
                 tensor,
                 jnp.float32 if ("rope" in name or "norm" in name) else self._compute_dtype,
             ),
@@ -320,7 +341,7 @@ class FastVideoVAEDecoder:
           )
     stacked_in = np.stack(all_input_tiles, axis=0)
     total_tiles = stacked_in.shape[0]
-    shards = self._mesh.devices.size
+    _, shards = _tp_axis_size(self._mesh)
     batch_tiles = self._clips_per_batch * tiles_per_clip
 
     out_batches = []
@@ -332,7 +353,7 @@ class FastVideoVAEDecoder:
         pad = (-actual) % shards
         if pad:
           b_slice = np.concatenate([b_slice, np.repeat(b_slice[-1:], pad, axis=0)], axis=0)
-        b_dev = jax.device_put(b_slice, self._tp_sharding)
+        b_dev = make_global_array(b_slice, self._tp_sharding)
         decode_fn = self._get_decode_fn(tuple(b_slice.shape))
         b_out = decode_fn(self._params, b_dev)
         if pad:
@@ -357,7 +378,7 @@ class FastVideoVAEDecoder:
       u8_tpu = stitch_fn(all_out_tiles)
 
     t_trans0 = time.perf_counter()
-    u8_np = np.asarray(jax.device_get(u8_tpu))
+    u8_np = to_host_numpy(u8_tpu)
     t_trans1 = time.perf_counter()
     self.transfer += t_trans1 - t_trans0
     self.compute += (t_trans0 - t0)
@@ -421,7 +442,7 @@ class BatchedTileDecoder:
     self._inner = torch.nn.Sequential(vae.post_quant_conv, vae.decoder).eval()
     self._cache: dict = {}
     self._params = {
-        name: jax.device_put(_to_jax(tensor), NamedSharding(mesh, P()))
+        name: make_global_array(tensor, NamedSharding(mesh, P()))
         for name, tensor in list(self._inner.named_parameters())
         + list(self._inner.named_buffers())
     }
@@ -509,7 +530,7 @@ class BatchedTileDecoder:
     cuts, rows_n, cols_n, y_overlaps, x_overlaps = self._tile_geometry(
         latent_shape
     )
-    shards = self._mesh.devices.size
+    _, shards = _tp_axis_size(self._mesh)
 
     def call(params, latents):
       # `latents` is (clips, C, T, H, W) -- the group, stacked.
@@ -636,7 +657,10 @@ class BatchedTileDecoder:
       if self.upload_whole_clip:
         # One upload for the clip, then slice on the chip.
         tiles = self._tiles_of(
-            _to_jax_dtype(piece, _JAX_DTYPE[asked.dtype])
+            make_global_array(
+                _to_np_dtype(piece, _JAX_DTYPE[asked.dtype]),
+                NamedSharding(self._mesh, P()),
+            )
         )
       else:
         tiles = self._tiles_of(piece.to(asked.dtype))
@@ -658,7 +682,7 @@ class BatchedTileDecoder:
       piece = self._slice_for(index + offset)
       if piece is None:
         break
-      pieces.append(_to_jax_dtype(piece, _JAX_DTYPE[asked.dtype]))
+      pieces.append(_to_np_dtype(piece, _JAX_DTYPE[asked.dtype]))
       group.append(index + offset)
     if not pieces or any(p.shape != pieces[0].shape for p in pieces):
       # A short tail clip has its own geometry; fall back for it.
@@ -666,10 +690,13 @@ class BatchedTileDecoder:
       return False
     begin = time.perf_counter()
     fn = self._fused_program(pieces[0].shape[1:], len(pieces))
+    cat_in = make_global_array(
+        np.concatenate(pieces, axis=0), NamedSharding(self._mesh, P())
+    )
     with jax.set_mesh(self._mesh):
-      stitched = fn(self._params, jnp.concatenate(pieces))
+      stitched = fn(self._params, cat_in)
     # One transfer for the group, not one per clip.
-    brought = np.asarray(jax.device_get(stitched))
+    brought = to_host_numpy(stitched)
     self.stitch += time.perf_counter() - begin
     for slot, clip in enumerate(group):
       self._ready[clip] = torch.from_numpy(
@@ -722,27 +749,30 @@ class BatchedTileDecoder:
           tuple(tuple(t.shape for t in row) for row in rows),
           tuple(y_overlaps),
           tuple(x_overlaps),
+          bool(self.to_uint8),
       )
       fn = self._stitch_cache.get(key)
       if fn is None:
-        fn = jax.jit(
-            functools.partial(
-                self._stitch_jax,
-                y_overlaps=tuple(y_overlaps),
-                x_overlaps=tuple(x_overlaps),
-            )
-        )
+        _to_u8 = self.to_uint8
+        _pm = self._pixel_mean
+        _ps = self._pixel_std
+        _yo = tuple(y_overlaps)
+        _xo = tuple(x_overlaps)
+
+        def _stitch_and_cast(rows_):
+          out_ = self._stitch_jax(rows_, y_overlaps=_yo, x_overlaps=_xo)
+          if _to_u8:
+            mean = jnp.asarray(_pm, jnp.float32).reshape(1, -1, 1, 1, 1)
+            std = jnp.asarray(_ps, jnp.float32).reshape(1, -1, 1, 1, 1)
+            scaled = jnp.clip(out_.astype(jnp.float32) * std + mean, 0.0, 1.0)
+            out_ = jnp.round(scaled * 255.0).astype(jnp.uint8)
+          return out_
+
+        fn = jax.jit(_stitch_and_cast)
         self._stitch_cache[key] = fn
       with jax.set_mesh(self._mesh):
         stitched = fn(rows)
-        if self.to_uint8:
-          # Denormalise and cast on device, as the pipeline would on the
-          # host, so uint8 rather than float32 crosses back.
-          mean = jnp.asarray(self._pixel_mean, jnp.float32).reshape(1, -1, 1, 1, 1)
-          std = jnp.asarray(self._pixel_std, jnp.float32).reshape(1, -1, 1, 1, 1)
-          scaled = jnp.clip(stitched.astype(jnp.float32) * std + mean, 0.0, 1.0)
-          stitched = jnp.round(scaled * 255.0).astype(jnp.uint8)
-      brought = np.asarray(jax.device_get(stitched))
+      brought = to_host_numpy(stitched)
       out = torch.from_numpy(
           brought if brought.dtype == np.uint8 else brought.astype("float32")
       )
@@ -758,7 +788,8 @@ class BatchedTileDecoder:
     for index, tile in enumerate(tiles):
       groups.setdefault(tuple(tile.shape), []).append(index)
 
-    shards = self._mesh.devices.size
+    tp_ax, shards = _tp_axis_size(self._mesh)
+    tp_sharding = NamedSharding(self._mesh, P(tp_ax))
     max_batch = (
         int(os.environ.get("DT_VAE_1CHIP_TILE_BATCH", "4"))
         if shards == 1
@@ -774,10 +805,11 @@ class BatchedTileDecoder:
         pad = (step - len(sub)) if len(members) > step else ((-len(sub)) % shards)
         # Each tile is already `(1, C, T, H, W)`; concatenating on that
         # axis makes the batch the decoder reads.
-        stack = jnp.concatenate(
-            [_to_jax(tiles[i]) for i in sub]
-            + [_to_jax(tiles[sub[-1]])] * pad
-        )
+        picked = [tiles[i] for i in sub] + [tiles[sub[-1]]] * pad
+        if isinstance(picked[0], jax.Array):
+          stack = make_global_array(jnp.concatenate(picked), tp_sharding)
+        else:
+          stack = make_global_array(torch.cat(picked, dim=0), tp_sharding)
         self.batches[shape] = self.batches.get(shape, 0) + 1
         # No `block_until_ready` here: it would serialise transfer and
         # compute that the runtime otherwise overlaps (~3x slower).
@@ -789,7 +821,7 @@ class BatchedTileDecoder:
           for slot, index in enumerate(sub):
             out[index] = result[slot : slot + 1]
           continue
-        result = jax.device_get(result)
+        result = to_host_numpy(result)
         for slot, index in enumerate(sub):
           out[index] = torch.from_numpy(
               result[slot : slot + 1].astype("float32")
@@ -854,7 +886,7 @@ class CompiledAudioDecoder(torch.nn.Module):
     self._env = torchax.default_env()
     self._cache: dict = {}
     self._params = {
-        name: jax.device_put(_to_jax(tensor), NamedSharding(mesh, P()))
+        name: make_global_array(tensor, NamedSharding(mesh, P()))
         for name, tensor in list(self._inner.named_parameters())
         + list(self._inner.named_buffers())
     }
@@ -875,8 +907,9 @@ class CompiledAudioDecoder(torch.nn.Module):
       fn = jax.jit(call)
       self._cache[key] = fn
     with jax.set_mesh(self._mesh):
-      out = fn(self._params, _to_jax(latents))
-    return torch.from_numpy(jax.device_get(out).astype("float32")).to(
+      out = fn(self._params,
+               make_global_array(latents, NamedSharding(self._mesh, P())))
+    return torch.from_numpy(to_host_numpy(out).astype("float32")).to(
         latents.dtype
     )
 
@@ -892,10 +925,10 @@ def main() -> None:
 
   from vae_decode import CompiledTileDecoder
 
-  mesh = jax.make_mesh(
-      (len(jax.devices()),), ("tp",), axis_types=(jax.sharding.AxisType.Auto,)
-  )
-  print(f"{jax.devices()[0].device_kind} x {len(jax.devices())}")
+  from .jax_dit import make_h3_mesh
+
+  mesh = make_h3_mesh()
+  print(f"{jax.local_devices()[0].device_kind} x {len(jax.devices())}")
 
   torch.manual_seed(0)
   latents = None
@@ -975,13 +1008,15 @@ class BatchedTileEncoder:
     tensors = (list(self._inner.named_parameters())
                + list(self._inner.named_buffers()))
     if on_demand:
-      self._host = {name: np.asarray(jax.device_get(_to_jax(tensor)))
-                    for name, tensor in tensors}
+      self._host = {
+          name: _to_np_dtype(tensor, _JAX_DTYPE.get(tensor.dtype, tensor.dtype))
+          for name, tensor in tensors
+      }
       self._params = None
     else:
       self._host = None
       self._params = {
-          name: jax.device_put(_to_jax(tensor), NamedSharding(mesh, P()))
+          name: make_global_array(tensor, NamedSharding(mesh, P()))
           for name, tensor in tensors
       }
     self.calls = 0
@@ -998,10 +1033,11 @@ class BatchedTileEncoder:
           )
         return self._env.t2j_iso(out)
 
+      tp_ax, _ = _tp_axis_size(self._mesh)
       fn = jax.jit(
           call,
-          in_shardings=(None, NamedSharding(self._mesh, P("tp"))),
-          out_shardings=NamedSharding(self._mesh, P("tp")),
+          in_shardings=(None, NamedSharding(self._mesh, P(tp_ax))),
+          out_shardings=NamedSharding(self._mesh, P(tp_ax)),
       )
       self._cache[shape] = fn
     return fn
@@ -1009,7 +1045,7 @@ class BatchedTileEncoder:
   def __call__(self, x: torch.Tensor) -> torch.Tensor:
     if self._host is None:
       return self._encode(x)
-    self._params = jax.device_put(self._host, NamedSharding(self._mesh, P()))
+    self._params = device_put_global(self._host, NamedSharding(self._mesh, P()))
     try:
       return self._encode(x)
     finally:
@@ -1054,7 +1090,8 @@ class BatchedTileEncoder:
     groups: dict[tuple, list[int]] = {}
     for index, tile in enumerate(tiles):
       groups.setdefault(tuple(tile.shape), []).append(index)
-    shards = self._mesh.devices.size
+    tp_ax, shards = _tp_axis_size(self._mesh)
+    tp_sharding = NamedSharding(self._mesh, P(tp_ax))
     max_batch = (
         int(os.environ.get("DT_VAE_1CHIP_TILE_BATCH", "4"))
         if shards == 1
@@ -1066,13 +1103,11 @@ class BatchedTileEncoder:
       for start in range(0, len(members), step):
         sub = members[start : start + step]
         pad = (step - len(sub)) if len(members) > step else ((-len(sub)) % shards)
-        stack = jnp.concatenate(
-            [_to_jax(tiles[i]) for i in sub]
-            + [_to_jax(tiles[sub[-1]])] * pad
-        )
+        picked = [tiles[i] for i in sub] + [tiles[sub[-1]]] * pad
+        stack = make_global_array(torch.cat(picked, dim=0), tp_sharding)
         with jax.set_mesh(self._mesh):
           result = self._program(tuple(stack.shape))(self._params, stack)
-        result = jax.device_get(result)
+        result = to_host_numpy(result)
         for slot, index in enumerate(sub):
           out[index] = torch.from_numpy(result[slot : slot + 1].astype("float32"))
     return out  # type: ignore[return-value]

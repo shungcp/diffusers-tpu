@@ -100,6 +100,8 @@ def load(model, text_encoder_dir, mesh=None, spec_fn=None, place=None,
       and mesh is not None and spec_fn is not None):
     return _load_parallel(model, shards, mesh, spec_fn, memory_kind, resolve)
 
+  from ...distributed import make_global_array
+
   loaded = 0
   for shard in shards:
     with safe_open(shard, framework="flax") as reader:
@@ -111,9 +113,9 @@ def load(model, text_encoder_dir, mesh=None, spec_fn=None, place=None,
         want = param.value if hasattr(param, "value") else param[...]
         value = reader.get_tensor(key).astype(want.dtype).reshape(want.shape)
         if place is not None:
-          value = jax.device_put(value, place)
+          value = make_global_array(value, place)
         elif mesh is not None and spec_fn is not None:
-          value = jax.device_put(
+          value = make_global_array(
               value,
               NamedSharding(mesh, spec_fn(name.split("."), value.ndim),
                             memory_kind=memory_kind))
@@ -141,6 +143,7 @@ def _load_parallel(model, shards, mesh, spec_fn, memory_kind, resolve):
   import numpy as np
   import torch
   from jax.sharding import NamedSharding
+  from ...distributed import make_global_array
   from ...safetensors_io import safe_open
 
   keys = []
@@ -164,7 +167,7 @@ def _load_parallel(model, shards, mesh, spec_fn, memory_kind, resolve):
         arr = (t.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
                if t.dtype == torch.bfloat16 else t.numpy())
         arr = arr.astype(np.dtype(want.dtype), copy=False).reshape(want.shape)
-        out.append((name, jax.device_put(arr, NamedSharding(
+        out.append((name, make_global_array(arr, NamedSharding(
             mesh, spec_fn(name.split("."), arr.ndim), memory_kind=memory_kind))))
     finally:
       for r in readers.values():

@@ -26,6 +26,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from diffusers_tpu.distributed import (
+    init_jax_distributed,
+    is_main_process,
+    local_peak_hbm_gib,
+    make_2d_host_mesh,
+    make_global_array,
+    sync_global_devices,
+    to_host_numpy,
+)
 from diffusers_tpu.models.ltx2 import jax_connectors as jc
 from diffusers_tpu.models.ltx2 import jax_dit as jd
 from diffusers_tpu.models.ltx2 import jax_sp
@@ -77,7 +86,7 @@ def _vae_modules(vae, audio_vae, vocoder):
 def _is_high_hbm():
   """True on high-HBM chips (v7x: 95 GiB/device), False on v6e (32 GiB)."""
   try:
-    d0 = jax.devices()[0]
+    d0 = jax.local_devices()[0]
     limit = d0.memory_stats().get("bytes_limit", 0)
     return limit >= 64 * (1 << 30) or "7x" in getattr(d0, "device_kind", "").lower()
   except Exception:  # noqa: BLE001
@@ -224,7 +233,7 @@ class Generator:
     from jax.sharding import NamedSharding
     from jax.sharding import PartitionSpec as P
 
-    return jax.device_put(a, NamedSharding(self.mesh, spec or P()))
+    return make_global_array(a, NamedSharding(self.mesh, spec or P()))
 
   # -- one Euler step: DiT on [neg, pos, pos+STG], guidance in x0, update ------
 
@@ -292,7 +301,7 @@ class Generator:
     proc = VideoProcessor(vae_scale_factor=32, resample="bilinear")
     x = proc.preprocess(image, height=self.height, width=self.width).to(torch.bfloat16)  # [1, 3, H, W]
     x = self._put(jnp.asarray(x.float().numpy()[:, :, None], jnp.bfloat16))  # [1, 3, 1, H, W]
-    z = np.asarray(self._encode(self.w_enc, x).astype(jnp.float32))
+    z = to_host_numpy(self._encode(self.w_enc, x).astype(jnp.float32))
     return (z - self.vae_mean.reshape(1, -1, 1, 1, 1)) * self.vae_scaling / self.vae_std.reshape(1, -1, 1, 1, 1)
 
   def noise(self, seed, z0):
@@ -317,16 +326,16 @@ class Generator:
     for i in range(self.steps):
       x, a = self._step(self.params, x, a, ctx, actx, self._put(self.sigmas[i]), self._put(self.sigmas[i + 1]))
       if self.keep_steps:
-        self.record.append((np.asarray(x), np.asarray(a)))
+        self.record.append((to_host_numpy(x), to_host_numpy(a)))
     return x, a
 
   def decode(self, x, a):
-    lat = np.asarray(x).transpose(0, 2, 1).reshape(1, 128, self.lf, self.lh, self.lw)
+    lat = to_host_numpy(x).transpose(0, 2, 1).reshape(1, 128, self.lf, self.lh, self.lw)
     lat = lat * self.vae_std.reshape(1, -1, 1, 1, 1) / self.vae_scaling + self.vae_mean.reshape(1, -1, 1, 1, 1)
-    frames = np.asarray(self._decode(self.w_dec, self._put(jnp.asarray(lat, jnp.bfloat16)))[0])  # [F, H, W, 3] uint8
-    al = np.asarray(a) * self.audio_std + self.audio_mean
+    frames = to_host_numpy(self._decode(self.w_dec, self._put(jnp.asarray(lat, jnp.bfloat16)))[0])  # [F, H, W, 3] uint8
+    al = to_host_numpy(a) * self.audio_std + self.audio_mean
     al = al.reshape(1, self.audio_frames, self.audio_channels, self.latent_mel).transpose(0, 2, 1, 3)
-    wave = np.asarray(self._audio(self.w_aud, self._put(jnp.asarray(al, jnp.bfloat16))).astype(jnp.float32))[0]
+    wave = to_host_numpy(self._audio(self.w_aud, self._put(jnp.asarray(al, jnp.bfloat16))).astype(jnp.float32)[0])
     return frames, wave
 
   def __call__(self, image, prompt, negative="", seed=10):
@@ -359,6 +368,7 @@ def main():
   from jax.sharding import Mesh
   from PIL import Image
 
+  init_jax_distributed()
   p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   p.add_argument("--repo", default=REPO)
   p.add_argument("--image", required=True)
@@ -403,7 +413,7 @@ def main():
   if cp > 1:
     assert n % cp == 0, f"cfg_parallel={cp} must divide device count {n}"
     sp = n // cp
-    mesh = Mesh(mesh_utils.create_device_mesh((cp, sp)), ("cfg", "sp"))
+    mesh = make_2d_host_mesh(cp, ("cfg", "sp"))
     print(f"mesh: {n} devices ({cp} cfg x {sp} sp)", flush=True)
   else:
     mesh = Mesh(mesh_utils.create_device_mesh((n,)), ("sp",))
@@ -425,22 +435,28 @@ def main():
     ctx, actx = gen.conditioning(args.prompt, args.negative_prompt)
     z0 = gen.image_latent(image)
     x, a = gen.noise(args.seed, z0)
-    os.makedirs(os.path.dirname(os.path.abspath(args.encode_only)), exist_ok=True)
-    np.savez(
-        args.encode_only,
-        ctx=np.asarray(ctx, dtype=np.float32),
-        actx=np.asarray(actx, dtype=np.float32),
-        x=np.asarray(x, dtype=np.float32),
-        a=np.asarray(a, dtype=np.float32),
-        sigmas=gen.sigmas.astype(np.float32),
-        token_t=gen.token_t_np.astype(np.int32),
-        first=gen.first_np.astype(np.float32),
-        lf=np.int32(gen.lf),
-        lh=np.int32(gen.lh),
-        lw=np.int32(gen.lw),
-        fps=np.float32(gen.fps),
-    )
-    print(f"wrote Stage 0 conditioning to {args.encode_only} in {time.perf_counter() - t0:.2f}s", flush=True)
+    ctx_np = to_host_numpy(ctx).astype(np.float32)
+    actx_np = to_host_numpy(actx).astype(np.float32)
+    x_np = to_host_numpy(x).astype(np.float32)
+    a_np = to_host_numpy(a).astype(np.float32)
+    if is_main_process():
+      os.makedirs(os.path.dirname(os.path.abspath(args.encode_only)), exist_ok=True)
+      np.savez(
+          args.encode_only,
+          ctx=ctx_np,
+          actx=actx_np,
+          x=x_np,
+          a=a_np,
+          sigmas=gen.sigmas.astype(np.float32),
+          token_t=gen.token_t_np.astype(np.int32),
+          first=gen.first_np.astype(np.float32),
+          lf=np.int32(gen.lf),
+          lh=np.int32(gen.lh),
+          lw=np.int32(gen.lw),
+          fps=np.float32(gen.fps),
+      )
+      print(f"wrote Stage 0 conditioning to {args.encode_only} in {time.perf_counter() - t0:.2f}s", flush=True)
+    sync_global_devices("ltx2_encode_only")
     return
 
   if args.decode_latents:
@@ -449,9 +465,11 @@ def main():
     x_j = gen._put(np.asarray(lat["x"], dtype=np.float32))
     a_j = gen._put(np.asarray(lat["a"], dtype=np.float32))
     frames, wave = gen.decode(x_j, a_j)
-    save_mp4(args.output, frames, wave, args.fps, gen.sample_rate)
-    print(f"decoded {args.decode_latents} -> {args.output} in {time.perf_counter() - t0:.2f}s "
-          f"({frames.shape}, {wave.shape[-1] / gen.sample_rate:.2f} s audio)", flush=True)
+    if is_main_process():
+      save_mp4(args.output, frames, wave, args.fps, gen.sample_rate)
+      print(f"decoded {args.decode_latents} -> {args.output} in {time.perf_counter() - t0:.2f}s "
+            f"({frames.shape}, {wave.shape[-1] / gen.sample_rate:.2f} s audio)", flush=True)
+    sync_global_devices("ltx2_decode_latents")
     return
 
   image = Image.open(args.image).convert("RGB")
@@ -461,10 +479,11 @@ def main():
     split = ", ".join(f"{k} {v:.2f}" for k, v in gen.times.items())
     print(f"run {i}: {time.perf_counter() - t0:.2f}s ({split})" + (" (includes compilation)" if i == 0 else ""),
           flush=True)
-  for d in jax.devices()[:1]:
-    print(f"  peak {d.memory_stats().get('peak_bytes_in_use', 0) / 2**30:.1f} GiB", flush=True)
-  save_mp4(args.output, frames, wave, args.fps, gen.sample_rate)
-  print(f"wrote {args.output} ({frames.shape}, {wave.shape[-1] / gen.sample_rate:.2f} s audio)")
+  print(f"  peak {local_peak_hbm_gib():.1f} GiB", flush=True)
+  if is_main_process():
+    save_mp4(args.output, frames, wave, args.fps, gen.sample_rate)
+    print(f"wrote {args.output} ({frames.shape}, {wave.shape[-1] / gen.sample_rate:.2f} s audio)", flush=True)
+  sync_global_devices("ltx2_done")
 
 
 if __name__ == "__main__":

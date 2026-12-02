@@ -34,6 +34,14 @@ from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 import torch
 
+from ...distributed import (
+    init_jax_distributed,
+    is_main_process,
+    make_global_array,
+    sync_global_devices,
+    to_host_numpy,
+)
+
 REPO = "MiniMaxAI/MiniMax-H3"
 KV_BLOCK = 2048
 MODALITY_NUM = 3
@@ -127,8 +135,8 @@ class TorchaxTransformer(torch.nn.Module):
         + list(model.named_buffers())
     }
     self._params = {
-        name: jax.device_put(
-            _to_jax(tensor),
+        name: make_global_array(
+            tensor,
             NamedSharding(mesh, spec_for(name), memory_kind="pinned_host")
             if offload
             else self._device[name],
@@ -159,7 +167,7 @@ class TorchaxTransformer(torch.nn.Module):
     # With `--offload` the native weights stay in pinned host memory too,
     # wherever the traced ones went; on device they would not fit.
     host = (jax.sharding.SingleDeviceSharding(
-        jax.devices()[0], memory_kind="pinned_host") if self.offload else None)
+        jax.local_devices()[0], memory_kind="pinned_host") if self.offload else None)
     dit.load_transformer_from(model, self._params, mesh=self._mesh,
                               place=host)
     # `nnx.split` makes the weights a jit argument; closing over the
@@ -168,7 +176,6 @@ class TorchaxTransformer(torch.nn.Module):
     # materializes a score matrix of tens of GB at these sequence lengths.
     import functools
 
-    from ...kernels import mesh_attention
     from ...kernels import splash as csa
 
     local = functools.partial(csa.attention, scale=None, block_q=2048,
@@ -177,7 +184,7 @@ class TorchaxTransformer(torch.nn.Module):
 
     def sdpa(q, k, v):
       k = k - jnp.mean(k, axis=2, keepdims=True)
-      return mesh_attention._on_mesh(local, self._mesh, q, k, v, True)
+      return dit.on_tp_mesh(local, self._mesh, q, k, v, True)
 
     self._native_sdpa = sdpa
     self._native = nnx.split(model)
@@ -332,7 +339,7 @@ class TorchaxTransformer(torch.nn.Module):
       native_graph = self._native[0] if self._native is not None else None
       native_sdpa = getattr(self, "_native_sdpa", None)
       native_device = jax.sharding.SingleDeviceSharding(
-          jax.devices()[0], memory_kind="device")
+          jax.local_devices()[0], memory_kind="device")
 
       def call(params, inputs):
         if self.offload and self._native is None:
@@ -382,7 +389,8 @@ class TorchaxTransformer(torch.nn.Module):
         # Whether a block configuration costs more scratch is a property
         # of the compiled program, not of a timed run, so ask the
         # compiler rather than inferring it from wall clock.
-        probe = {n: _to_jax(kwargs[n]) for n in names}
+        _rep = NamedSharding(self._mesh, P())
+        probe = {n: make_global_array(kwargs[n], _rep) for n in names}
         with jax.set_mesh(self._mesh):
           analysis = fn.lower(self._params, probe).compile().memory_analysis()
         mb = lambda v: (v or 0) / 2**20
@@ -409,7 +417,8 @@ class TorchaxTransformer(torch.nn.Module):
       self._hbm_peak = _peak
       print(f"  [hbm] peak {_peak:.2f} / "
             f"{_st.get('bytes_limit', 0) / 2**30:.2f} GiB", flush=True)
-    inputs = {n: _to_jax(kwargs[n]) for n in names}
+    _rep = NamedSharding(self._mesh, P())
+    inputs = {n: make_global_array(kwargs[n], _rep) for n in names}
     # H3_DUMP_INPUTS=<dir>: save the transformer's input tensors for a
     # tensor-by-tensor comparison with the native pipeline. Done here, not
     # in `_native_call`, which runs under the jit trace (tracers only).
@@ -424,23 +433,25 @@ class TorchaxTransformer(torch.nn.Module):
     if _every:
       import numpy as _np
       self._ev_call = getattr(self, "_ev_call", -1) + 1
-      os.makedirs(_every, exist_ok=True)
-      _np.save(os.path.join(_every, f"hs_{self._ev_call:03d}.npy"),
-               _np.asarray(jax.device_get(inputs["hidden_states"]),
-                           _np.float32))
+      _hs_np = to_host_numpy(inputs["hidden_states"]).astype(_np.float32)
+      if is_main_process():
+        os.makedirs(_every, exist_ok=True)
+        _np.save(os.path.join(_every, f"hs_{self._ev_call:03d}.npy"), _hs_np)
     _wc = int(os.environ.get("H3_DUMP_CALL", "0"))
     if _dump and not os.path.exists(os.path.join(_dump, ".done")):
       self._dump_call = getattr(self, "_dump_call", -1) + 1
       if self._dump_call == _wc:
         import numpy as _np
-        _t = float(_np.asarray(jax.device_get(inputs["timestep"])).ravel()[0])
-        os.makedirs(_dump, exist_ok=True)
-        for _k, _v in inputs.items():
-          _np.save(os.path.join(_dump, f"{_k}.npy"),
-                   _np.asarray(jax.device_get(_v), _np.float32))
-        open(os.path.join(_dump, ".done"), "w").close()
-        print(f"  [dump] call {_wc} t={_t:.6f}: saved {len(inputs)} "
-              f"tensors to {_dump}", flush=True)
+        _t = float(to_host_numpy(inputs["timestep"]).ravel()[0])
+        _dumped = [(_k, to_host_numpy(_v).astype(_np.float32))
+                   for _k, _v in inputs.items()]
+        if is_main_process():
+          os.makedirs(_dump, exist_ok=True)
+          for _k, _arr in _dumped:
+            _np.save(os.path.join(_dump, f"{_k}.npy"), _arr)
+          open(os.path.join(_dump, ".done"), "w").close()
+          print(f"  [dump] call {_wc} t={_t:.6f}: saved {len(inputs)} "
+                f"tensors to {_dump}", flush=True)
     if self.cache_threshold > 0.0:
       with torch.no_grad():
         # The indicator is the timestep embedding, which every block's
@@ -487,6 +498,7 @@ class TorchaxTransformer(torch.nn.Module):
     tracing = (
         self.profile_dir is not None
         and self.calls_this_request == self.profile_call
+        and is_main_process()
     )
     if tracing:
       jax.profiler.start_trace(self.profile_dir)
@@ -502,7 +514,8 @@ class TorchaxTransformer(torch.nn.Module):
       print(f"  [profile] traced call {self.profile_call}"
             f" -> {self.profile_dir}", flush=True)
     self.calls_this_request += 1
-    result = tuple(torch.from_numpy(jax.device_get(o).astype("float32")) for o in out
+    result = tuple(
+        torch.from_numpy(to_host_numpy(o).astype("float32")) for o in out
     )
     if self.cache_threshold > 0.0 or self.reuse_steps:
       self._last_output = result
@@ -699,30 +712,22 @@ def install_attention(
   from diffusers.models.transformers.transformer_minimax_h3 import (
       _apply_rotary_emb,
   )
+  from .jax_dit import tp_attn_specs
 
-  if keep_heads:
-    # `mesh_attention` constrains self-attention's output to the *sequence*
-    # layout (the one-axis branch of `_partition_specs`), so
-    # every block flips from head-sharded to sequence-sharded and back.
-    # H3's `to_out.0.weight` is split on its contraction -- `P(None,
-    # "tp")` -- which wants the head layout, so the flip is bought and
-    # then undone. Keeping the heads leaves one all-reduce after
-    # `to_out`, which is what 1-D tensor parallelism is supposed to be.
-    #
-    # Patched here rather than upstream: the sequence layout is right
-    # for the models that constraint was written for.
-    original = attention._partition_specs
+  # Always route H3's ("tp",) and 2D ("dp", "tp") meshes through `tp_attn_specs`
+  # so 56 heads shard over intra-host "tp" (size 8), never ("dp", "tp") (size 16).
+  # When `keep_heads` is set, also keep self-attention output head-sharded so
+  # `to_out.0.weight` (P(None, "tp")) avoids a redundant head<->seq reshard.
+  original = getattr(attention, "_orig_partition_specs", attention._partition_specs)
+  attention._orig_partition_specs = original
 
-    def partition_specs(mesh_, query_shape, self_attention):
-      self_attention = True
-      query_spec, kv_spec, output = original(
-          mesh_, query_shape, self_attention
-      )
-      if self_attention and len(mesh_.axis_names) == 1:
-        return query_spec, kv_spec, query_spec
-      return query_spec, kv_spec, output
+  def partition_specs(mesh_, query_shape, self_attention):
+    if "tp" in mesh_.axis_names:
+      qs, kvs, output = tp_attn_specs(mesh_, query_shape, True)
+      return (qs, kvs, qs) if keep_heads else (qs, kvs, output)
+    return original(mesh_, query_shape, self_attention)
 
-    attention._partition_specs = partition_specs
+  attention._partition_specs = partition_specs
 
   sdpa = attention.configure(
       mesh,
@@ -1084,9 +1089,14 @@ def _install_jax_video_decode(pipe, snapshot, mesh):
   decoder = VideoDecoder(snapshot, mesh)
   print("  [vae] video decode: JAX decoder (jax_video_decoder)", flush=True)
 
-  def to_jax(t):
-    return env.t2j_iso(t) if isinstance(t, torchax.tensor.Tensor) else (
-        __import__("jax").numpy.asarray(t.float().numpy()))
+  def to_jax_rep(t):
+    arr = env.t2j_iso(t) if isinstance(t, torchax.tensor.Tensor) else t.detach().float()
+    return make_global_array(arr, NamedSharding(mesh, P()))
+
+  def to_np_f32(t):
+    if isinstance(t, torchax.tensor.Tensor):
+      return to_host_numpy(env.t2j_iso(t)).astype(np.float32)
+    return t.detach().float().cpu().numpy()
 
   audio, pending = None, {}
   if mesh.devices.size >= 2:
@@ -1100,9 +1110,9 @@ def _install_jax_video_decode(pipe, snapshot, mesh):
       z = state.get("audio_latents")
       if z is not None:
         # (2, C, T) -> rows (2 * T, C), channel-major as `AudioDecoder` takes them.
-        z = np.asarray(to_jax(z), np.float32)
+        z = to_np_f32(z)
         pending["audio"] = audio.start(z.transpose(0, 2, 1).reshape(-1, z.shape[1]))
-    block_state.videos = decoder.decode(to_jax(block_state.latents))[None]
+    block_state.videos = decoder.decode(to_jax_rep(block_state.latents))[None]
     self.set_block_state(state, block_state)
     return components, state
 
@@ -1428,16 +1438,14 @@ def main() -> None:
   import os
 
   from diffusers import ModularPipeline
+  from .jax_dit import make_h3_mesh
 
-  os.makedirs(args.out, exist_ok=True)
+  init_jax_distributed()
+  if is_main_process():
+    os.makedirs(args.out, exist_ok=True)
   devices = jax.devices()[: args.chips] if args.chips else jax.devices()
-  mesh = jax.make_mesh(
-      (len(devices),),
-      ("tp",),
-      devices=devices,
-      axis_types=(jax.sharding.AxisType.Auto,),
-  )
-  print(f"{devices[0].device_kind} x {len(devices)}")
+  mesh = make_h3_mesh(devices)
+  print(f"{jax.local_devices()[0].device_kind} x {len(devices)} mesh={dict(mesh.shape)}")
   # Log every non-default flag up front so a run's settings are recorded.
   print("  [args] " + " ".join(
       f"{k}={v}" for k, v in sorted(vars(args).items())
@@ -1505,10 +1513,10 @@ def main() -> None:
     install_int8(transformer, args.int8_dynamic)
   if args.hbm_ballast_gib:
     count = int(args.hbm_ballast_gib * 2**30 / 4)
-    _ballast = jax.device_put(
-        jnp.zeros((count,), jnp.float32),
-        jax.sharding.NamedSharding(mesh, P()),
-    )
+    _ballast = jax.jit(
+        lambda: jnp.zeros((count,), jnp.float32),
+        out_shardings=jax.sharding.NamedSharding(mesh, P()),
+    )()
     jax.block_until_ready(_ballast)
     print(f"  [hbm] ballast {args.hbm_ballast_gib:.1f} GiB/chip", flush=True)
 
@@ -1667,15 +1675,16 @@ def main() -> None:
     def _dumping(*a, **k):
       out = _inner_ge(*a, **k)
       arr = out[0] if isinstance(out, (tuple, list)) else out
-      try:
-        import numpy as _np
-        v = _np.asarray(arr.detach().to(torch.float32).cpu().numpy())
-        _np.save(_dump, v)
-        print(f"  [text-dump] {v.shape} {v.dtype} mean {v.mean():.5f} "
-              f"std {v.std():.5f} -> {_dump}", flush=True)
-      except Exception as exc:  # noqa: BLE001
-        print(f"  [text-dump] save failed: {type(exc).__name__}: {exc}",
-              flush=True)
+      if is_main_process():
+        try:
+          import numpy as _np
+          v = _np.asarray(arr.detach().to(torch.float32).cpu().numpy())
+          _np.save(_dump, v)
+          print(f"  [text-dump] {v.shape} {v.dtype} mean {v.mean():.5f} "
+                f"std {v.std():.5f} -> {_dump}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+          print(f"  [text-dump] save failed: {type(exc).__name__}: {exc}",
+                flush=True)
       return out
 
     _enc.get_qwen3vl_prompt_embeds = _dumping
@@ -1695,12 +1704,14 @@ def main() -> None:
     inner_decode = pipe.vae.decode
 
     def traced_decode(*a, **kw):
-      jax.profiler.start_trace(args.profile_vae)
+      if is_main_process():
+        jax.profiler.start_trace(args.profile_vae)
       try:
         return inner_decode(*a, **kw)
       finally:
-        jax.profiler.stop_trace()
-        print(f"  [profile] VAE decode -> {args.profile_vae}", flush=True)
+        if is_main_process():
+          jax.profiler.stop_trace()
+          print(f"  [profile] VAE decode -> {args.profile_vae}", flush=True)
 
     pipe.vae.decode = traced_decode
   if args.dump_latents:
@@ -1711,9 +1722,10 @@ def main() -> None:
     def dumping_decode(z, *a, **kw):
       import numpy as np
 
-      np.save(args.dump_latents, z.detach().to(torch.float32).numpy())
-      print(f"  [latents] {tuple(z.shape)} -> {args.dump_latents}",
-            flush=True)
+      if is_main_process():
+        np.save(args.dump_latents, z.detach().to(torch.float32).numpy())
+        print(f"  [latents] {tuple(z.shape)} -> {args.dump_latents}",
+              flush=True)
       return inner_dump(z, *a, **kw)
 
     pipe.vae.decode = dumping_decode
@@ -1868,50 +1880,52 @@ def main() -> None:
         f"{wall - sum(calls) - outer:7.1f}s")
 
   # `export_to_video` writes frames only; `encode_video` muxes the audio.
-  from diffusers.utils.export_utils import encode_video
+  if is_main_process():
+    from diffusers.utils.export_utils import encode_video
 
-  path = f"{args.out}/h3_{args.tag}.mp4"
-  encode_video(
-      results["videos"][0],
-      fps=24,
-      output_path=path,
-      audio=results["audio"][0],
-      audio_sample_rate=results["sampling_rate"],
-  )
-  import numpy as np
-
-  np.save(f"{args.out}/h3_{args.tag}_frames.npy", np.asarray(results["videos"][0]))
-
-  # Also write `<out>/<tag>/video.npy` + `audio.wav`, the layout the
-  # quality-scoring script reads.
-  import os
-  import wave
-
-  folder = f"{args.out}/{args.tag}"
-  os.makedirs(folder, exist_ok=True)
-  # A symlink, not a copy: the frame arrays are about a gigabyte each.
-  link = f"{folder}/video.npy"
-  if os.path.lexists(link):
-    os.remove(link)
-  os.symlink(f"{args.out}/h3_{args.tag}_frames.npy", link)
-  audio = np.asarray(results["audio"][0])
-  if audio.ndim == 1:
-    audio = audio[:, None]
-  elif audio.shape[0] < audio.shape[1]:
-    # The pipeline returns channel-first; `wave` wants frames x channels.
-    audio = audio.T
-  with wave.open(f"{folder}/audio.wav", "wb") as handle:
-    handle.setnchannels(audio.shape[1])
-    handle.setsampwidth(2)
-    handle.setframerate(int(results["sampling_rate"]))
-    handle.writeframes(
-        np.clip(audio * 32767.0, -32768, 32767).astype("<i2").tobytes()
+    path = f"{args.out}/h3_{args.tag}.mp4"
+    encode_video(
+        results["videos"][0],
+        fps=24,
+        output_path=path,
+        audio=results["audio"][0],
+        audio_sample_rate=results["sampling_rate"],
     )
-  print(f"wrote {path} and {folder}/ for quality.py")
+    import numpy as np
+
+    np.save(f"{args.out}/h3_{args.tag}_frames.npy", np.asarray(results["videos"][0]))
+
+    # Also write `<out>/<tag>/video.npy` + `audio.wav`, the layout the
+    # quality-scoring script reads.
+    import os
+    import wave
+
+    folder = f"{args.out}/{args.tag}"
+    os.makedirs(folder, exist_ok=True)
+    # A symlink, not a copy: the frame arrays are about a gigabyte each.
+    link = f"{folder}/video.npy"
+    if os.path.lexists(link):
+      os.remove(link)
+    os.symlink(f"{args.out}/h3_{args.tag}_frames.npy", link)
+    audio = np.asarray(results["audio"][0])
+    if audio.ndim == 1:
+      audio = audio[:, None]
+    elif audio.shape[0] < audio.shape[1]:
+      # The pipeline returns channel-first; `wave` wants frames x channels.
+      audio = audio.T
+    with wave.open(f"{folder}/audio.wav", "wb") as handle:
+      handle.setnchannels(audio.shape[1])
+      handle.setsampwidth(2)
+      handle.setframerate(int(results["sampling_rate"]))
+      handle.writeframes(
+          np.clip(audio * 32767.0, -32768, 32767).astype("<i2").tobytes()
+      )
+    print(f"wrote {path} and {folder}/ for quality.py")
   decoder = getattr(pipe.vae, "_decode_clip", None)
   if getattr(decoder, "stitch", 0.0):
     # Host-side compute within the VAE stage (stitch and spatial blend).
     print(f"  VAE host-side stitch+blend: {decoder.stitch:.2f}s")
+  sync_global_devices("h3_torchax_done")
 
 
 if __name__ == "__main__":

@@ -314,10 +314,16 @@ def make_step(transformer_dir, mesh, dtype=jnp.bfloat16, seq_parallel=False):
   ``seq_parallel``: the mesh's second axis splits the sequence instead of the
   heads; the weights are then whole on every chip.
   """
-  params, config = load(transformer_dir, dtype)
+  from diffusers_tpu.distributed import make_global_array
+
+  if mesh is not None and jax.process_count() > 1:
+    with jax.default_device(jax.local_devices(backend="cpu")[0]):
+      params, config = load(transformer_dir, dtype)
+  else:
+    params, config = load(transformer_dir, dtype)
   if mesh is not None:
     specs = {k: P() for k in params} if seq_parallel else param_specs(params)
-    params = {k: jax.device_put(v, NamedSharding(mesh, specs[k])) for k, v in params.items()}
+    params = {k: make_global_array(v, NamedSharding(mesh, specs[k])) for k, v in params.items()}
   fn = jax.jit(functools.partial(step, config=config, mesh=mesh, seq_parallel=seq_parallel))
   return params, config, fn
 

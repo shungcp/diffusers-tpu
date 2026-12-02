@@ -229,7 +229,26 @@ def load_text_encoder(snapshot, dtype="bfloat16", mesh=None):
   return model
 
 
-def load_vision_encoder(snapshot, dtype="bfloat16"):
+def _put_replicated(arr, mesh, target_dtype=None):
+  """Place a host or JAX array replicated across ``mesh`` safely on multi-host."""
+  import jax
+  import jax.numpy as jnp
+  from jax.sharding import NamedSharding, PartitionSpec
+  from ...distributed import make_global_array
+
+  if mesh is None:
+    return jnp.asarray(arr, target_dtype) if target_dtype is not None else jnp.asarray(arr)
+  rep = NamedSharding(mesh, PartitionSpec())
+  if isinstance(arr, jax.Array):
+    out = make_global_array(arr, rep)
+    if target_dtype is not None and out.dtype != target_dtype:
+      out = out.astype(target_dtype)
+    return out
+  np_arr = np.asarray(arr, dtype=jnp.dtype(target_dtype)) if target_dtype is not None else np.asarray(arr)
+  return make_global_array(np_arr, rep)
+
+
+def load_vision_encoder(snapshot, dtype="bfloat16", mesh=None):
   """Qwen3-VL's vision tower. Small enough (0.5B) to leave replicated."""
   import jax.numpy as jnp
   from flax import nnx
@@ -239,6 +258,11 @@ def load_vision_encoder(snapshot, dtype="bfloat16"):
   model = vision._build_modules()(**vision.DEFAULTS, dtype=getattr(jnp, dtype),
                                   rngs=nnx.Rngs(0))
   vision.load_vision_model(model, os.path.join(snapshot, "text_encoder"))
+  if mesh is not None:
+    from jax.sharding import NamedSharding, PartitionSpec
+    from ...distributed import device_put_global
+
+    nnx.update(model, device_put_global(nnx.state(model), NamedSharding(mesh, PartitionSpec())))
   return model
 
 
@@ -270,6 +294,7 @@ def encode_prompt_jax(snapshot, prompts, images=None, dtype="bfloat16",
   import jax.numpy as jnp
   from flax import nnx
 
+  from ...distributed import to_host_numpy
   from ..qwen3_vl import jax_text as text
   from ..qwen3_vl import jax_vision as vision
 
@@ -288,24 +313,25 @@ def encode_prompt_jax(snapshot, prompts, images=None, dtype="bfloat16",
   inputs_embeds = None
   deepstack = None
   visual_positions = None
+  input_ids_dev = _put_replicated(input_ids, mesh)
 
   if images is None:
     positions = np.tile(np.arange(seq), (3, 1))  # text-only: all axes agree
   else:
     if vision_model is None:
-      vision_model = load_vision_encoder(snapshot, dtype)
+      vision_model = load_vision_encoder(snapshot, dtype, mesh=mesh)
     grid = inputs.image_grid_thw.numpy()
     vmeta = vision.vision_metadata(grid)
     vcos, vsin = vision.vision_rope(vmeta["position_ids"])
     merged, deepstack = vision_model(
-        jnp.asarray(inputs.pixel_values.numpy(), getattr(jnp, dtype)),
-        {"interp_indices": jnp.asarray(vmeta["interp_indices"]),
-         "interp_weights": jnp.asarray(vmeta["interp_weights"])},
-        jnp.asarray(vcos), jnp.asarray(vsin))
+        _put_replicated(inputs.pixel_values.numpy(), mesh, getattr(jnp, dtype)),
+        {"interp_indices": _put_replicated(vmeta["interp_indices"], mesh),
+         "interp_weights": _put_replicated(vmeta["interp_weights"], mesh)},
+        _put_replicated(vcos, mesh), _put_replicated(vsin, mesh))
     # Drop the merged tokens into the image-pad slots of the text stream.
-    visual_positions = jnp.asarray(
-        np.flatnonzero(input_ids[0] == img_token_id))
-    embeds = model.embed_tokens[...][jnp.asarray(input_ids)]
+    visual_positions = _put_replicated(
+        np.flatnonzero(input_ids[0] == img_token_id), mesh)
+    embeds = model.embed_tokens[...][input_ids_dev]
     inputs_embeds = embeds.at[:, visual_positions].set(
         merged.astype(embeds.dtype))
     positions = _multimodal_position_ids(snapshot, inputs)
@@ -313,8 +339,8 @@ def encode_prompt_jax(snapshot, prompts, images=None, dtype="bfloat16",
   cos, sin = text.mrope_cos_sin(positions, text.DEFAULTS["head_dim"],
                                 text.DEFAULTS["rope_theta"],
                                 text.DEFAULTS["mrope_section"])
-  hidden = np.asarray(_text_forward(
-      model, jnp.asarray(input_ids), jnp.asarray(cos), jnp.asarray(sin),
+  hidden = to_host_numpy(_text_forward(
+      model, input_ids_dev, _put_replicated(cos, mesh), _put_replicated(sin, mesh),
       inputs_embeds, deepstack, visual_positions)).astype(np.float32)
   return _postprocess(hidden, input_ids, attention_mask, drop_idx,
                       img_token_id)
@@ -346,6 +372,12 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
   import jax.numpy as jnp
   import torch
   from flax import nnx
+  from ...distributed import (
+      device_put_global,
+      is_main_process,
+      make_2d_host_mesh,
+      to_host_numpy,
+  )
 
   snapshot = snapshot or find_snapshot()
   jnp_dtype = getattr(jnp, dtype)
@@ -353,8 +385,13 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
 
   chips = jax.device_count()
   if mesh is None and chips > 1:
-    mesh = jax.make_mesh((chips,), ("tensor",),
-                         axis_types=(jax.sharding.AxisType.Auto,))
+    if chips > 8 and chips % 8 == 0:
+      # Multi-host v7x-16 (2 hosts x 8 cores): keep "tensor"=8 100% intra-host
+      # so Qwen3-VL (8 KV heads) and DiT Ulysses/TP stay intra-host.
+      mesh = make_2d_host_mesh(chips // 8, ("cfg", "tensor"))
+    else:
+      mesh = jax.make_mesh((chips,), ("tensor",),
+                           axis_types=(jax.sharding.AxisType.Auto,))
   dit.ATTN_MESH = mesh
   if qk_fp8:
     dit.SPLASH_QK_FP8 = True
@@ -385,7 +422,8 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
     cached = np.load(embeds_cache)
     embeds, embeds_mask, pad_mask = (cached["embeds"], cached["mask"],
                                      cached["pad"])
-    print(f"text embeddings from {embeds_cache}")
+    if is_main_process():
+      print(f"text embeddings from {embeds_cache}")
   else:
     t0 = time.perf_counter()
     images = [condition["vision"]] if condition else None
@@ -397,8 +435,9 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
     else:
       embeds, embeds_mask, pad_mask = encode_prompt_host(snapshot, [prompt],
                                                          images=images)
-    print(f"text encoded ({text_encoder}) in {time.perf_counter() - t0:.1f}s")
-    if embeds_cache:
+    if is_main_process():
+      print(f"text encoded ({text_encoder}) in {time.perf_counter() - t0:.1f}s")
+    if embeds_cache and is_main_process():
       np.savez(embeds_cache, embeds=embeds, mask=embeds_mask, pad=pad_mask)
 
   # --- latents, seeded the way diffusers seeds them ----------------------
@@ -412,8 +451,9 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
   noise = torch.randn((1, 1, 64, latent_h, latent_w), generator=generator,
                       dtype=getattr(torch, dtype))
   # `_pack_latents`: 2.1 consumes latents unpatched, so this is a flatten.
-  latents = jnp.asarray(
-      noise.view(1, 64, latent_h * latent_w).transpose(1, 2).float().numpy(), jnp_dtype)
+  latents = _put_replicated(
+      noise.view(1, 64, latent_h * latent_w).transpose(1, 2).float().numpy(),
+      mesh, jnp_dtype)
 
   img_shapes = ([] if condition is None else
                 [(1, condition["size"][1] // VAE_SCALE_FACTOR,
@@ -422,7 +462,8 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
   target_slots = latents.shape[1] // 4
   img_mask = np.concatenate(
       [pad_mask, np.ones((pad_mask.shape[0], target_slots), bool)], axis=1)
-  meta = dit.to_device(dit.build_metadata(img_mask, img_shapes, embeds_mask))
+  meta = dit.to_device(dit.build_metadata(img_mask, img_shapes, embeds_mask),
+                       mesh=mesh)
 
   sigmas = flow_match_sigmas(num_inference_steps, latents.shape[1])
 
@@ -434,7 +475,8 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
   dit.load_transformer(model, os.path.join(snapshot, "transformer"), mesh=mesh)
   if fp8:
     dit.quantize_fp8_blocks(model, mesh=mesh)
-    print("  [fp8] quantized 32 DiT blocks to E4M3 W8A8", flush=True)
+    if is_main_process():
+      print("  [fp8] quantized 32 DiT blocks to E4M3 W8A8", flush=True)
   # fp32 here was written down as costing nothing. It costs 13.3 s of a
   # 13.4 s request: measured at 1024x1024 on v6e-8, the DiT is 0.075 s a
   # step and the decode is the rest. TPU runs fp32 convolution at a
@@ -450,10 +492,11 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
     # the second request recompiles the whole decode (~11 s).
     from jax.sharding import NamedSharding, PartitionSpec
     _dstate = nnx.state(decoder)
-    nnx.update(decoder, jax.device_put(_dstate, NamedSharding(mesh, PartitionSpec())))
-  print(f"weights on {chips} chip(s) in {time.perf_counter() - t0:.1f}s")
+    nnx.update(decoder, device_put_global(_dstate, NamedSharding(mesh, PartitionSpec())))
+  if is_main_process():
+    print(f"weights on {chips} chip(s) in {time.perf_counter() - t0:.1f}s")
 
-  prompt_embeds = jnp.asarray(embeds, jnp_dtype)
+  prompt_embeds = _put_replicated(embeds, mesh, jnp_dtype)
 
   condition_latents = None
   if condition is not None:
@@ -463,14 +506,19 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
     vae_encoder = Encoder(**vae.ENCODER_DEFAULTS, dtype=jnp.float32,
                           rngs=nnx.Rngs(0))
     vae.load_encoder(vae_encoder, os.path.join(snapshot, "vae"))
-    pixels = jnp.asarray(
-        np.transpose(condition["pixels"].numpy(), (0, 2, 3, 1)), jnp.float32)
+    if mesh is not None:
+      from jax.sharding import NamedSharding, PartitionSpec
+      nnx.update(vae_encoder,
+                 device_put_global(nnx.state(vae_encoder), NamedSharding(mesh, PartitionSpec())))
+    pixels = _put_replicated(
+        np.transpose(condition["pixels"].numpy(), (0, 2, 3, 1)), mesh, jnp.float32)
     encoded = vae.encode_image(vae_encoder, pixels, cfg["latents_mean"],
                                cfg["latents_std"])
     condition_latents = jnp.transpose(
         encoded.reshape(1, 64, -1), (0, 2, 1)).astype(jnp_dtype)
-    print(f"condition image {condition['size']} -> "
-          f"{condition_latents.shape[1]} latent tokens")
+    if is_main_process():
+      print(f"condition image {condition['size']} -> "
+            f"{condition_latents.shape[1]} latent tokens")
 
   def _joint(latents):
     return latents if condition_latents is None else jnp.concatenate(
@@ -523,6 +571,14 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
     return vae.decode_latents(decoder, unpacked, vae_config["latents_mean"],
                               vae_config["latents_std"])
 
+  sigma0_dev = _put_replicated(np.asarray([sigmas[0]], np.float32), mesh)
+  first_step = 1 if kv_cache else 0
+  pairs_np = np.stack([
+      np.asarray(sigmas[first_step:num_inference_steps], np.float32),
+      np.asarray(sigmas[first_step + 1:num_inference_steps + 1], np.float32),
+  ], axis=1)
+  pairs_dev = _put_replicated(pairs_np, mesh)
+
   for run in range(runs):
     t_text = 0.0
     if encoder is not None:
@@ -533,37 +589,37 @@ def generate(prompt, height=1024, width=1024, num_inference_steps=20, seed=42,
     t0 = time.perf_counter()
     x = latents
     caches = None
-    first = 0
     if kv_cache:
       # Step 0 fills the cache and cannot be part of the scan.
       noise_pred, caches = denoise_extract(
-          model, x, prompt_embeds, jnp.asarray([sigmas[0]], jnp.float32))
+          model, x, prompt_embeds, sigma0_dev)
       x = x + (sigmas[1] - sigmas[0]) * noise_pred
-      first = 1
-    pairs = jnp.stack([jnp.asarray(sigmas[first:num_inference_steps]),
-                       jnp.asarray(sigmas[first + 1:num_inference_steps + 1])],
-                      axis=1)
-    _prof = os.environ.get("DT_PROFILE_DIR") if run == runs - 1 else None
+    _prof = os.environ.get("DT_PROFILE_DIR") if (run == runs - 1 and is_main_process()) else None
     if _prof:
       jax.profiler.start_trace(_prof)
-    x = denoise_scan(model, x, prompt_embeds, pairs, caches)
+    x = denoise_scan(model, x, prompt_embeds, pairs_dev, caches)
     x = jax.block_until_ready(x)
     if _prof:
       jax.profiler.stop_trace()
     t_steps = time.perf_counter() - t0
     t0 = time.perf_counter()
-    pixels = np.asarray(jax.block_until_ready(decode(decoder, x)))
+    pixels = to_host_numpy(jax.block_until_ready(decode(decoder, x)))
     t_decode = time.perf_counter() - t0
     tag = " (includes compilation)" if run == 0 else ""
-    print(f"run {run}: text {t_text:.2f}s + {num_inference_steps} steps "
-          f"{t_steps:.2f}s + decode {t_decode:.2f}s = "
-          f"{t_text + t_steps + t_decode:.2f}s{tag}", flush=True)
+    if is_main_process():
+      print(f"run {run}: text {t_text:.2f}s + {num_inference_steps} steps "
+            f"{t_steps:.2f}s + decode {t_decode:.2f}s = "
+            f"{t_text + t_steps + t_decode:.2f}s{tag}", flush=True)
 
   rgb = ((pixels[0, :, :, :3] + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
   return rgb
 
 
 def main():
+  from ...distributed import init_jax_distributed, is_main_process, sync_global_devices
+
+  init_jax_distributed()
+
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--prompt", type=str, required=False)
   parser.add_argument("--image", type=str, default=None,
@@ -623,8 +679,10 @@ def main():
                  kv_cache=not args.no_kv_cache,
                  vae_dtype_name=args.vae_dtype,
                  fp8=args.fp8, qk_fp8=args.qk_fp8, fixed_m=args.fixed_m)
-  Image.fromarray(rgb).save(args.output)
-  print(f"wrote {args.output}")
+  if is_main_process():
+    Image.fromarray(rgb).save(args.output)
+    print(f"wrote {args.output}")
+  sync_global_devices("qwen21_jax_done")
   return 0
 
 

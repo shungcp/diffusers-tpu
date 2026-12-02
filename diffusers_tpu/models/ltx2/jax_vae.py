@@ -123,12 +123,14 @@ def make_decoder(vae_dir, mesh=None, axis=None, dtype=jnp.bfloat16, to_uint8=Fal
 
   if mesh is None:
     return params, jax.jit(_run)
+  from diffusers_tpu.distributed import device_put_global
   rep = NamedSharding(mesh, P())
-  params = jax.tree.map(lambda v: jax.device_put(v, rep), params)
+  params = device_put_global(params, rep)
   n_axis = int(np.prod([mesh.shape[a] for a in axis])) if isinstance(axis, tuple) else mesh.shape[axis]
   rows = NamedSharding(mesh, P(None, None, axis, None, None))
   cst = lambda t: jax.lax.with_sharding_constraint(t, rows) if t.shape[2] % n_axis == 0 else t
-  return params, jax.jit(lambda prm, z: _run(prm, z, cst))
+  out_sharding = rep if jax.process_count() > 1 else None
+  return params, jax.jit(lambda prm, z: _run(prm, z, cst), out_shardings=out_sharding)
 
 
 def _check(vae_dir, frames=3, height=4, width=6):

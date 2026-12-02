@@ -97,14 +97,25 @@ class Generator:
     _move_module(lm.model.layers, env)
     _move_module(lm.model.norm, env)
     core = torchax.compile(TextCore(lm.model))
-    core.params = _shard(core.params, TEXT_SHARDINGS, mesh)
-    core.buffers = _shard(core.buffers, TEXT_SHARDINGS, mesh)
+    text_rules = (
+        {k: tuple("tensor" if a == _ALL else a for a in v) for k, v in TEXT_SHARDINGS.items()}
+        if mesh.size > 8 and "tensor" in mesh.shape and mesh.shape["tensor"] >= 4
+        else TEXT_SHARDINGS
+    )
+    core.params = _shard(core.params, text_rules, mesh)
+    core.buffers = _shard(core.buffers, text_rules, mesh)
     self._text_core = core
     self.dit_params, self.config, self._step = jax_dit.make_step(
         f"{snap}/transformer", mesh, dit_dtype or jax.numpy.bfloat16, seq_parallel)
     self.dac_params, self._decode, _ = jax_dac.make_decoder(f"{snap}/vae/vae_128d_48k.pth", mesh=mesh)
     head_dim = self.config["dim"] // self.config["num_heads"]
-    frames = SAMPLE_RATE * FULL_SECONDS // HOP
+    base_frames = SAMPLE_RATE * FULL_SECONDS // HOP
+    self.base_frames = base_frames
+    tensor_size = mesh.shape.get("tensor", 1) if mesh is not None else 1
+    if seq_parallel and tensor_size > 1 and base_frames % tensor_size != 0:
+      frames = -(-base_frames // tensor_size) * tensor_size
+    else:
+      frames = base_frames
     self.frames = frames
     cos, sin = jax_dit.rope_table(frames, head_dim)
     self._cos, self._sin = self._put(cos, P()), self._put(sin, P())
@@ -112,7 +123,9 @@ class Generator:
     self.times = {}
 
   def _put(self, array, spec):
-    return jax.device_put(array, NamedSharding(self.mesh, spec))
+    from diffusers_tpu.distributed import make_global_array
+
+    return make_global_array(array, NamedSharding(self.mesh, spec))
 
   def _put_torch(self, t):
     """A host torch tensor onto this generator's mesh, replicated (bf16 kept)."""
@@ -151,23 +164,30 @@ class Generator:
 
   def denoise_steps(self, prompt, negative_prompt="", steps=100, cfg_scale=4.0, shift=5.0, seed=0):
     """Yields after dispatching each step; returns the final latents."""
+    from diffusers_tpu.distributed import make_global_array
+
     cfg = cfg_scale != 1.0
     context = self.encode([prompt, negative_prompt] if cfg else [prompt])
     if cfg:
-      context = jax.device_put(context, NamedSharding(self.mesh, P("cfg")))
+      context = make_global_array(context, NamedSharding(self.mesh, P("cfg")))
     sig = sigmas(steps, shift)
     sig_next = np.append(sig[1:], 0.0).astype(np.float32)
     sinusoids = jax_dit.time_sinusoid(sig * 1000.0)
     gen = torch.Generator("cpu").manual_seed(int(seed))
-    noise = torch.randn((1, 128, self.frames), generator=gen, dtype=torch.float32)
+    noise = torch.randn((1, 128, self.base_frames), generator=gen, dtype=torch.float32)
     # The official noise is cast to the pipeline dtype (bf16) before the first step.
-    latents = self._put(noise.to(torch.bfloat16).float().numpy(), P())
+    noise_np = noise.to(torch.bfloat16).float().numpy()
+    if self.frames > self.base_frames:
+      noise_np = np.pad(noise_np, ((0, 0), (0, 0), (0, self.frames - self.base_frames)))
+    latents = self._put(noise_np, P())
     guidance = self._put(np.float32(cfg_scale), P())
     for i in range(steps):
       latents = self._step(self.dit_params, latents, self._put(sinusoids[i:i + 1], P()),
                            context, self._cos, self._sin,
                            self._put(np.float32(sig_next[i] - sig[i]), P()), guidance)
       yield
+    if self.frames > self.base_frames:
+      latents = latents[:, :, :self.base_frames]
     return latents
 
   def warmup_jax(self, cfg_scale=4.0):
@@ -181,11 +201,15 @@ class Generator:
     latents = self._step(self.dit_params, latents, self._put(jax_dit.time_sinusoid([999.0]), P()),
                          context, self._cos, self._sin, self._put(np.float32(-0.01), P()),
                          self._put(np.float32(cfg_scale), P()))
-    jax.block_until_ready(self._decode(self.dac_params, latents))
+    jax.block_until_ready(self._decode(self.dac_params, latents[:, :, :self.base_frames]))
 
   def decode(self, latents, seconds):
     """float32 waveform [samples], cropped to ``seconds``."""
-    return np.asarray(self._decode(self.dac_params, latents))[0, 0][:int(SAMPLE_RATE * seconds)]
+    from diffusers_tpu.distributed import to_host_numpy
+
+    return to_host_numpy(
+        self._decode(self.dac_params, latents[:, :, :self.base_frames])
+    )[0, 0][:int(SAMPLE_RATE * seconds)]
 
   def __call__(self, prompt, seconds=10.0, negative_prompt="", steps=100, cfg_scale=4.0,
                shift=5.0, seed=0, append_duration=True):
@@ -235,8 +259,10 @@ def serve(gens, args):
   """``--requests``: one JSON object per line, ``{"prompt", "seconds"?, "seed"?, "tag"?}``,
   served ``len(gens)`` at a time (one per replica). Each request encodes its prompt."""
   import json
+  from diffusers_tpu.distributed import is_main_process
 
-  os.makedirs(args.out, exist_ok=True)
+  if is_main_process():
+    os.makedirs(args.out, exist_ok=True)
   with open(args.requests) as fh:
     requests = [json.loads(line) for line in fh if line.strip()]
   common = dict(seconds=args.seconds, negative_prompt=args.negative_prompt, steps=args.steps,
@@ -254,7 +280,8 @@ def serve(gens, args):
     jax.block_until_ready(g.encode(["warm-up", args.negative_prompt]))
   for th in warm:
     th.join()
-  print(f"warm-up (compile, {n} replicas in parallel): {time.perf_counter() - t0:.1f}s", flush=True)
+  if is_main_process():
+    print(f"warm-up (compile, {n} replicas in parallel): {time.perf_counter() - t0:.1f}s", flush=True)
   batches = []
   t_all = time.perf_counter()
   for start in range(0, len(requests), n):
@@ -265,13 +292,15 @@ def serve(gens, args):
     audios = run_concurrently(gens[:len(group)], group, **common)
     dt = time.perf_counter() - t0
     batches.append((dt, len(group)))
-    for index, (req, audio) in enumerate(zip(group, audios)):
-      save_wav(os.path.join(args.out, f"{req.get('tag', f'{start + index:04d}')}.wav"), audio)
-    print(f"requests {start}-{start + len(group) - 1}: {dt:.2f}s for {len(group)}", flush=True)
+    if is_main_process():
+      for index, (req, audio) in enumerate(zip(group, audios)):
+        save_wav(os.path.join(args.out, f"{req.get('tag', f'{start + index:04d}')}.wav"), audio)
+      print(f"requests {start}-{start + len(group) - 1}: {dt:.2f}s for {len(group)}", flush=True)
   warm = batches[1:] or batches
   per = sum(d for d, _ in warm) / sum(k for _, k in warm)
-  print(f"{len(requests)} requests in {time.perf_counter() - t_all:.1f}s; warm {per:.2f}s per clip "
-        f"({sum(d for d, _ in warm) / len(warm):.2f}s per batch of {n})", flush=True)
+  if is_main_process():
+    print(f"{len(requests)} requests in {time.perf_counter() - t_all:.1f}s; warm {per:.2f}s per clip "
+          f"({sum(d for d, _ in warm) / len(warm):.2f}s per batch of {n})", flush=True)
 
 
 def save_wav(path, audio, sample_rate=SAMPLE_RATE):
@@ -285,9 +314,12 @@ def save_wav(path, audio, sample_rate=SAMPLE_RATE):
 
 def bench(gen, reps=10, profile_dir=None):
   """Device time of one step and of the decode, synchronised."""
-  context = jax.device_put(gen.encode(["a dog barking duration: 10.0s", ""]),
-                           NamedSharding(gen.mesh, P("cfg")))
+  from diffusers_tpu.distributed import is_main_process, make_global_array
+
+  context = make_global_array(gen.encode(["a dog barking duration: 10.0s", ""]),
+                              NamedSharding(gen.mesh, P("cfg")))
   latents = gen._put(np.random.randn(1, 128, gen.frames).astype(np.float32), P())
+  latents_dac = latents[:, :, :gen.base_frames]
   args = (gen._put(jax_dit.time_sinusoid([500.0]), P()), context, gen._cos, gen._sin,
           gen._put(np.float32(-0.01), P()), gen._put(np.float32(4.0), P()))
 
@@ -301,27 +333,39 @@ def bench(gen, reps=10, profile_dir=None):
       out = fn()
     jax.block_until_ready(out)
     dt = (time.perf_counter() - t0) / n
-    print(f"{label:34s} {dt * 1e3:8.2f} ms", flush=True)
+    if is_main_process():
+      print(f"{label:34s} {dt * 1e3:8.2f} ms", flush=True)
     return dt
 
   s = timed("one CFG step (DiT x2 + CFG + Euler)", step, reps)
-  timed("DAC decode (30 s)", lambda: gen._decode(gen.dac_params, latents), 3)
+  timed("DAC decode (30 s)", lambda: gen._decode(gen.dac_params, latents_dac), 3)
   def encode_new():
     gen._prompts.clear()
     return gen.encode(["a dog barking duration: 10.0s", ""])
 
   timed("text encode (new prompt + negative)", encode_new, 3)
-  print(f"=> 100 steps = {100 * s:.2f} s")
+  if is_main_process():
+    print(f"=> 100 steps = {100 * s:.2f} s")
   if profile_dir:
-    jax.profiler.start_trace(profile_dir, create_perfetto_trace=True)
+    if is_main_process():
+      jax.profiler.start_trace(profile_dir, create_perfetto_trace=True)
     for _ in range(3):
       out = step()
     jax.block_until_ready(out)
-    jax.profiler.stop_trace()
-    print(f"trace: {profile_dir}")
+    if is_main_process():
+      jax.profiler.stop_trace()
+      print(f"trace: {profile_dir}")
 
 
 def main():
+  from diffusers_tpu.distributed import (
+      init_jax_distributed,
+      is_main_process,
+      make_2d_host_mesh,
+      sync_global_devices,
+  )
+
+  init_jax_distributed()
   p = argparse.ArgumentParser(description=__doc__,
                               formatter_class=argparse.RawDescriptionHelpFormatter)
   p.add_argument("--repo", default=REPO)
@@ -348,7 +392,8 @@ def main():
   p.add_argument("--output", default="moss_soundeffect.wav")
   p.add_argument("--compile-cache-dir", default="~/.cache/moss_soundeffect_jax")
   args = p.parse_args()
-  print(args)
+  if is_main_process():
+    print(args)
   if args.compile_cache_dir:
     cache = os.path.expanduser(args.compile_cache_dir)
     os.makedirs(cache, exist_ok=True)
@@ -364,18 +409,22 @@ def main():
   for r in range(args.replicas):
     group = devices[r * per:(r + 1) * per]
     cfg = args.cfg or (2 if per % 2 == 0 and args.cfg_scale != 1.0 else 1)
-    mesh = Mesh(mesh_utils.create_device_mesh((cfg, per // cfg), group), ("cfg", "tensor"))
-    print(f"replica {r}: chips {[d.id for d in group]}, mesh cfg={cfg} x {args.split}={per // cfg}, "
-          f"{group[0].device_kind}", flush=True)
+    mesh = make_2d_host_mesh(cfg, ("cfg", "tensor"), devices=group)
+    if is_main_process():
+      print(f"replica {r}: chips {[d.id for d in group]}, mesh cfg={cfg} x {args.split}={per // cfg}, "
+            f"{jax.local_devices()[0].device_kind}", flush=True)
     gens.append(Generator(args.repo, mesh, torchax.default_env(),
                           seq_parallel=args.split == "seq" and per // cfg > 1))
   gen = gens[0]
-  print(f"load: {time.perf_counter() - t0:.1f}s", flush=True)
+  if is_main_process():
+    print(f"load: {time.perf_counter() - t0:.1f}s", flush=True)
   if args.requests:
     serve(gens, args)
+    sync_global_devices("moss_soundeffect_serve_done")
     return
   if args.bench:
     bench(gen, profile_dir=args.profile)
+    sync_global_devices("moss_soundeffect_bench_done")
     return
   audio = None
   for i in range(args.runs):
@@ -383,10 +432,13 @@ def main():
     audio = gen(args.prompt, args.seconds, args.negative_prompt, args.steps, args.cfg_scale,
                 args.shift, args.seed)
     split = ", ".join(f"{k} {v:.2f}" for k, v in gen.times.items())
-    print(f"run {i}: {time.perf_counter() - t0:.2f}s ({split})"
-          + (" (includes compilation)" if i == 0 else ""), flush=True)
-  save_wav(args.output, audio)
-  print(f"wrote {args.output} ({len(audio) / SAMPLE_RATE:.1f} s)")
+    if is_main_process():
+      print(f"run {i}: {time.perf_counter() - t0:.2f}s ({split})"
+            + (" (includes compilation)" if i == 0 else ""), flush=True)
+  if is_main_process():
+    save_wav(args.output, audio)
+    print(f"wrote {args.output} ({len(audio) / SAMPLE_RATE:.1f} s)")
+  sync_global_devices("moss_soundeffect_done")
 
 
 if __name__ == "__main__":

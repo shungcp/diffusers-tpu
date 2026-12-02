@@ -108,6 +108,8 @@ def load(model, text_encoder_dir, mesh=None, spec_fn=param_spec, place=None,
   if int8 or keep_layers:
     raise NotImplementedError("int8 / keep_layers need the parallel loader")
 
+  from ...distributed import make_global_array
+
   loaded = 0
   for shard in shards:
     with safe_open(shard, framework="flax") as reader:
@@ -125,12 +127,12 @@ def load(model, text_encoder_dir, mesh=None, spec_fn=param_spec, place=None,
           raise ValueError(
               f"{key}: checkpoint {value.shape} vs model {want.shape}")
         if place is not None:
-          value = jax.device_put(value, place)
+          value = make_global_array(value, place)
         elif mesh is not None and spec_fn is not None:
           # 24 GiB unsharded would OOM chip 0, so the tower is split the
           # way the DiT is. `memory_kind` can park the split copy in host
           # memory rather than HBM.
-          value = jax.device_put(
+          value = make_global_array(
               value, NamedSharding(mesh, spec_fn(name.split("."), value.ndim),
                                    memory_kind=memory_kind))
         if hasattr(param, "value"):
@@ -159,6 +161,7 @@ def _load_parallel(model, shards, mesh, spec_fn, memory_kind, int8=False,
   import numpy as np
   import torch
   from jax.sharding import NamedSharding
+  from ...distributed import make_global_array
   from ...safetensors_io import safe_open
 
   def target(name):
@@ -196,8 +199,8 @@ def _load_parallel(model, shards, mesh, spec_fn, memory_kind, int8=False,
           sh = NamedSharding(mesh, spec_fn(parts, 2), memory_kind=memory_kind)
           sc_sh = NamedSharding(mesh, jax.sharding.PartitionSpec(),
                                 memory_kind=memory_kind)
-          out.append((name, (jax.device_put(q.numpy(), sh),
-                             jax.device_put(sc.numpy(), sc_sh))))
+          out.append((name, (make_global_array(q.numpy(), sh),
+                             make_global_array(sc.numpy(), sc_sh))))
           continue
         arr = (t.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
                if t.dtype == torch.bfloat16 else t.numpy())
@@ -207,7 +210,7 @@ def _load_parallel(model, shards, mesh, spec_fn, memory_kind, int8=False,
         from .jax_dit import cache_put
         # The module holds the embedding as a bare Param named `embed_tokens`.
         cache_put("embed_tokens" if name == "embed_tokens.weight" else name, arr)
-        out.append((name, jax.device_put(arr, NamedSharding(
+        out.append((name, make_global_array(arr, NamedSharding(
             mesh, spec_fn(name.split("."), arr.ndim), memory_kind=memory_kind))))
     return out
 

@@ -48,9 +48,15 @@ class AudioDecoder:
       import concurrent.futures
       self._cpu = (module, concurrent.futures.ThreadPoolExecutor(1))
       return
-    # The two stereo channels are independent batch items: one per chip
-    # when there are two.
-    devs = (devices if devices is not None else jax.devices())[:2]
+    # The two stereo channels are independent batch items: one per local chip
+    # when there are two. Always use local addressable devices so multi-host
+    # processes never place AudioDecoder on remote devices.
+    local_devs = list(jax.local_devices())
+    if devices is not None:
+      local_set = set(local_devs)
+      devs = [d for d in devices if d in local_set][:2] or local_devs[:2]
+    else:
+      devs = local_devs[:2]
     self._mesh = mesh = jax.sharding.Mesh(np.array(devs), ("b",))
     self._z_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(
         "b" if len(devs) == 2 else None))

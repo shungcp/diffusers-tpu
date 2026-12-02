@@ -46,9 +46,15 @@ def _auto_env():
   except Exception:
     import glob as _glob
     _vfio = _glob.glob("/dev/vfio/[0-9]*")
-    _hw_topo = "2,2,1,2" if (_world == 8 and len(_vfio) == 4) else (
-        "2,4,1" if _world == 8 else "1,1,1")
-  if not _topo or (_topo == "2,4,1" and _hw_topo == "2,2,1,2"):
+    if _world == 16 and len(_vfio) == 4:
+      _hw_topo = "2,2,2,2"
+    elif _world == 8 and len(_vfio) == 4:
+      _hw_topo = "2,2,1,2"
+    elif _world == 8:
+      _hw_topo = "2,4,1"
+    else:
+      _hw_topo = "1,1,1"
+  if not _topo or (_topo == "2,4,1" and len(_hw_topo.split(",")) == 4):
     _topo = _hw_topo
   os.environ["TORCH_TPU_TOPOLOGY"] = _topo
   if "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ:
@@ -380,7 +386,7 @@ def main():
   if not args.no_auto_env:
     _auto_env()
   # Defaults that depend on the chip; set after `_auto_env` names the topology.
-  v7x = os.environ.get("TORCH_TPU_TOPOLOGY") == "2,2,1,2"
+  v7x = len(os.environ.get("TORCH_TPU_TOPOLOGY", "").split(",")) == 4
   if args.post_attn_pipe is None:
     env = os.environ.get("DT_POST_ATTN_PIPE")
     args.post_attn_pipe = v7x if env is None else env == "1"
@@ -431,9 +437,17 @@ def main():
   if vl_host_meta.install():
     print("  [vl-host-meta] Qwen3-VL index metadata computed on host", flush=True)
 
-  from diffusers_tpu.backends.tp_h3 import init_parallel, shard_transformer
+  from diffusers_tpu.backends.tp_h3 import init_parallel_2d, shard_transformer
 
-  rank, world, all_reduce = init_parallel()
+  p2d = init_parallel_2d()
+  rank = p2d["rank"]
+  world = p2d["world"]
+  tp_rank = p2d["tp_rank"]
+  tp_size = p2d["tp_size"]
+  dp_rank = p2d["dp_rank"]
+  dp_size = p2d["dp_size"]
+  all_reduce = p2d["tp_all_reduce"]
+  all_gather = p2d["tp_all_gather"]
   transformer = getattr(pipe, pipe._dit_name)
   if args.pika_adapter:
     # Merged before any slicing: the adapter's matrices are full-width.
@@ -447,10 +461,10 @@ def main():
     # `--shard-adaln`: also shard the AdaLN projection (~43% of a block).
     # The gather restores the tensor exactly. Off by default.
     sliced = shard_transformer(
-        transformer, rank, world, all_reduce,
-        all_gather=getattr(init_parallel, "all_gather", None)
-        if args.shard_adaln else None)
-    print(f"tensor parallel: rank {rank} of {world}, {sliced} blocks sliced",
+        transformer, tp_rank, tp_size, all_reduce,
+        all_gather=all_gather if args.shard_adaln else None)
+    mesh_desc = f"dp={dp_rank}/{dp_size}, tp={tp_rank}/{tp_size}" if dp_size > 1 else f"rank {rank} of {world}"
+    print(f"tensor parallel: {mesh_desc} (global {rank}/{world}), {sliced} blocks sliced",
           flush=True)
     # Each torchrun process owns one chip, its device 0. torch_tpu 0.2.0
     # accepted `tpu:<rank>` and tagged it as device 0 anyway; 0.3.0 rejects an
@@ -518,9 +532,8 @@ def main():
     print("DiT via torch.compile(backend='tpu', dynamic=False)", flush=True)
 
   from diffusers_tpu.backends.tp_h3 import convert_transformer_linears
-  _ar_for_lin = all_reduce if world > 1 else None
-  _ag_for_lin = (getattr(init_parallel, "all_gather", None)
-                 if (world > 1 and args.shard_adaln) else None)
+  _ar_for_lin = all_reduce if tp_size > 1 else None
+  _ag_for_lin = all_gather if (tp_size > 1 and args.shard_adaln) else None
 
   manager = None
   if not args.no_offload:
@@ -646,7 +659,7 @@ def main():
     type(pipe)._execution_device = property(lambda _self, _d=dev: _d)
     print(f"  [cpu-text] execution device pinned to {dev}", flush=True)
   _res_text = (args.no_offload and getattr(args, "shard_text", False)
-               and os.environ.get("TORCH_TPU_TOPOLOGY") == "2,2,1,2")
+               and len(os.environ.get("TORCH_TPU_TOPOLOGY", "").split(",")) == 4)
   if args.free_text_after and not _res_text:
     _free_text_after_encode(pipe)
   elif _res_text:
@@ -1507,7 +1520,7 @@ def _stream_text_encoder(pipe, args):
 
     _res_text = (getattr(args, "no_offload", False)
                  and getattr(args, "shard_text", False)
-                 and os.environ.get("TORCH_TPU_TOPOLOGY") == "2,2,1,2")
+                 and len(os.environ.get("TORCH_TPU_TOPOLOGY", "").split(",")) == 4)
     if _res_text:
       encoder.to(torch.device("tpu"))
       print(f"text encoder: {len(node)} sharded layers resident on chip (v7x)",
@@ -1962,13 +1975,20 @@ def _shard_decode(vae, verbose=print):
   import torch
   import torch.distributed as dist
 
-  rank = int(os.environ.get("RANK", 0))
-  world = int(os.environ.get("WORLD_SIZE", 1))
+  from diffusers_tpu.backends.tp_h3 import init_parallel_2d
+
+  p2d = init_parallel_2d()
+  global_rank = p2d["rank"]
+  global_world = p2d["world"]
+  rank = p2d["tp_rank"]
+  world = p2d["tp_size"]
   if world == 1:
     verbose("  [shard-decode] single rank; not splitting", flush=True)
     return
-  # Results are gathered on the host, so use a separate gloo group (the
-  # default group uses the tpu backend).
+  # Results are gathered on the host via per-host /dev/shm; on multi-host
+  # (dp=2 x tp=8), each host splits all chunks across its 8 local TP ranks so
+  # host-0's /dev/shm holds every chunk for global rank 0 to assemble, while
+  # the global gloo barrier keeps all ranks synchronized across hosts.
   group = dist.new_group(backend="gloo")
   original = vae._decode
 
@@ -2013,7 +2033,7 @@ def _shard_decode(vae, verbose=print):
         frame_start = j * chunk_num_frames
         chunk = clip[:, :, frame_start:frame_start + chunk_num_frames]
         t = chunk[:, :, vae.frame_pre_padding:].to("cpu")
-        if _opt1 and rank0_only and rank == 0:
+        if _opt1 and rank0_only and global_rank == 0:
           got[(i, j)] = t
         elif _opt1:
           mine.append((i, j, None))
@@ -2037,7 +2057,7 @@ def _shard_decode(vae, verbose=print):
       if _tm:
         _t1 = time.perf_counter()
         torch.accelerator.synchronize()
-        verbose(f"  [dec-time] rank {rank} chunk {i}: dispatch {_t1 - _t0:.1f}s, "
+        verbose(f"  [dec-time] rank {global_rank} chunk {i}: dispatch {_t1 - _t0:.1f}s, "
                 f"done {time.perf_counter() - _t0:.1f}s", flush=True)
       if _opt1:
         _emit_clip(i, clip)
@@ -2084,7 +2104,7 @@ def _shard_decode(vae, verbose=print):
             os.replace(t_tmp, t_fin)
         del sub_rows
         if _tm:
-          verbose(f"  [dec-time] rank {rank} tail-chunk {i_tail} part {part_idx}/{ways}: "
+          verbose(f"  [dec-time] rank {global_rank} tail-chunk {i_tail} part {part_idx}/{ways}: "
                   f"done {time.perf_counter() - _t0:.1f}s", flush=True)
       else:
         all_rows = list(sub_rows)
@@ -2115,14 +2135,14 @@ def _shard_decode(vae, verbose=print):
         clip = vae._stitch_tiles(all_rows, yo, xo)
         if _tm:
           torch.accelerator.synchronize()
-          verbose(f"  [dec-time] rank {rank} tail-chunk {i_tail} stitched (1/{ways} tiles): "
+          verbose(f"  [dec-time] rank {global_rank} tail-chunk {i_tail} stitched (1/{ways} tiles): "
                   f"done {time.perf_counter() - _t0:.1f}s", flush=True)
         _emit_clip(i_tail, clip)
         del clip, all_rows, sub_rows
 
     _t2 = time.perf_counter()
     if os.environ.get("DT_DECODE_TIMING") == "1":
-      verbose(f"  [dec-time] rank {rank} to host {time.perf_counter() - _t2:.1f}s",
+      verbose(f"  [dec-time] rank {global_rank} to host {time.perf_counter() - _t2:.1f}s",
               flush=True)
     _t_cpu = time.perf_counter()
 
@@ -2160,11 +2180,11 @@ def _shard_decode(vae, verbose=print):
         except FileNotFoundError:
           pass
     if os.environ.get("DT_DECODE_TIMING") == "1":
-      verbose(f"  [dec-time] rank {rank} gather {time.perf_counter() - _t3:.1f}s",
+      verbose(f"  [dec-time] rank {global_rank} gather {time.perf_counter() - _t3:.1f}s",
               flush=True)
     if _st:
       _t_out = time.perf_counter()
-      verbose(f"  [stamp] rank {rank} decode start {_t_in % 10000:.1f} "
+      verbose(f"  [stamp] rank {global_rank} decode start {_t_in % 10000:.1f} "
               f"decoded+to host {_t_cpu % 10000:.1f} gathered {_t_out % 10000:.1f}",
               flush=True)
 
@@ -2204,7 +2224,7 @@ def _shard_decode(vae, verbose=print):
           for k in range(pad_tokens))
       dec = dec[:, :, :-pad_frames]
     if os.environ.get("DT_DECODE_TIMING") == "1":
-      verbose(f"  [dec-time] rank {rank} blend {time.perf_counter() - _t_blend:.1f}s", flush=True)
+      verbose(f"  [dec-time] rank {global_rank} blend {time.perf_counter() - _t_blend:.1f}s", flush=True)
     if host_post:
       return dec
     torch.set_num_threads(threads)
@@ -2219,7 +2239,7 @@ def _shard_decode(vae, verbose=print):
   # request (nothing after the decode touches the chip). 768p/345 decode
   # 9.0 -> 6.0 s on v7x-8.
   rank0_only = host_post
-  assemble = not rank0_only or rank == 0
+  assemble = not rank0_only or global_rank == 0
   if host_post:
     def decode_done():
       if rank0_only:
@@ -2227,7 +2247,7 @@ def _shard_decode(vae, verbose=print):
         dist.barrier(group=group)
     _postprocess_where_decoded(decode_done)
   vae._decode = _decode
-  verbose(f"  [shard-decode] rank {rank}/{world}, chunks split across ranks", flush=True)
+  verbose(f"  [shard-decode] rank {global_rank}/{global_world} (tp {rank}/{world}), chunks split across local ranks", flush=True)
 
 
 def _postprocess_where_decoded(done=lambda: None):
@@ -2462,3 +2482,6 @@ def _write(result, args):
 
 if __name__ == "__main__":
   main()
+  if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+    from diffusers_tpu.backends import tt_common
+    tt_common.finalize_tpu_dist()

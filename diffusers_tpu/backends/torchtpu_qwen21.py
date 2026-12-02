@@ -372,7 +372,8 @@ def main():
   # each variant into its own cached .bin entry.
   fused_qkv_a2a = args.fused_qkv_a2a
   if fused_qkv_a2a is None:
-    fused_qkv_a2a = os.environ.get("TORCH_TPU_TOPOLOGY") == "2,2,1,2"  # v7x
+    from .tt_common import is_v7x_topology
+    fused_qkv_a2a = is_v7x_topology()  # v7x (v7x-8 / v7x-16)
   if args.block_q is not None:
     os.environ["DT_OURS_BQ"] = str(args.block_q)
   else:
@@ -406,19 +407,31 @@ def main():
       print(f"{name:12s} {n / 1e9:5.2f}B", flush=True)
 
   # DiT and VAE to the chip; Qwen3-VL stays on the host on 1 chip, or sharded
-  # across 8 chips in multi-chip mode.
+  # across 8 intra-host chips in multi-chip mode (dp=2 x tp=8 on v7x-16).
   rank = 0
+  tp_rank = 0
+  tp_size = 1
+  dp_size = 1
+  tp_group_name = ""
   all_reduce = None
   full_blocks = None
   if world > 1 and args.ulysses:
     import copy
     full_blocks = [copy.deepcopy(b) for b in pipe.transformer.transformer_blocks]
   if world > 1:
-    from .tp_h3 import init_parallel
-    rank, world, all_reduce = init_parallel()
-    n = shard_qwen21(pipe.transformer, rank, world, all_reduce)
+    from .tp_h3 import init_parallel_2d
+    p2d = init_parallel_2d()
+    rank = p2d["rank"]
+    world = p2d["world"]
+    tp_rank = p2d["tp_rank"]
+    tp_size = p2d["tp_size"]
+    dp_size = p2d["dp_size"]
+    tp_group_name = p2d["tp_group_name"]
+    all_reduce = p2d["tp_all_reduce"]
+    n = shard_qwen21(pipe.transformer, tp_rank, tp_size, all_reduce)
     if rank == 0:
-      print(f"  [tp] {world} ranks: {n} blocks sharded", flush=True)
+      mesh_desc = f"dp={dp_size} x tp={tp_size}" if dp_size > 1 else f"{tp_size} ranks"
+      print(f"  [tp] {mesh_desc} (world={world}): {n} blocks sharded", flush=True)
   pipe.transformer = pipe.transformer.to(dev)
   pipe.vae = pipe.vae.to(dev)
 
@@ -428,7 +441,7 @@ def main():
         list(pipe.transformer.transformer_blocks),
         fp8=args.fp8,
         fp8_mode=args.fp8_mode,
-        post_fn=all_reduce,
+        post_fn=all_reduce if tp_size > 1 else None,
         fuse_qkv_mlp=False,
     )
     if rank == 0:
@@ -447,7 +460,7 @@ def main():
     # Eight ranks each encoding on the host CPU was 3.5 s of a 5.1 s request.
     # Sharded eight ways (64/8 q heads, 8/8 kv heads) Qwen3-VL is 2.2 GB a chip.
     from .tp_h3 import shard_text_encoder
-    shard_text_encoder(pipe.text_encoder, rank, world, all_reduce,
+    shard_text_encoder(pipe.text_encoder, tp_rank, tp_size, all_reduce,
                        verbose=(print if rank == 0 else (lambda *a, **kw: None)))
     pipe.text_encoder = pipe.text_encoder.to(dev)
 
@@ -515,8 +528,7 @@ def main():
     if qwen21_cached_fastpath.install(pipe.transformer) and rank == 0:
       print("  [dit] cached steps skip the per-step token-layout rebuild (DT_QWEN_CACHED_FASTPATH=0 to disable)",
             flush=True)
-    from .tp_h3 import init_parallel as _ip
-    install_ulysses(pipe.transformer, full_blocks, rank, world, _ip.group_name,
+    install_ulysses(pipe.transformer, full_blocks, tp_rank, tp_size, tp_group_name,
                     verbose=(print if rank == 0 else (lambda *a, **kw: None)),
                     aot_prefill=args.aot_prefill,
                     fused_qkv_a2a=fused_qkv_a2a)
@@ -562,6 +574,9 @@ def main():
   if rank == 0:
     out.save(args.output)
     print(f"wrote {args.output}", flush=True)
+  if world > 1:
+    from . import tt_common
+    tt_common.finalize_tpu_dist()
 
 
 if __name__ == "__main__":

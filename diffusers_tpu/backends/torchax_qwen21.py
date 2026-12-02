@@ -150,20 +150,53 @@ def _torch_conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1,
 
 
 def _shard_weight_dict(weight_dict, sharding_dict, mesh):
+  from ..distributed import make_global_array
+
   out = {}
   for k, v in weight_dict.items():
     for target, spec in sharding_dict.items():
       if re.fullmatch(target, k) is not None:
-        v.apply_jax_(jax.device_put, NamedSharding(mesh, P(*spec)))
+        v.apply_jax_(make_global_array, NamedSharding(mesh, P(*spec)))
         break
     else:
-      v.apply_jax_(jax.device_put, NamedSharding(mesh, P()))
+      v.apply_jax_(make_global_array, NamedSharding(mesh, P()))
     out[k] = v
   return out
 
 
+def _j2t_host(env, jarr):
+  """Multi-host safe JAX array -> CPU PyTorch tensor conversion."""
+  if jax.process_count() > 1 and isinstance(jarr, jax.Array):
+    import jax.numpy as jnp
+    import numpy as np
+    from ..distributed import to_host_numpy
+
+    arr_np = to_host_numpy(jarr)
+    if arr_np.dtype == jnp.bfloat16:
+      return torch.from_numpy(
+          np.ascontiguousarray(arr_np.view(np.uint16))
+      ).view(torch.bfloat16)
+    return torch.from_numpy(np.array(arr_np, copy=True))
+  return env.j2t_copy(jarr)
+
+
+def _to_xla_rep(env, t):
+  """Move a CPU/torchax tensor onto ``env._mesh`` replicated safely on multi-host."""
+  if jax.process_count() == 1 or getattr(env, "_mesh", None) is None:
+    return env.to_xla(t)
+  import torchax.tensor as tx
+  from ..distributed import make_global_array
+
+  rep = NamedSharding(env._mesh, P())
+  if isinstance(t, tx.Tensor):
+    return env.j2t_iso(make_global_array(t._elem, rep))
+  if torch.is_tensor(t):
+    return env.j2t_iso(make_global_array(t, rep))
+  return env.to_xla(t)
+
+
 def _move_module(module, env):
-  """Moves a module's weights onto the mesh, replicated.
+  """Moves a module's weights onto local CPU as torchax tensors before sharding.
 
   `state_dict()` covers params and persistent buffers only, but
   `torchax.compile` finds what to shard with `extract_all_buffers`, which
@@ -171,10 +204,10 @@ def _move_module(module, env):
   rope `inv_freq`. Anything still a plain CPU tensor at compile time raises
   `AttributeError: ... no attribute 'apply_jax_'` later, so walk the same way.
   """
-  with jax.default_device("cpu"):
-    sd = module.state_dict()
-    sd = env.to_xla(sd)
-    module.load_state_dict(sd, assign=True)
+  from ..distributed import torch_to_local_cpu_xla
+
+  sd = torch_to_local_cpu_xla(module.state_dict(), env)
+  module.load_state_dict(sd, assign=True)
   from torchax.interop import extract_all_buffers
 
   _, buffers = extract_all_buffers(module)
@@ -186,7 +219,7 @@ def _move_module(module, env):
     for p in prefix:
       owner = getattr(owner, p)
     try:
-      setattr(owner, attr, env.to_xla(tensor))
+      setattr(owner, attr, torch_to_local_cpu_xla(tensor, env))
     except Exception:  # pylint: disable=broad-except
       pass  # read-only property, not a real buffer
 
@@ -322,7 +355,7 @@ class _Prologue:
     def cpu(t):
       if t is None:
         return None
-      return self._env.j2t_copy(t._elem) if isinstance(t, tx.Tensor) else t
+      return _j2t_host(self._env, t._elem) if isinstance(t, tx.Tensor) else t
 
     img_mask = cpu(kwargs["img_mask"])
     enc_mask = cpu(kwargs.get("encoder_hidden_states_mask"))
@@ -344,15 +377,17 @@ class _Prologue:
                 "modulation_mask", "key_valid"):
         v = pre[k]
         if torch.is_tensor(v):
-          pre[k] = self._env.to_xla(v)
+          pre[k] = _to_xla_rep(self._env, v)
         elif isinstance(v, (tuple, list)):
-          pre[k] = type(v)(self._env.to_xla(x) if torch.is_tensor(x) else x
+          pre[k] = type(v)(_to_xla_rep(self._env, x) if torch.is_tensor(x) else x
                            for x in v)
       pre["_on_device"] = True
 
     out = self._core(
-        kwargs["hidden_states"], kwargs["encoder_hidden_states"],
-        kwargs["timestep"], pre["expand_idx"], pre["image_positions"],
+        _to_xla_rep(self._env, kwargs["hidden_states"]),
+        _to_xla_rep(self._env, kwargs["encoder_hidden_states"]),
+        _to_xla_rep(self._env, kwargs["timestep"]),
+        pre["expand_idx"], pre["image_positions"],
         pre["rotary_emb"], pre["modulation_mask"], pre["key_valid"],
         pad_tokens=pre["pad_tokens"], segments=pre["segments"],
     )
@@ -513,13 +548,13 @@ class Qwen3VLSplit:
 
   def _run_vision(self, visual, pixel_values, grid_thw):
     pre = self._vision_precompute(visual, grid_thw)
-    to = self._env.to_xla
+    to = functools.partial(_to_xla_rep, self._env)
     merged, deepstack = self._vision_core(
         to(pixel_values.type(visual.dtype)), to(pre["interp_indices"]),
         to(pre["interp_weights"]), to(pre["position_ids"]),
         to(pre["cu_seqlens"]))
-    merged = self._env.j2t_copy(merged._elem)
-    deepstack = self._env.j2t_copy(deepstack._elem)
+    merged = _j2t_host(self._env, merged._elem)
+    deepstack = _j2t_host(self._env, deepstack._elem)
     split = (grid_thw.prod(-1) // visual.config.spatial_merge_size**2).tolist()
     return torch.split(merged, split), list(deepstack)
 
@@ -594,7 +629,7 @@ class Qwen3VLSplit:
 
     def cpu(v):
       if isinstance(v, tx.Tensor):
-        return self._env.j2t_copy(v._elem)
+        return _j2t_host(self._env, v._elem)
       if isinstance(v, dict):
         return {k: cpu(x) for k, x in v.items()}
       if isinstance(v, (list, tuple)):
@@ -614,7 +649,7 @@ class Qwen3VLSplit:
     with torchax_paused():
       pre = self._host_prologue(kwargs)
 
-    to = self._env.to_xla
+    to = functools.partial(_to_xla_rep, self._env)
 
     def move(v):
       if torch.is_tensor(v):
@@ -665,11 +700,18 @@ class _VaeDecode(torch.nn.Module):
     return torch.clamp(out, min=-1.0, max=1.0)
 
 
-def _patch_vae_decode(pipe, compiled_decode):
+def _patch_vae_decode(pipe, compiled_decode, env=None, mesh=None):
   from diffusers.models.autoencoders.vae import DecoderOutput
 
   def decode(z, return_dict=True):
+    if env is not None:
+      z = _to_xla_rep(env, z)
     sample = compiled_decode(z)
+    if jax.process_count() > 1 and env is not None and mesh is not None:
+      import torchax.tensor as tx
+      from ..distributed import make_global_array
+      if isinstance(sample, tx.Tensor):
+        sample = env.j2t_iso(make_global_array(sample._elem, NamedSharding(mesh, P())))
     return DecoderOutput(sample=sample) if return_dict else (sample,)
 
   _expect(pipe.vae, "decode", "the VAE")
@@ -706,8 +748,17 @@ def parse_args():
 
 
 def main():
+  from ..distributed import (
+      init_jax_distributed,
+      is_main_process,
+      make_2d_host_mesh,
+      sync_global_devices,
+  )
+
+  init_jax_distributed()
   args = parse_args()
-  print(args)
+  if is_main_process():
+    print(args)
   torch.set_default_dtype(torch.bfloat16)
 
   # Without this a cold process pays the whole XLA compile -- 54 s for
@@ -720,7 +771,8 @@ def main():
     jax.config.update("jax_compilation_cache_dir", cache)
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
     jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
-    print(f"Compilation cache: {cache}")
+    if is_main_process():
+      print(f"Compilation cache: {cache}")
 
   from diffusers import QwenImage21Pipeline
 
@@ -733,11 +785,16 @@ def main():
 
   torchax.enable_globally()
   env = torchax.default_env()
-  mesh = Mesh(mesh_utils.create_device_mesh((jax.device_count(),)),
-              ("tensor",))
+  chips = jax.device_count()
+  if chips > 8 and chips % 8 == 0:
+    mesh = make_2d_host_mesh(chips // 8, ("cfg", "tensor"))
+  else:
+    mesh = Mesh(mesh_utils.create_device_mesh((chips,)),
+                ("tensor",))
   env._mesh = mesh
   env.default_device_or_sharding = NamedSharding(mesh, P())
-  print(f"Mesh: {jax.device_count()} chips on axis 'tensor'")
+  if is_main_process():
+    print(f"Mesh: {chips} chips, shape={dict(mesh.shape)}")
 
   _register_op_override(env, torch.nn.functional.conv2d,
                         functools.partial(_torch_conv2d, env=env))
@@ -759,7 +816,12 @@ def main():
 
   _move_module(pipe.vae, env)
   if not args.vae_decode_eager:
-    _patch_vae_decode(pipe, torchax.compile(_VaeDecode(pipe.vae)))
+    vae_compiled = torchax.compile(_VaeDecode(pipe.vae))
+    vae_compiled.params = _shard_weight_dict(vae_compiled.params, {}, mesh)
+    vae_compiled.buffers = _shard_weight_dict(vae_compiled.buffers, {}, mesh)
+    _patch_vae_decode(pipe, vae_compiled, env=env, mesh=mesh)
+  else:
+    _shard_weight_dict(pipe.vae.state_dict(), {}, mesh)
 
   if not args.text_encoder_cpu_only:
     te = pipe.text_encoder
@@ -781,12 +843,16 @@ def main():
       patch_vision_attention()
       _move_module(te.model.visual, env)
       vision_core = torchax.compile(Qwen3VLVisionCore(te.model.visual))
+      vision_core.params = _shard_weight_dict(vision_core.params, {}, mesh)
+      vision_core.buffers = _shard_weight_dict(vision_core.buffers, {}, mesh)
     _expect(pipe, "text_encoder", "the pipeline")
     pipe.text_encoder = Qwen3VLSplit(te, lm_core, env, vision_core)
-    print("Qwen3-VL: decoder sharded"
-          + (", vision tower replicated" if vision_core else ", vision on CPU"))
+    if is_main_process():
+      print("Qwen3-VL: decoder sharded"
+            + (", vision tower replicated" if vision_core else ", vision on CPU"))
   else:
-    print("Qwen3-VL: all on CPU")
+    if is_main_process():
+      print("Qwen3-VL: all on CPU")
 
   image = None
   if args.image:
@@ -859,10 +925,13 @@ def main():
     # stage, which serialises work the runtime otherwise overlaps and so
     # measures a different thing. The JAX pipeline can report a split
     # because it blocks between stages by construction.
-    print(f"run {i}: {dt:.2f}s{tag}", flush=True)
+    if is_main_process():
+      print(f"run {i}: {dt:.2f}s{tag}", flush=True)
 
-  out.save(args.output)
-  print(f"wrote {args.output}")
+  if is_main_process():
+    out.save(args.output)
+    print(f"wrote {args.output}")
+  sync_global_devices("torchax_qwen21_done")
 
 
 if __name__ == "__main__":

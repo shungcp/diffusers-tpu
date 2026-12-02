@@ -26,6 +26,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import nnx
 
 
@@ -349,6 +350,8 @@ def load_decoder(model, params, mesh=None, spec_for=None):
       node = node[int(part)] if part.isdigit() else getattr(node, part)
     return getattr(node, name.split(".")[-1])
 
+  from ...distributed import make_global_array
+
   for key, value in params.items():
     if not key.startswith(prefix):
       continue
@@ -361,10 +364,12 @@ def load_decoder(model, params, mesh=None, spec_for=None):
       skipped.append(key)
       continue
     want = param.value if hasattr(param, "value") else param[...]
-    value = jnp.asarray(value).astype(want.dtype).reshape(want.shape)
     if mesh is not None:
-      spec = (spec_for or decoder_spec)(name, value.ndim)
-      value = jax.device_put(value, jax.sharding.NamedSharding(mesh, spec))
+      spec = (spec_for or decoder_spec)(name, len(want.shape))
+      arr = np.asarray(value, dtype=jnp.dtype(want.dtype)).reshape(want.shape)
+      value = make_global_array(arr, jax.sharding.NamedSharding(mesh, spec))
+    else:
+      value = jnp.asarray(value).astype(want.dtype).reshape(want.shape)
     if hasattr(param, "value"):
       param.value = value
     else:
@@ -575,6 +580,8 @@ def load_encoder(model, params, mesh=None, spec_for=None):
       node = node[int(part)] if part.isdigit() else getattr(node, part)
     return getattr(node, name.split(".")[-1])
 
+  from ...distributed import make_global_array
+
   for key, value in params.items():
     if not key.startswith(prefix):
       continue
@@ -585,10 +592,12 @@ def load_encoder(model, params, mesh=None, spec_for=None):
       skipped.append(key)
       continue
     want = param.value if hasattr(param, "value") else param[...]
-    value = jnp.asarray(value).astype(want.dtype).reshape(want.shape)
     if mesh is not None and spec_for is not None:
-      value = jax.device_put(
-          value, jax.sharding.NamedSharding(mesh, spec_for(name, value.ndim)))
+      arr = np.asarray(value, dtype=jnp.dtype(want.dtype)).reshape(want.shape)
+      value = make_global_array(
+          arr, jax.sharding.NamedSharding(mesh, spec_for(name, len(want.shape))))
+    else:
+      value = jnp.asarray(value).astype(want.dtype).reshape(want.shape)
     if hasattr(param, "value"):
       param.value = value
     else:
@@ -615,9 +624,12 @@ CLIP_LENGTH = 17        # vae.config.clip_length
 TOKEN_DROP = 3          # vae.config.token_drop
 
 
-def load_quant_conv(model, params, prefix="quant_conv."):
+def load_quant_conv(model, params, prefix="quant_conv.", mesh=None):
   """Fill a `PostQuantConv` from `quant_conv.*` (48 channels) or
   `post_quant_conv.*` (24). Both are the same 1x1x1 pointwise conv."""
+  import jax
+  import jax.numpy as jnp
+
   seen = 0
   for key, value in params.items():
     if not key.startswith(prefix):
@@ -627,7 +639,14 @@ def load_quant_conv(model, params, prefix="quant_conv."):
       continue
     leaf = getattr(model, key[len(prefix):])
     want = leaf.value if hasattr(leaf, "value") else leaf[...]
-    leaf.value = jnp.asarray(value).astype(want.dtype).reshape(want.shape)
+    if mesh is not None:
+      from ...distributed import make_global_array
+
+      arr = np.asarray(value, dtype=jnp.dtype(want.dtype)).reshape(want.shape)
+      leaf.value = make_global_array(
+          arr, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+    else:
+      leaf.value = jnp.asarray(value).astype(want.dtype).reshape(want.shape)
     seen += 1
   if seen != 2:
     raise ValueError(f"{prefix} expected 2 tensors, found {seen}")
@@ -767,6 +786,11 @@ def _blend_tiles(flat, yo, xo, shard_axis=None, ndev=1):
   return res
 
 
+def _tile_axis_and_size(mesh):
+  ax = "tp" if "tp" in mesh.axis_names else mesh.axis_names[-1]
+  return ax, int(dict(mesh.shape)[ax])
+
+
 def tiled_decode(decode_one, z, tile_px=256, overlap_px=64,
                  ratio=SPATIAL_RATIO, batch=0, mesh=None):
   """`_decode_clip` with tiling on: decode each tile, blend, stitch.
@@ -792,12 +816,11 @@ def tiled_decode(decode_one, z, tile_px=256, overlap_px=64,
   )
   if mesh is not None and mesh.devices.size == 1 and not batch:
     batch = 4
-  if mesh is not None and mesh.devices.size > 1:
-    # Tiles split over the chips (weights replicated), the way
+  if mesh is not None and _tile_axis_and_size(mesh)[1] > 1:
+    # Tiles split over the intra-host TP axis (weights replicated), the way
     # `tiled_encode(mesh=)` does it: 28 tiles of a 768p chunk -> 4 a chip.
     n = len(cuts)
-    ndev = mesh.devices.size
-    ax = mesh.axis_names[0]
+    ax, ndev = _tile_axis_and_size(mesh)
     stacked = _extract_tiles(z, cuts, ratio, (-n) % ndev, ax)
     flat = jax.vmap(decode_one)(stacked)
     return _blend_tiles(flat, tuple(yo), tuple(xo), ax, ndev)
@@ -858,19 +881,21 @@ def tiled_encode(encode_one, x, tile_px=256, overlap_px=64,
   ncol = len(xs)
   if mesh is not None and mesh.devices.size == 1 and not batch:
     batch = 4
-  if mesh is not None and mesh.devices.size > 1:
-    # All tiles at once, split over the chips along the tile axis (one
-    # chip encoding 154 tiles of a 3584x2048 image takes ~90 s). Padded
-    # with copies of the last tile to a multiple of the chip count.
+  if mesh is not None and _tile_axis_and_size(mesh)[1] > 1:
+    # All tiles at once, split over the intra-host TP axis (one chip encoding
+    # 154 tiles of a 3584x2048 image takes ~90 s). Padded with copies of the
+    # last tile to a multiple of the TP axis size.
     from jax.sharding import NamedSharding, PartitionSpec as P
+    from ...distributed import make_global_array
+
     n = len(tiles)
-    ndev = mesh.devices.size
+    ax, ndev = _tile_axis_and_size(mesh)
     group = int(os.environ.get("DT_ENC_GROUP", "0")) * ndev
     if group and group < n:
       # Groups of DT_ENC_GROUP tiles a chip, one after another under
       # `lax.map`: as one program the 154-tile encode needs 34.7 GB of
       # temporaries at `high` precision.
-      sh = NamedSharding(mesh, P(mesh.axis_names[0]))
+      sh = NamedSharding(mesh, P(ax))
       stacked = jnp.stack(tiles + [tiles[-1]] * ((-n) % group))
       grouped = stacked.reshape((-1, group) + stacked.shape[1:])
       out = jax.lax.map(
@@ -879,14 +904,14 @@ def tiled_encode(encode_one, x, tile_px=256, overlap_px=64,
       flat = out.reshape((-1,) + out.shape[2:])[:n]
     else:
       stacked = jnp.stack(tiles + [tiles[-1]] * ((-n) % ndev))
-      sh = NamedSharding(mesh, P(mesh.axis_names[0]))
+      sh = NamedSharding(mesh, P(ax))
       if isinstance(stacked, jax.core.Tracer):
         # Under `jit` a `device_put` did not split the batch: every chip
         # encoded all the tiles. Constrain the input and the output instead.
         stacked = jax.lax.with_sharding_constraint(stacked, sh)
         flat = jax.lax.with_sharding_constraint(jax.vmap(encode_one)(stacked), sh)[:n]
       else:
-        stacked = jax.device_put(stacked, sh)
+        stacked = make_global_array(stacked, sh)
         flat = jax.vmap(encode_one)(stacked)[:n]
     rows = [[flat[i * ncol + j] for j in range(ncol)] for i in range(len(ys))]
   elif batch:
