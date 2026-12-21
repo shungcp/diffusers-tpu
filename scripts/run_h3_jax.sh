@@ -28,9 +28,13 @@ fi
 CC=${H3_COMPILE_CACHE:-$HOME/.cache/h3/jax_cc_$WF}
 mkdir -p "$CC"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
-export LIBTPU_INIT_ARGS=${LIBTPU_INIT_ARGS:-"--xla_tpu_dvfs_p_state=7 --xla_tpu_enable_latency_hiding_scheduler=true --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_async_collective_fusion_multiple_steps=true --xla_tpu_overlap_compute_collective_tc=true --xla_enable_async_all_gather=true --xla_tpu_enable_async_all_to_all=true"}
+export DT_JAX_QKV_MODE=${DT_JAX_QKV_MODE:-tp}
+export DT_JAX_QSLAB=${DT_JAX_QSLAB:-6}
+export DT_JAX_SLAB_CARRY=${DT_JAX_SLAB_CARRY:-1}
+export LIBTPU_INIT_ARGS=${LIBTPU_INIT_ARGS:-"--xla_tpu_dvfs_p_state=7 --xla_tpu_enable_latency_hiding_scheduler=true --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_async_collective_fusion_fuse_all_reduce=true --xla_tpu_enable_async_collective_fusion_multiple_steps=true --xla_tpu_overlap_compute_collective_tc=true --xla_enable_async_all_gather=true --xla_tpu_enable_async_all_to_all=true --xla_jf_spmd_threshold_for_windowed_einsum_mib=1000000 --xla_tpu_enable_sparse_core_collective_offload_all_reduce=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all=true --xla_tpu_enable_concurrent_sparse_core_offloading=true --xla_tpu_enable_sparse_core_offload_queuing_in_lhs=true --xla_tpu_scheduler_using_real_cost_model=true --xla_tpu_use_aggressive_scheduling=true --xla_tpu_enable_scheduler_memory_pressure_tracking=true --xla_tpu_scoped_vmem_limit_kib=65536"}
 exec "${PYTHON:-python}" -u -m diffusers_tpu.models.minimax_h3.jax_pipeline \
   --height 768 --width 1344 --num-frames 345 --steps 20 --chips 8 \
   --prompt "a red fox trotting through snow" --seed 42 \
   --warmup --torch-noise --vae-tile-overlap-px 32 --compile-cache "$CC" \
+  --segments --pad-sequence-to 2048 --adaln-host \
   ${LOSSY[@]+"${LOSSY[@]}"} "$@"

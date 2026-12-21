@@ -1,8 +1,8 @@
-# JAX and torchax backends (Python 3.12). Tested on TPU v6e-8 / v6e-1.
+# JAX and torchax backends (Python 3.12). Tested on TPU v6e-8 / v6e-1 / v7x-8.
 --extra-index-url https://download.pytorch.org/whl/cpu
 jax==0.12.1
 jaxlib==0.12.1
-libtpu==0.0.53.2
+libtpu==0.0.55
 flax==0.12.12
 torch==2.15.0+cpu        # torchax runs PyTorch model code on JAX; no torch compute on TPU
 torchax @ git+https://github.com/google/torchax@a83f8ca0   # main: PyPI 0.0.13 predates the torch>=2.13 fix (#102)

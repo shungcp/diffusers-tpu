@@ -145,7 +145,7 @@ class TorchaxTransformer(torch.nn.Module):
         + list(model.named_buffers())
     }
 
-  def use_native_dit(self) -> None:
+  def use_native_dit(self, block_q: int = 2048, block_kv: int = 4096) -> None:
     """Run the fifty blocks as the native JAX module, same weights.
 
     The native path is about 30% faster per call on eight chips (same
@@ -178,8 +178,8 @@ class TorchaxTransformer(torch.nn.Module):
 
     from ...kernels import splash as csa
 
-    local = functools.partial(csa.attention, scale=None, block_q=2048,
-                              block_kv=2048, block_kv_compute=2048,
+    local = functools.partial(csa.attention, scale=None, block_q=block_q,
+                              block_kv=block_kv, block_kv_compute=block_kv,
                               use_fixed_m=True)
 
     def sdpa(q, k, v):
@@ -1548,7 +1548,7 @@ def main() -> None:
   wrapped.profile_dir = args.profile
   wrapped.profile_call = args.profile_call
   if args.native_dit:
-    wrapped.use_native_dit()
+    wrapped.use_native_dit(block_q=args.block_q, block_kv=args.block_kv or KV_BLOCK)
   wrapped.sparse_window = args.sparse_window
   wrapped.sparse_dense_steps = args.sparse_dense_steps
   if args.sparse_window:

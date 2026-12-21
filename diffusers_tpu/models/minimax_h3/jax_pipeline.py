@@ -1014,6 +1014,29 @@ def main():
         with jax.default_matmul_precision("default"):
           return dit.on_tp_mesh(_local_sp, mesh, q, k, v, True,
                                 keep_heads=args.attn_keep_heads)
+
+      def _for_slab(s_i: int, e_i: int):
+        if s_i % _bq != 0 or e_i % _bq != 0:
+          return sdpa
+        sub_table = _table[s_i // _bq : e_i // _bq]
+        _local_sub = functools.partial(
+            sparse_splash.attention, scale=None, block_q=args.block_q,
+            block_kv=args.block_kv,
+            block_kv_compute=args.block_kv_compute or args.block_kv,
+            use_fixed_m=True,
+            qk_fp8=args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1",
+            pv_fp8=_pv_fp8, kv_table=sub_table)
+
+        def _call_sub(q, k, v):
+          if q.shape[2] != (e_i - s_i) or k.shape[2] != seq:
+            return sdpa(q, k, v)
+          k = k - jnp.mean(k, axis=2, keepdims=True)
+          with jax.default_matmul_precision("default"):
+            return dit.on_tp_mesh(_local_sub, mesh, q, k, v, True,
+                                  keep_heads=args.attn_keep_heads)
+        return _call_sub
+
+      sdpa_sparse.for_slab = _for_slab
     else:
       print("  [sparse] equivalent to dense (window covers the whole sequence), not applied", flush=True)
 
