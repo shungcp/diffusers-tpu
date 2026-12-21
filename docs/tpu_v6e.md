@@ -15,12 +15,12 @@
 
 ### 2.1 MiniMax-H3 — `768×1344`, 345 frames (14.4 s), 20 steps
 
-| Workflow / 模式 | JAX | `torchax` | `torch_tpu` |
+| Workflow / 模式 | JAX (`libtpu 0.0.55`) | `torchax` (`libtpu 0.0.55`) | `torch_tpu` (`libtpu 0.0.55`) |
 | :--- | :---: | :---: | :---: |
-| **text-to-video, lossless / 文生视频, 无损** | **110.0 s** | 110.0 s | 135.2 s |
-| **text-to-video, lossy / 文生视频, 有损** | **34.0 s** | 34.8 s | 43.2 s |
-| **reference-to-video, lossless / 参考图生视频, 无损** | **139.2 s** | 186.7 s | 189.0 s |
-| **reference-to-video, lossy / 参考图生视频, 有损** | **51.2 s** | 51.6 s | 78.0 s |
+| **text-to-video, lossless / 文生视频, 无损** | **90.2 s** *(was `104.6 / 110.0 s`)* | **103.5 s** *(pure traced; **98.6 s** `--native-dit`; was `109.0 / 110.0 s`)* | **97.5 s** *(`DT_TT_FSDP=1`, `k=6`, `aot-group 5`; was `122.3 / 124.0 s`)* |
+| **text-to-video, lossy / 文生视频, 有损** | **28.8 s** *(was `34.0 s`)* | 34.8 s | **32.1 s** *(`DT_TT_FSDP=1` + `SPARSE_SLAB_OPS`; was `39.5 / 43.2 s`)* |
+| **reference-to-video, lossless / 参考图生视频, 无损** | **139.2 s** | 186.7 s | 164.9 s |
+| **reference-to-video, lossy / 参考图生视频, 有损** | **51.2 s** | 51.6 s | 57.7 s |
 
 ### 2.2 Pika-H3-Flex — 6 steps, `768×1344`, 345 frames (with audio)
 
@@ -68,7 +68,37 @@ Rank 0 writes one copy that every rank loads (the per-rank copies differed only 
 > **Why `Opt-2` (`DT_RESIDENT_TEXT=1`) is disabled on `v6e-8`**:
 > Unlike `v7x-8` (95 GiB HBM per TensorCore device), each `v6e` chip has 32 GiB HBM. Keeping the `7.3 GiB` sharded Text Encoder resident alongside the `7.5 GiB` sharded DiT and VAE leaves insufficient HBM headroom for the `103,989`-token `768p` denoising activations, so `torchtpu_h3.py` enables `DT_RESIDENT_TEXT` automatically only on `v7x` (`TORCH_TPU_TOPOLOGY == "2,2,1,2"`).
 
-> **Two-slab post-attention pipeline (`--post-attn-pipe`) on `v6e-8`**: an early version (`52aba21`) ran out of HBM in the first 768p request. The current one, in the text-bucket path, runs at 768p but gains nothing (t2va 124.6 / 123.1 s vs 124.8 / 122.7 s without, 2026-11-24): the in-graph all-reduce is synchronous on `v6e`, so the slabs do not overlap. It is off by default on `v6e` and on by default on `v7x-8`.
+### 3.1 SparseCore Collective Offload + `TP-QKV / FSDP` + `Q-Slab` Overlap (2026-12-21, `libtpu 0.0.55`) / SparseCore 通信卸载与 `TP-QKV / FSDP + Q-Slab` 重叠优化
+
+Previously (`libtpu 0.0.52 / 0.0.53`), `--post-attn-pipe` gained nothing on `v6e-8` (`124.6 / 123.1 s` vs `124.8 / 122.7 s`) because default windowed einsum and synchronous TensorCore collectives prevented XLA from overlapping ICI collectives with TensorCore compute.
+
+Upgrading to **`libtpu 0.0.55`** and pairing three mechanisms unlocks near-complete compute/communication overlap across all three backends on `v6e-8` (`768×1344`, 345 frames, 20 steps, warm unprofiled wall-clock):
+
+1. **SparseCore Collective Offload & Scheduler Flags**: disable windowed einsum (`--xla_jf_spmd_threshold_for_windowed_einsum_mib=1000000`), enable SparseCore offload for `all_reduce`, `all_gather`, `2d_all_gather`, and `dense_all_to_all`, enable the 5 LHS/SparseCore concurrency flags (`concurrent_sparse_core_offloading`, `sparse_core_offload_queuing_in_lhs`, `scheduler_using_real_cost_model`, `use_aggressive_scheduling`, `enable_scheduler_memory_pressure_tracking`), and set `--xla_tpu_scoped_vmem_limit_kib=65536`.
+2. **TP-QKV + Block-Level FSDP `to_out` / `FFN` (Zero `all_reduce`)**: keep `Q/K/V` in head-sharded TP, gather `to_out` and `FFN` weights once per block on SparseCore (`99.5%` hidden behind compute), and keep `norm1`/`norm2`/segmented modulation/residual updates sharded across `1/8` of the sequence rows. This cuts per-block ICI volume `~3×` (`5.25 GB -> ~1.77 GB/block`) compared to pure Activation TP (`2× all_reduce`), and in `torch_tpu` eliminates the `aot-group 5` SplashAttention regression triggered by SparseCore `all_reduce`.
+3. **Q-Slab Attention + Post-Attention Pipelining (`k=6`, `SLAB_CARRY=1`)**: split the padded `Q` sequence into `k=6` aligned slabs (`block_q=2048`) so per-slab `all_to_all` / `all_gather` and post-attention `to_out` + SwiGLU FFN execute behind the next slab's `SplashAttention` (`sdpa_sparse.for_slab` preserves the same overlap in `--lossy` sparse mode).
+
+早期在 `libtpu 0.0.52 / 0.0.53` 下，`--post-attn-pipe` 在 `v6e-8` 上几乎无收益（`124.6 / 123.1 s` vs `124.8 / 122.7 s`），原因是默认的 windowed einsum 与同步 TensorCore 通信阻塞了计算/通信重叠。升级至 **`libtpu 0.0.55`** 并组合以下三项机制后，三大后端在 `v6e-8`（`768×1344`、345 帧、20 步，热请求墙钟）均实现接近硬件算力天花板的重叠效率：
+
+1. **SparseCore 集合通信卸载与调度参数**：关闭 windowed einsum（`threshold=1000000`），开启 `all_reduce`、`all_gather`、`2d_all_gather`、`dense_all_to_all` 的 SparseCore 卸载及 5 项 LHS/SparseCore 并发调度参数，并设置 `scoped_vmem=64 MiB`。
+2. **TP-QKV + 块级 FSDP `to_out` / `FFN`（零 `all_reduce`）**：`Q/K/V` 保持按头 TP，每块预先由 SparseCore `all_gather` 汇聚 `to_out` 与 `FFN` 权重（`99.5%` 被计算掩盖），同时 `norm1/norm2`/分段调制/残差更新仅在 `1/8` 序列行上执行；相比纯激活 TP（每块 2 次 `all_reduce`），单块 ICI 通信量降低约 `3×`（`5.25 -> 1.77 GB`），且在 `torch_tpu` 中彻底规避了 SparseCore `all_reduce` 在 `aot-group 5` 下触发的 SplashAttention 性能悬崖。
+3. **Q-Slab 注意力与后注意力流水（`k=6` + `SLAB_CARRY=1`）**：将补齐后的 `Q` 序列切为 `k=6` 段对齐 `block_q=2048` 的子块，把每段的 `all_to_all`/`all_gather` 及 `to_out` + SwiGLU FFN 隐藏在后续段的 `SplashAttention` 之后（`--lossy` 稀疏模式下由 `sdpa_sparse.for_slab` 无缝衔接）。
+
+| Backend / 后端 | Configuration / 优化配置 | Total (`run 1` / warm) | Breakdown (`denoise + decode`) | Speedup vs Same-Boot | Quality / Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **JAX** | `libtpu 0.0.53.2` baseline (`run_h3_jax.sh`) | `104.6 s` *(prior `110.0 s`)* | `98.9 + 5.0 s` | `1.000×` | Reference (`DiT_W 46.7 s`) |
+| **JAX** | `libtpu 0.0.55` + SparseCore/LHS flags + `vmem64` + `--segments` | `97.2 s` | `92.5 + 4.2 s` | `1.076×` | `PSNR 22.53 dB` (`DiT_W 35.6 s`) |
+| **JAX** | + `DT_JAX_QKV_MODE=fsdp`, `DT_JAX_QSLAB=2`, `DT_JAX_SLAB_CARRY=1` | `93.2 s` | `88.4 + 4.1 s` | `1.122×` | `PSNR 20.61 dB` |
+| **JAX (Champion)** | + **`DT_JAX_QKV_MODE=tp`, `DT_JAX_QSLAB=6`, `DT_JAX_SLAB_CARRY=1`** | **`90.2 s`** | **`85.1 + 4.2 s`** | **`1.160×`** *(`1.220×` vs `110.0 s`)* | `PSNR 22.01 dB`; XProf `89.65 ms/blk`, exposed comms only `2.80 ms/blk` (`3.1%`, **`96.6%`** of compute floor) |
+| **JAX (Lossy)** | Champion + `--cache-threshold 0.20 --sparse-window 16 --sparse-dense-steps 6` | **`28.8 s`** | **`22.7 + 4.2 s`** | **`1.181×`** *(vs `34.0 s`)* | `sdpa_sparse.for_slab` |
+| **`torch_tpu`** | `libtpu 0.0.53.2` baseline (`PIPE=0`, `aot-group 10`) | `122.3 s` *(prior `124.0 s`)* | — | `1.000×` | Reference |
+| **`torch_tpu`** | `libtpu 0.0.55` + `Q-slab k=6` + `SLAB_CARRY` + 2× SC `AR` + `aot-group 2` | `101.0 s` | — | `1.211×` | `PSNR 23.76 dB` (`aot-group >= 5` regresses to `106.5 s` with SC `AR`) |
+| **`torch_tpu` (Champion)** | + **`DT_TT_FSDP=1` (`TP-QKV + block FSDP`, zero `AR`, `k=6`, `aot-group 5`, `--no-pretranspose`)** | **`97.5 s`** | **`94.5 + 3.0 s`** | **`1.254×`** *(`1.272×` vs `124.0 s`)* | Compile `36.5 s`; `PSNR 18.31 dB`; `aot-group 2`: `100.4 s`, `aot-group 10`: `104.7 s`, `--pretranspose`: `98.0 s` |
+| **`torch_tpu` (Lossy)** | Champion + `SPARSE_SLAB_OPS` (`--cache-threshold 0.20 --sparse-window 16 --sparse-dense-steps 6`) | **`32.1 s`** | **`29.0 + 3.1 s`** | **`1.231×`** *(vs `39.5 s`)* | Beats prior JAX lossy (`34.0 s`) by `-1.9 s` |
+| **`torchax`** | `libtpu 0.0.53.2` baseline (`run_h3_torchax.sh`, `vmem96`, `SC_AG=false`) | `109.0 s` *(prior `110.0 s`)* | `decode 5.4 s` | `1.000×` | Warmup/compile `642.1 s` |
+| **`torchax`** | `libtpu 0.0.55` + SparseCore/LHS flags + `vmem64` + `pad2048` + `block_kv=4096` | `104.3 s` | `decode 4.1 s` | `1.045×` | Warmup `187.3 s` (`3.43×` faster compile), `PSNR 19.74 dB` |
+| **`torchax` (Pure Traced)** | + **`DT_QK_BARRIER=0`** | **`103.5 s`** | `decode 4.1 s` | **`1.053×`** | Warmup **`187.1 s`**, `PSNR 20.19 dB` |
+| **`torchax` (`--native-dit`)** | + **`--native-dit` (`block_kv=4096`, `TP-QKV + FSDP + Q-slab k=6`)** | **`98.6 s`** | `decode 4.1 s` | **`1.105×`** | Warmup **`183.7 s`** |
 
 ## 4. MiniMax-H3-Image on `v6e-8` / `v6e-8` 上的 MiniMax-H3-Image
 

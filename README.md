@@ -30,6 +30,14 @@ Newest first. Each entry links a date to what changed.
 
 最新的在最上面。每条记录写明日期和变化。
 
+- **2026-12-21** — **MiniMax-H3 across all 3 backends on TPU `v6e-8` & `v7x-8` (`libtpu 0.0.55` + SparseCore collective offload + `TP-QKV / FSDP` + `Q-slab k=6`)** ([v6e guide](docs/tpu_v6e.md#31-sparsecore-collective-offload--tp-qkv--fsdp--q-slab-overlap-2026-12-21-libtpu-0055--sparsecore-通信卸载与-tp-qkv--fsdp--q-slab-重叠优化), [v7x guide](docs/tpu_v7x.md#32-minimax-h3-7681344-345-frames-20-steps--libtpu-0055--sparsecore--tp-qkv--fsdp--q-slab-2026-12-21)): upgraded both `requirements/jax.txt` and `requirements/torchtpu.txt` to **`libtpu==0.0.55`** (`jax==0.12.1`, `diffusers==0.43.0`, `torch_tpu==0.2.0`), disabled windowed einsum, enabled SparseCore collective offload (`all_reduce`, `all_gather`, `2d_all_gather`, `dense_all_to_all`) + LHS/SparseCore concurrency scheduling flags, and added Q-slab pipelining (`k=6`, `SLAB_CARRY`) with `TP-QKV` + block-level FSDP `to_out`/`FFN` (eliminating `all_reduce`, cutting per-block ICI volume `~3×`) plus per-slab block-sparse attention (`sdpa_sparse.for_slab` in JAX, `SPARSE_SLAB_OPS` in `torch_tpu`). Steady-state `768×1344` 345-frame 20-step `t2va`:
+  - **TPU `v6e-8`**: **JAX** lossless `104.6 s` (same-boot) / `110.0 s` (prior) -> **`90.2 s`** (`89.65 ms/blk`, only `2.80 ms/blk` exposed comms = `96.6%` of compute floor), lossy `34.0 ->` **`28.8 s`**; **`torch_tpu`** lossless `122.3` / `124.0 ->` **`97.5 s`** (`DT_TT_FSDP=1`, `aot-group 5`, `1.25–1.27×`), lossy `39.5 ->` **`32.1 s`** (`1.23×`); **`torchax`** lossless `109.0` / `110.0 ->` **`103.5 s`** pure traced (**`98.6 s`** `--native-dit`) with warmup/compile cut **`642 -> 187 s`** (`3.43×`).
+  - **TPU `v7x-8`**: **JAX** lossless `80.2 s` (same-boot) / `88.0–90.3 s` (prior) -> **`70.4 s`**, lossy `32.0 s` CLI / `28.3 s` server -> **`22.4 s`**; **`torch_tpu`** lossless `85.1 ->` **`76.6 s`** (`SC AR`, `aot-group 10`) / **`76.7–77.1 s`** (`DT_TT_FSDP=1`, `aot-group 10/5`, `29.7 s` compile at `aot-group 5`), lossy `26.9 ->` **`24.2 s`**; **`torchax`** lossless `128.5 ->` **`81.7 s`** (`1.57×`, warmup `183.8 s`).
+
+  **2026-12-21** — **MiniMax-H3 在 TPU `v6e-8` 与 `v7x-8` 上三大后端全面提速（`libtpu 0.0.55` + SparseCore 通信卸载 + `TP-QKV / FSDP` + `Q-slab k=6`）**([v6e 指南](docs/tpu_v6e.md#31-sparsecore-collective-offload--tp-qkv--fsdp--q-slab-overlap-2026-12-21-libtpu-0055--sparsecore-通信卸载与-tp-qkv--fsdp--q-slab-重叠优化), [v7x 指南](docs/tpu_v7x.md#32-minimax-h3-7681344-345-frames-20-steps--libtpu-0055--sparsecore--tp-qkv--fsdp--q-slab-2026-12-21)):将 `requirements/jax.txt` 与 `requirements/torchtpu.txt` 统一升级至 **`libtpu==0.0.55`**（`jax==0.12.1`、`diffusers==0.43.0`、`torch_tpu==0.2.0`），关闭 windowed einsum 并开启 SparseCore 集合通信卸载（`all_reduce` / `all_gather` / `2d_all_gather` / `dense_all_to_all`）与 LHS/SparseCore 并发调度参数，实现 `Q-slab`（`k=6` + `SLAB_CARRY`）配合 `TP-QKV` + 块级 FSDP `to_out`/`FFN`（零 `all_reduce`，单块 ICI 通信量降低约 `3×`），并补齐按 slab 切分的块稀疏注意力（JAX `sdpa_sparse.for_slab`、`torch_tpu` `SPARSE_SLAB_OPS`）。`768×1344` 345 帧 20 步文生视频稳态实测：
+  - **TPU `v6e-8`**：**JAX** 无损由 `104.6 s`（同开机）/ `110.0 s`（旧版）降至 **`90.2 s`**（`89.65 ms/块`，暴露通信仅 `2.80 ms/块`，达硬件算力天花板的 `96.6%`），有损 `34.0 ->` **`28.8 s`**；**`torch_tpu`** 无损由 `122.3` / `124.0` 降至 **`97.5 s`**（`DT_TT_FSDP=1`、`aot-group 5`，提速 `1.25–1.27×`），有损 `39.5 ->` **`32.1 s`**（`1.23×`）；**`torchax`** 无损由 `109.0` / `110.0` 降至 **`103.5 s`**（纯追踪；`--native-dit` **`98.6 s`**），编译预热由 **`642 -> 187 s`**（提速 `3.43×`）。
+  - **TPU `v7x-8`**：**JAX** 无损由 `80.2 s`（同开机）/ `88.0–90.3 s`（旧版）降至 **`70.4 s`**，有损由 `32.0 s`（CLI）/ `28.3 s`（服务端）降至 **`22.4 s`**；**`torch_tpu`** 无损由 `85.1` 降至 **`76.6 s`**（`SC AR`、`aot-group 10`）/ **`76.7–77.1 s`**（`DT_TT_FSDP=1`、`aot-group 10/5`，`aot-group 5` 编译仅 `29.7 s`），有损 `26.9 ->` **`24.2 s`**；**`torchax`** 无损由 `128.5` 降至 **`81.7 s`**（`1.57×`，预热 `183.8 s`）。
+
 - **2026-12-01** — **Qwen-Image-2.1 on torch_tpu, v6e-8: 1.02 -> 0.86 s at 1024x1024, bit-identical.** diffusers rebuilds the joint text/image token layout on every denoising step with operations that make the host wait for the device (a tensor-repeats `repeat_interleave`, a boolean-mask scatter, `nonzero`), so host dispatch and device compute ran back to back. The layout is the same on all 19 KV-cached steps, so it is now computed once per generation, and a cached step only embeds the target image's latents (`diffusers_tpu/backends/qwen21_cached_fastpath.py`; `DT_QWEN_CACHED_FASTPATH=0` turns it off). Same output to the bit with CFG (1.87 -> 1.53 s), image editing (1.66 -> 1.44 s) and at 768x768 (0.77 -> 0.63 s). This also removes the 10% denoising gap torch_tpu 0.3.0 had against 0.2.0 (0.86 s on both). The VAE decoder's DupUp3D shortcut is rewritten for all torch_tpu versions: 11-24 s less cold start for about 0.01 s more per image, and no out-of-memory with torch_tpu 0.3.0 (upstream fix: google-pytorch/torch_tpu#7271).
 
   **2026-12-01** — **Qwen-Image-2.1 torch_tpu,v6e-8:1024x1024 从 1.02 降到 0.86 秒,逐位一致。** diffusers 每一步去噪都重建一遍文本/图像 token 布局,用到的操作(张量作重复次数的 `repeat_interleave`、布尔掩码赋值、`nonzero`)都要求主机等设备,主机下发和设备计算只能串行。19 个 KV cache 步的布局都一样,现在每次生成只算一次,cached 步也只对目标图的 latent 做嵌入(`diffusers_tpu/backends/qwen21_cached_fastpath.py`;`DT_QWEN_CACHED_FASTPATH=0` 关闭)。开 CFG(1.87 -> 1.53 秒)、图像编辑(1.66 -> 1.44 秒)、768x768(0.77 -> 0.63 秒)均逐位一致。torch_tpu 0.3.0 比 0.2.0 去噪慢 10% 的问题也随之消失(两者都是 0.86 秒)。VAE 解码器的 DupUp3D 改写对所有 torch_tpu 版本默认开启:冷启动省 11–24 秒,每张图多约 0.01 秒,并消除 torch_tpu 0.3.0 下的显存溢出(上游修复:google-pytorch/torch_tpu#7271)。
@@ -223,22 +231,22 @@ Measured 2026-11-02 to 2026-11-04 on a TPU v6e-8 (8 chips); warm requests, with 
 
 测于 2026-11-02 至 2026-11-04,TPU v6e-8(8 个 chip);均为热请求时间,模型已加载并编译完成。torch_tpu 一列于 2026-11-21 重测(两次暖请求平均,按每次都是新提示词、新参考图计,不命中两个请求缓存)。
 
-Software: JAX backend jax 0.12.1, libtpu 0.0.53.2, diffusers 0.43.0, torch 2.15 with torchax main (2026-11-30: same speed on every model as jax 0.12.0.1 / libtpu 0.0.52); torch_tpu backend torch_tpu 0.2.0, libtpu 0.0.52, diffusers `875373a` (see `requirements/`).
+Software: JAX / torchax backend `jax 0.12.1`, **`libtpu 0.0.55`**, `diffusers 0.43.0`, `torch 2.15` + `torchax` main (upgraded 2026-12-21 from `libtpu 0.0.53.2`); `torch_tpu` backend `torch_tpu 0.2.0`, `jax 0.12.1`, **`libtpu 0.0.55`**, `diffusers 0.43.0` (upgraded 2026-12-21 from `libtpu 0.0.53`; see `requirements/`).
 
-软件版本:JAX 后端 jax 0.12.1、libtpu 0.0.53.2、diffusers 0.43.0、torch 2.15 + torchax 主干(2026-11-30 升级:各模型速度与 jax 0.12.0.1 / libtpu 0.0.52 持平);torch_tpu 后端 torch_tpu 0.2.0、libtpu 0.0.52、diffusers `875373a`(见 `requirements/`)。
+软件版本:JAX / torchax 后端 `jax 0.12.1`、**`libtpu 0.0.55`**、`diffusers 0.43.0`、`torch 2.15` + `torchax` 主干（2026-12-21 自 `libtpu 0.0.53.2` 升级）；`torch_tpu` 后端 `torch_tpu 0.2.0`、`jax 0.12.1`、**`libtpu 0.0.55`**、`diffusers 0.43.0`（2026-12-21 自 `libtpu 0.0.53` 升级；见 `requirements/`）。
 
 ### MiniMax-H3 — 768x1344, 345 frames (14.4 s), 20 steps
 
 | | JAX | torchax | torch_tpu |
 |---|---|---|---|
-| text-to-video, lossless / 文生视频,无损 | **110.0 s** | 110.0 s | 124.0 s |
-| text-to-video, lossy / 文生视频,有损 | **34.0 s** | 34.8 s | 39.5 s |
+| text-to-video, lossless / 文生视频,无损 | **90.2 s** *(was 110.0 s)* | **103.5 s** *(**98.6 s** `--native-dit`; was 110.0 s)* | **97.5 s** *(was 124.0 s)* |
+| text-to-video, lossy / 文生视频,有损 | **28.8 s** *(was 34.0 s)* | 34.8 s | **32.1 s** *(was 39.5 s)* |
 | reference-to-video, lossless / 参考图生视频,无损 | **139.2 s** | 186.7 s | 164.9 s |
 | reference-to-video, lossy / 参考图生视频,有损 | **51.2 s** | 51.6 s | 57.7 s |
 
-JAX times include decoding the audio; the two lossless JAX numbers were measured before it was added (about 0.1 s more). torch_tpu was measured on 2026-11-23 with text buckets on (the default). Steady-state times vary by about 3% between boots of the same machine; compare runs from one boot.
+The text-to-video rows were re-measured on 2026-12-21 with `libtpu 0.0.55`, SparseCore collective offload, and `Q-slab k=6` + `TP-QKV / FSDP` (`run_h3_jax.sh`, `run_h3_torchax.sh`, `run_h3_torchtpu.sh`); JAX times include audio decoding. Steady-state times vary by about 3% between boots of the same machine; compare runs from one boot (same-boot `libtpu 0.0.53.2` baselines on this machine: JAX `104.6 s`, `torchax` `109.0 s`, `torch_tpu` `122.3 s`).
 
-JAX 的时间包含音频解码;两个无损 JAX 数字是加入音频解码之前测的(会多约 0.1 秒)。torch_tpu 测于 2026-11-23,文本分桶开启(默认)。同一台机器不同开机之间稳态时间约有 3% 波动;比较请用同一次开机的结果。
+文生视频两行于 2026-12-21 在 `libtpu 0.0.55` + SparseCore 通信卸载 + `Q-slab k=6` / `TP-QKV + FSDP` 下重测（对应 `run_h3_jax.sh`、`run_h3_torchax.sh`、`run_h3_torchtpu.sh`）；JAX 时间包含音频解码。同一台机器不同开机之间稳态时间约有 3% 波动，比较请以同开机基线为准（同开机 `libtpu 0.0.53.2` 基线：JAX `104.6 s`、`torchax` `109.0 s`、`torch_tpu` `122.3 s`）。
 
 "Lossy" skips a DiT call while the timestep embedding barely changes, and lets each video frame attend only to nearby frames.
 
@@ -473,39 +481,39 @@ Parentheses show `(denoise + video decode)` in seconds. On a v7x-8, a 15-second 
 
 #### MiniMax-H3 — 768x1344, 345 frames (14.4 s), 20 steps
 
-Measured 2026-11-04, before the audio decode and the faster video decode; 8-device lossy text-to-video is now 32.0 s (27.9 + 3.6) steady state with audio.
+8-device (`v7x-8`) text-to-video numbers were updated on 2026-12-21 with `libtpu 0.0.55` + SparseCore collective offload + `TP-QKV / FSDP` + `Q-slab k=6` (with audio; 2- and 4-device columns are from 2026-11-04).
 
-测于 2026-11-04,早于音频解码和视频解码加速;8 个 device 有损文生视频现在为 32.0 秒(27.9 + 3.6,稳态,含音频)。
+8 个 device（`v7x-8`）的文生视频数据于 2026-12-21 基于 `libtpu 0.0.55` + SparseCore 卸载 + `TP-QKV / FSDP` + `Q-slab k=6` 更新（含音频；2/4 device 列测于 2026-11-04）。
 
 | | 2 devices / 2 个 device | 4 devices / 4 个 device | 8 devices (v7x-8) / 8 个 device |
 |---|---|---|---|
-| text-to-video, lossy / 文生视频,有损 ¹ | **111.1 s** (93.9 + 12.9) | **68.5 s** (54.0 + 9.7) | **44.8 s** (33.6 + 6.6) |
-| text-to-video, lossless / 文生视频,无损 | **305.8 s** (289.0 + 12.8) | **170.3 s** (156.6 + 9.6) | **90.3 s** (79.4 + 6.6) ³ |
+| text-to-video, lossy / 文生视频,有损 ¹ | **111.1 s** (93.9 + 12.9) | **68.5 s** (54.0 + 9.7) | **22.4 s** (17.6 + 2.6) *(was 32.0 s CLI / 28.3 s server)* |
+| text-to-video, lossless / 文生视频,无损 | **305.8 s** (289.0 + 12.8) | **170.3 s** (156.6 + 9.6) | **70.4 s** (66.5 + 2.6) ³ *(was 90.3 s CLI / 88.0 s server)* |
 | reference-to-video, lossy / 参考图生视频,有损 ¹ | **137.4 s** (119.1 + 12.8) | **83.0 s** (67.6 + 9.7) | **52.6 s** (41.4 + 6.6) |
 | reference-to-video, lossless / 参考图生视频,无损 | — | — | **101.9 s** (91.2 + 6.6) |
 
-¹ Measured with `--sparse-window 2 --sparse-dense-steps 6 --cache-threshold 0.08` (11 of 19 DiT calls run). ¹ 使用 `--sparse-window 2 --sparse-dense-steps 6 --cache-threshold 0.08` 测得(19 次 DiT 调用中执行 11 次)。
+¹ 2/4-device columns used `--sparse-window 2 --sparse-dense-steps 6 --cache-threshold 0.08`; the updated 8-device lossy row uses the default `--cache-threshold 0.20 --sparse-window 16 --sparse-dense-steps 6` (`sdpa_sparse.for_slab`). ¹ 2/4 device 列使用 `--sparse-window 2 --sparse-dense-steps 6 --cache-threshold 0.08`；更新后的 8 device 有损行使用默认 `--cache-threshold 0.20 --sparse-window 16 --sparse-dense-steps 6`（`sdpa_sparse.for_slab`）。
 
 ² `--pallas-ffn` (a sequence-tiled Pallas SwiGLU FFN kernel) is opt-in. It was slower than XLA on 1 and 2 devices and on long sequences, and where it is faster (8 devices, 480x832, 141 frames: 0.2 s) the output drifts (DINO 0.943). ² `--pallas-ffn`(序列分块 Pallas SwiGLU FFN kernel)需要手动开启。它在 1、2 个 device 和长序列上比 XLA 慢;唯一更快的场景(8 个 device、480x832、141 帧,快 0.2 秒)输出会漂移(DINO 0.943)。
 
-³ On a v7x-8 (8 devices), `torchax` lossless text-to-video takes 128.5 s. ³ 在 v7x-8(8 个 device)上,`torchax` 无损文生视频为 128.5 秒。
+³ On a v7x-8 (8 devices), `torchax` lossless text-to-video takes **81.7 s** on `libtpu 0.0.55` (warmup `183.8 s`; was `128.5 s`). ³ 在 v7x-8（8 个 device）上，`torchax` 无损文生视频在 `libtpu 0.0.55` 下为 **81.7 秒**（编译预热 `183.8 s`；此前为 `128.5 s`）。
 
 #### torch_tpu on a v7x-8 — 768x1344, 345 frames, 20 steps / v7x-8 上的 torch_tpu
 
-Measured 2026-11-24 with the v7x-8 defaults (two-slab post-attention pipeline, kv block 4096; bf16, text buckets on), same settings as the v6e-8 table above. "Steady" repeats the prompt; "new prompt" is a new length in the same 256-token bucket, same process.
+Text-to-video rows updated 2026-12-21 with `libtpu 0.0.55`, SparseCore collective offload, and `Q-slab k=6` + `DT_TT_FSDP=1` (`aot-group 5`, `--kv-block 4096`, `SPARSE_SLAB_OPS`, text-bucket `256`). Reference-to-video and "new prompt" columns are from 2026-11-24 (`libtpu 0.0.52`, 2-slab pipe).
 
-测于 2026-11-24,使用 v7x-8 默认配置(两段注意力后流水、kv 块 4096;bf16,文本分桶开启),设置与上面 v6e-8 的表相同。"稳态"是同一提示词再来一次;"新提示词"是同一进程里同一 256 token 桶内的新长度。
+文生视频两行于 2026-12-21 更新为 `libtpu 0.0.55` + SparseCore 卸载 + `Q-slab k=6` / `DT_TT_FSDP=1`（`aot-group 5`、`--kv-block 4096`、`SPARSE_SLAB_OPS`、文本分桶 `256`）。参考图生视频与"新提示词"列测于 2026-11-24（`libtpu 0.0.52`、两段流水）。
 
 | | steady / 稳态 | new prompt / 新提示词 | v6e-8 steady / v6e-8 稳态 |
 |---|---|---|---|
-| text-to-video, lossless / 文生视频,无损 | **85.1 s** | 88.6 s | 124.0 s |
-| text-to-video, lossy / 文生视频,有损 | **26.9 s** | 30.6 s | 39.5 s |
+| text-to-video, lossless / 文生视频,无损 | **76.6–77.1 s** *(was 85.1 s)* | 88.6 s *(prior 2-slab)* | **97.5 s** *(was 124.0 s)* |
+| text-to-video, lossy / 文生视频,有损 | **24.2 s** *(was 26.9 s)* | 30.6 s *(prior 2-slab)* | **32.1 s** *(was 39.5 s)* |
 | reference-to-video, lossless / 参考图生视频,无损 | **96.2 s** | 101.1 s | 164.9 s |
 | reference-to-video, lossy / 参考图生视频,有损 | **31.9 s** | 37.6 s | 57.7 s |
 
-The JAX server (bf16, `--block-kv 4096`) on the same v7x-8 takes 88.0 s lossless and 28.3 s lossy for text-to-video. Without the pipeline (`--no-post-attn-pipe`) torch_tpu takes 93.0 / 29.9 / 105.0 / 35.2 s.
+At `aot-group 10` on `v7x-8`, `torch_tpu` reaches **76.6 s** (`DT_TT_FSDP=0`, `SC AR`, `--pretranspose`) and **76.7 s** (`DT_TT_FSDP=1`); `aot-group 5` (`run_h3_torchtpu.sh` default) runs **77.1 s** while cutting compile time from `51.3 -> 29.7 s`. Native JAX (`libtpu 0.0.55`) on the same `v7x-8` takes **70.4 s** lossless and **22.4 s** lossy.
 
-同一台 v7x-8 上 JAX 服务端(bf16,`--block-kv 4096`)文生视频无损 88.0 秒、有损 28.3 秒。关掉流水(`--no-post-attn-pipe`)时 torch_tpu 为 93.0 / 29.9 / 105.0 / 35.2 秒。
+在 `v7x-8` 上，`aot-group 10` 可达 **76.6 s**（`DT_TT_FSDP=0`、`SC AR`、`--pretranspose`）与 **76.7 s**（`DT_TT_FSDP=1`）；`run_h3_torchtpu.sh` 默认的 `aot-group 5` 为 **77.1 s**，同时把编译时间由 `51.3` 缩短至 `29.7 s`。同一台 `v7x-8` 上原生 JAX（`libtpu 0.0.55`）文生视频无损 **70.4 s**、有损 **22.4 s**。
 
 ### MOSS-Image — 50 steps, CFG 3, torchax backend
 
