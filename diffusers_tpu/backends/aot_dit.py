@@ -84,6 +84,19 @@ def _flat_group(modules, hidden_states, *rest, **kwargs):
   for m in modules:
     fwd = m.__dict__.get("_aot_fwd") or type(m).forward
     hidden_states = fwd(m, hidden_states, *rest, **kwargs)
+  if (isinstance(hidden_states, tuple) and len(hidden_states) == 2
+      and hidden_states[0] == "fsdp_slabs"):
+    from diffusers_tpu.backends.tp_h3 import init_parallel as _ip
+    from diffusers_tpu.backends.tt_common import all_gather_wait as _agw
+    _slabs = hidden_states[1]
+    _gname = getattr(_ip, "group_name", None)
+    _world = int(os.environ.get("WORLD_SIZE", "1"))
+    _full = [
+        _agw(s.squeeze(0), _world, _gname).unsqueeze(0) for s in _slabs[:-1]
+    ] + [_slabs[-1]]
+    hidden_states = torch.cat(_full, dim=1)
+  elif isinstance(hidden_states, list):
+    hidden_states = torch.cat(hidden_states, dim=1)
   return hidden_states
 
 

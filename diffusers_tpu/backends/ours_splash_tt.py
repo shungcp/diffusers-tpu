@@ -40,6 +40,7 @@ QK_FP8 = os.environ.get("DT_OURS_QK_FP8") == "1"
 PV_FP8 = os.environ.get("DT_OURS_PV_FP8") == "1"
 # Sparse op to use, or None for dense. Set by sparse_attn_tt before each DiT call.
 SPARSE_OP = None
+SPARSE_SLAB_OPS = None
 SPARSE_SEQ: int = 0
 
 
@@ -107,6 +108,42 @@ def _op_for(bq: int, bkv: int, fixed_m: bool):
   return op
 
 
+QSLAB_V = 0  # set eagerly by text_bucket_tt (bulk video rows)
+
+
+def _qslab_cuts(S: int):
+  """Row cuts matching text_bucket_tt's K-slab pipeline, or None."""
+  if os.environ.get("DT_QSLAB_ATTN") != "1":
+    return None
+  k = int(os.environ.get("DT_POST_ATTN_SLABS", "2"))
+  if k <= 2:
+    return None
+  V = QSLAB_V
+  if V <= 0:
+    return None
+  al = int(os.environ.get("DT_POST_ATTN_ALIGN", "4096"))
+  step = max(al, ((V // k) // al) * al)
+  return [i * step for i in range(k)] + [S]
+
+
+def run_qslab_item(pkg, idx: int):
+  """Execute one Q-slab attention call from a lazy package, returning `(B, L_i, H*D)`."""
+  _, q_src, key, value, kv, op_fn, cuts, q_dtype = pkg
+  qi = q_src[idx] if isinstance(q_src, list) else q_src[:, :, cuts[idx]:cuts[idx + 1]]
+  fn = op_fn[idx] if isinstance(op_fn, (list, tuple)) else op_fn
+  o = fn(qi, key, value, kv) if kv is not None else fn(qi, key, value)
+  return o.transpose(1, 2).flatten(2, 3).to(q_dtype)
+
+
+def run_qslab_item_bhsd(pkg, idx: int):
+  """Execute one Q-slab attention call returning `(B, H_loc, L_i, D)` in `q_dtype`."""
+  _, q_src, key, value, kv, op_fn, cuts, q_dtype = pkg
+  qi = q_src[idx] if isinstance(q_src, list) else q_src[:, :, cuts[idx]:cuts[idx + 1]]
+  fn = op_fn[idx] if isinstance(op_fn, (list, tuple)) else op_fn
+  o = fn(qi, key, value, kv) if kv is not None else fn(qi, key, value)
+  return o.to(q_dtype)
+
+
 def kv_bkv(seq: int) -> int:
   """Kv block for the runtime-length kernel at `seq` keys (see `_op_for`)."""
   pin = os.environ.get("DT_OURS_KV_BKV")
@@ -166,9 +203,20 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
         key = torch.where(keep, key - mean, torch.zeros((), dtype=key.dtype, device=key.device))
       query = torch.where(keep, query, torch.zeros((), dtype=query.dtype, device=query.device))
       value = torch.where(keep, value, torch.zeros((), dtype=value.dtype, device=value.device))
-      if SPARSE_OP is not None and query.shape[-2] == SPARSE_SEQ:
-        return SPARSE_OP(query, key, value, kv).transpose(1, 2)
       okv = op_kv4 if kv_bkv(key.shape[-2]) == 4096 else op_kv
+      _cuts = _qslab_cuts(query.shape[-2]) if tracing else None
+      if SPARSE_OP is not None and query.shape[-2] == SPARSE_SEQ:
+        if (_cuts is not None and SPARSE_SLAB_OPS is not None
+            and len(SPARSE_SLAB_OPS) == len(_cuts) - 1):
+          okv = tuple(s if s is not None else okv for s in SPARSE_SLAB_OPS)
+        else:
+          return SPARSE_OP(query, key, value, kv).transpose(1, 2)
+      if _cuts is not None:
+        if os.environ.get("DT_QSLAB_INTERLEAVE") == "1":
+          return ("qslab_lazy", query, key, value, kv, okv, _cuts, query.dtype)
+        return [(okv[i] if isinstance(okv, tuple) else okv)(
+                    query[:, :, a:b], key, value, kv).transpose(1, 2)
+                for i, (a, b) in enumerate(zip(_cuts[:-1], _cuts[1:]))]
       return okv(query, key, value, kv).transpose(1, 2)
     if TRIPWIRE and max(query.shape) > 1000:   # skip the 56-token text refiner
       m = None if attn_mask is None else tuple(attn_mask.shape)
@@ -214,9 +262,21 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
     # only guards on globals the function reads directly, otherwise it would
     # reuse the dense program. ref2va's token_refiner (7,183 tokens) also
     # reaches here but its length differs from SPARSE_SEQ, so it stays dense.
+    _cuts = _qslab_cuts(query.shape[-2]) if tracing else None
+    _op_use = op
     if SPARSE_OP is not None and query.shape[-2] == SPARSE_SEQ:
-      return SPARSE_OP(query, key, value).transpose(1, 2)
+      if (_cuts is not None and SPARSE_SLAB_OPS is not None
+          and len(SPARSE_SLAB_OPS) == len(_cuts) - 1):
+        _op_use = tuple(s if s is not None else op for s in SPARSE_SLAB_OPS)
+      else:
+        return SPARSE_OP(query, key, value).transpose(1, 2)
     # Back to `(B, seq, heads, dim)` for the caller.
+    if _cuts is not None:
+      if os.environ.get("DT_QSLAB_INTERLEAVE") == "1":
+        return ("qslab_lazy", query, key, value, None, _op_use, _cuts, query.dtype)
+      return [(_op_use[i] if isinstance(_op_use, tuple) else _op_use)(
+                  query[:, :, a:b], key, value).transpose(1, 2)
+              for i, (a, b) in enumerate(zip(_cuts[:-1], _cuts[1:]))]
     return op(query, key, value).transpose(1, 2)
 
   attention_dispatch.dispatch_attention_fn = dispatch
@@ -249,6 +309,96 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
     def _bhsd_call(self, attn, hidden_states, rotary_emb=None, attention_mask=None):
       kvmask = (attention_mask is not None and attention_mask.numel() == 1
                 and not attention_mask.dtype.is_floating_point)
+      if isinstance(hidden_states, list):
+        # Slab-carried QKV path (`DT_SLAB_CARRY=1` / `DT_TT_FSDP=1`): `hidden_states`
+        # arrives as `k` slabs `[(B, s_i, C), ...]`, avoiding full-sequence Q concat;
+        # only K and V are concatenated on each rank's local heads.
+        slabs = hidden_states
+        k_n = len(slabs)
+        cuts = [0]
+        for s_t in slabs:
+          cuts.append(cuts[-1] + s_t.shape[1])
+        S_tot = cuts[-1]
+        dev = slabs[0].device
+        q_dtype = slabs[0].dtype
+        cos128 = sin128 = cos_b = sin_b = None
+        use_full_rope = False
+        rotary_dim = 0
+        if rotary_emb is not None:
+          cos, sin = rotary_emb
+          rotary_dim = cos.shape[-1]
+          if bhsd_mode == "full" and _rot_tpu is not None and rotary_dim == 96:
+            use_full_rope = True
+            cos128 = torch.nn.functional.pad(cos.to(q_dtype), (0, 32), value=1.0)[None, None, :, :]
+            sin128 = torch.nn.functional.pad(sin.to(q_dtype), (0, 32), value=0.0)[None, None, :, :]
+          else:
+            cos_b = cos.to(q_dtype)[None, None, :, :]
+            sin_b = sin.to(q_dtype)[None, None, :, :]
+        qs, ks, vs = [], [], []
+        for idx, xi in enumerate(slabs):
+          a, b = cuts[idx], cuts[idx + 1]
+          if attn.fused_projections:
+            qi, ki, vi = attn.to_qkv(xi).chunk(3, dim=-1)
+          else:
+            qi = attn.to_q(xi)
+            ki = attn.to_k(xi)
+            vi = attn.to_v(xi)
+          qi = attn.norm_q(qi.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
+          ki = attn.norm_k(ki.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
+          vi = vi.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
+          if rotary_emb is not None:
+            if use_full_rope and qi.shape[-1] == 128:
+              cs, sn = cos128[:, :, a:b, :], sin128[:, :, a:b, :]
+              qi = qi * cs + (qi @ _rot_tpu) * sn
+              ki = ki * cs + (ki @ _rot_tpu) * sn
+            else:
+              cs, sn = cos_b[:, :, a:b, :], sin_b[:, :, a:b, :]
+              qr, qp = qi[..., :rotary_dim], qi[..., rotary_dim:]
+              q1, q2 = qr.chunk(2, dim=-1)
+              qi = torch.cat((qr * cs + torch.cat((-q2, q1), dim=-1) * sn, qp), dim=-1)
+              kr, kp = ki[..., :rotary_dim], ki[..., rotary_dim:]
+              k1, k2 = kr.chunk(2, dim=-1)
+              ki = torch.cat((kr * cs + torch.cat((-k2, k1), dim=-1) * sn, kp), dim=-1)
+          qs.append(qi)
+          ks.append(ki)
+          vs.append(vi)
+        if kvmask:
+          kv = attention_mask.reshape(1).to(torch.int32)
+          a_last, b_last = cuts[-2], cuts[-1]
+          keep_last = (torch.arange(a_last, b_last, device=dev) < kv)[None, None, :, None]
+          z = torch.zeros((), dtype=ks[0].dtype, device=dev)
+          ks[-1] = torch.where(keep_last, ks[-1], z)
+          qs[-1] = torch.where(keep_last, qs[-1], z)
+          vs[-1] = torch.where(keep_last, vs[-1], z)
+          if fixed_m:
+            k_sum = ks[0].float().sum(dim=-2, keepdim=True)
+            for ki in ks[1:]:
+              k_sum = k_sum + ki.float().sum(dim=-2, keepdim=True)
+            mean = (k_sum / kv.float()).to(ks[0].dtype)
+            ks_c = [ki - mean for ki in ks[:-1]] + [torch.where(keep_last, ks[-1] - mean, z)]
+            key = torch.cat(ks_c, dim=2)
+          else:
+            key = torch.cat(ks, dim=2)
+          value = torch.cat(vs, dim=2)
+          okv = op_kv4 if kv_bkv(S_tot) == 4096 else op_kv
+        else:
+          kv = None
+          key = torch.cat(ks, dim=2)
+          if fixed_m:
+            key = key - key.mean(dim=-2, keepdim=True)
+          value = torch.cat(vs, dim=2)
+          okv = op
+        if SPARSE_SLAB_OPS is not None and S_tot == SPARSE_SEQ and len(SPARSE_SLAB_OPS) == k_n:
+          okv = tuple(s if s is not None else okv for s in SPARSE_SLAB_OPS)
+        if os.environ.get("DT_QSLAB_INTERLEAVE") == "1":
+          return ("qslab_lazy", qs, key, value, kv, okv, cuts, q_dtype)
+        return [
+            ((okv[i] if isinstance(okv, tuple) else okv)(qs[i], key, value, kv)
+             if kv is not None else
+             (okv[i] if isinstance(okv, tuple) else okv)(qs[i], key, value))
+            .transpose(1, 2).flatten(2, 3).to(q_dtype)
+            for i in range(k_n)
+        ]
       if (attention_mask is not None and not kvmask) or hidden_states.shape[-2] < MIN_SEQ:
         return orig_call(self, attn, hidden_states, rotary_emb, attention_mask)
       if attn.fused_projections:
@@ -286,7 +436,18 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
           query, key, value, attn_mask=attention_mask if kvmask else None,
           dropout_p=0.0, is_causal=False, _already_bhsd=True,
       )
-      out = out.flatten(2, 3).type_as(query)
+      if isinstance(out, tuple) and len(out) == 8 and out[0] == "qslab_lazy":
+        return out
+      if isinstance(out, list):
+        out = [o.flatten(2, 3).type_as(query) for o in out]
+        if not (os.environ.get("DT_POST_ATTN_PIPE") == "1"
+                and getattr(attn, "_dt_skip_to_out", False)
+                and getattr(_init_parallel, "group_name", None) is not None):
+          out = torch.cat(out, dim=1)
+        else:
+          return out
+      else:
+        out = out.flatten(2, 3).type_as(query)
       if (os.environ.get("DT_POST_ATTN_PIPE") == "1"
           and out.shape[1] >= 16384
           and torch.compiler.is_compiling()

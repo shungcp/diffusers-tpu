@@ -73,10 +73,36 @@ def _install_block(transformer, verbose):
   bcls = h3.MiniMaxH3TransformerBlock
   F_linear = torch.nn.functional.linear
 
+  from diffusers_tpu.backends.ours_splash_tt import run_qslab_item, run_qslab_item_bhsd
+  from diffusers_tpu.backends.tt_common import all_gather_wait as _ag_wait
+  _rank_int = int(os.environ.get("RANK", "0"))
+  _world_int = int(os.environ.get("WORLD_SIZE", "1"))
+  if os.environ.get("DT_TT_FSDP") == "1" and _world_int > 1:
+    for _blk in transformer.transformer_blocks:
+      if not hasattr(_blk, "_dt_rank_idx"):
+        _pdev = next(_blk.parameters()).device
+        _blk.register_buffer(
+            "_dt_rank_idx",
+            torch.tensor([_rank_int], dtype=torch.long, device=_pdev),
+            persistent=False,
+        )
+
   def block_forward(self, hidden_states, temb, adaln_indices, rotary_emb,
                     attention_mask=None):
     V = BULK["V"]
-    S = hidden_states.shape[1]
+    _is_fsdp_in = (isinstance(hidden_states, tuple) and len(hidden_states) == 2
+                   and hidden_states[0] == "fsdp_slabs")
+    _is_slab_in = isinstance(hidden_states, list)
+    if _is_fsdp_in:
+      _in_slabs = hidden_states[1]
+      S = sum(t.shape[1] * _world_int for t in _in_slabs[:-1]) + _in_slabs[-1].shape[1]
+      _dev = _in_slabs[0].device
+    elif _is_slab_in:
+      S = sum(t.shape[1] for t in hidden_states)
+      _dev = hidden_states[0].device
+    else:
+      S = hidden_states.shape[1]
+      _dev = hidden_states.device
     group_name = getattr(init_parallel, "group_name", None)
     use_pipe = (os.environ.get("DT_POST_ATTN_PIPE") == "1"
                 and group_name is not None
@@ -92,7 +118,7 @@ def _install_block(transformer, verbose):
     if V > 0:
       bulk = adaln_indices[:1]
       tail = adaln_indices[V:]
-      tail_pos = torch.arange(V, S, device=hidden_states.device)
+      tail_pos = torch.arange(V, S, device=_dev)
       pick = lambda p: p.index_select(0, bulk)
       # The tail's parameter rows as a one-hot matmul: exact (one nonzero term)
       # and on the MXU, unlike a per-row gather with runtime indices.
@@ -100,16 +126,237 @@ def _install_block(transformer, verbose):
       tsel = lambda p: oh @ p
 
       def mod(x, scale, shift):
+        if os.environ.get("DT_TAIL_CAT") == "1":
+          return torch.cat([x[:, :V] * (1.0 + pick(scale)) + pick(shift),
+                            x[:, V:] * (1.0 + tsel(scale)) + tsel(shift)], dim=1)
         out = x * (1.0 + pick(scale)) + pick(shift)
         t = x[:, V:] * (1.0 + tsel(scale)) + tsel(shift)
         return out.index_copy(1, tail_pos, t)
 
       def res(r, gate, y):
+        if os.environ.get("DT_TAIL_CAT") == "1":
+          return torch.cat([r[:, :V] + pick(gate) * y[:, :V],
+                            r[:, V:] + tsel(gate) * y[:, V:]], dim=1)
         out = r + pick(gate) * y
         t = r[:, V:] + tsel(gate) * y[:, V:]
         return out.index_copy(1, tail_pos, t)
 
     if use_pipe:
+      _k_slabs = int(os.environ.get("DT_POST_ATTN_SLABS", "2"))
+      if _k_slabs > 2 and V > 0:
+        _align = int(os.environ.get("DT_POST_ATTN_ALIGN", "4096"))
+        step = max(_align, ((V // _k_slabs) // _align) * _align)
+        cuts = [i * step for i in range(_k_slabs)] + [S]
+        tail_off = V - cuts[-2]
+        tail_len = S - V
+        tail_pos_last = torch.arange(tail_off, S - cuts[-2], device=_dev)
+        res_v = lambda r, g, y: r + pick(g) * y
+        mod_v = lambda x, sc, sh: x * (1.0 + pick(sc)) + pick(sh)
+        def res_last(r, g, y):
+          if tail_len > 0 and os.environ.get("DT_TAIL_CAT") == "1":
+            return torch.cat([r[:, :tail_off] + pick(g) * y[:, :tail_off],
+                              r[:, tail_off:] + tsel(g) * y[:, tail_off:]], dim=1)
+          out = r + pick(g) * y
+          if tail_len > 0:
+            t = r[:, tail_off:] + tsel(g) * y[:, tail_off:]
+            return out.index_copy(1, tail_pos_last, t)
+          return out
+        def mod_last(x, sc, sh):
+          if tail_len > 0 and os.environ.get("DT_TAIL_CAT") == "1":
+            return torch.cat([x[:, :tail_off] * (1.0 + pick(sc)) + pick(sh),
+                              x[:, tail_off:] * (1.0 + tsel(sc)) + tsel(sh)], dim=1)
+          out = x * (1.0 + pick(sc)) + pick(sh)
+          if tail_len > 0:
+            t = x[:, tail_off:] * (1.0 + tsel(sc)) + tsel(sh)
+            return out.index_copy(1, tail_pos_last, t)
+          return out
+        def _lin_local(mod_l, x):
+          fn = getattr(mod_l, "forward_local", None)
+          if fn is not None:
+            return fn(x)
+          return F_linear(x, mod_l.weight, mod_l.bias)
+        to_out_lin = self.attn.to_out[0]
+        ff_in_act = self.ff.net[0]
+        ff_proj_lin = getattr(ff_in_act, "proj", None)
+        ff_out_lin = self.ff.net[2]
+        _plain_bf16 = (
+            ff_proj_lin is not None
+            and getattr(to_out_lin, "weight_q_t", None) is None
+            and getattr(ff_proj_lin, "weight_q_t", None) is None
+            and getattr(ff_out_lin, "weight_q_t", None) is None
+        )
+        if (os.environ.get("DT_TT_FSDP") == "1" and _world_int > 1 and _plain_bf16
+            and all((cuts[i + 1] - cuts[i]) % _world_int == 0 for i in range(_k_slabs - 1))):
+          # TP-QKV + block-level FSDP to_out/FFN + interleaved Q-slab all-to-all (zero all-reduce).
+          _rank_buf = self._dt_rank_idx
+          _ag_fn = torch.ops._c10d_functional.all_gather_into_tensor
+          _a2a_fn = torch.ops._c10d_functional.all_to_all_single
+          _wait = torch.ops._c10d_functional.wait_tensor
+
+          def _w_t(mod_l):
+            wt = getattr(mod_l, "weight_t", None)
+            return wt if wt is not None else mod_l.weight.transpose(0, 1).contiguous()
+
+          def _w_row(mod_l):
+            wt = getattr(mod_l, "weight_t", None)
+            return wt.transpose(0, 1).contiguous() if wt is not None else mod_l.weight
+
+          Wo_req = _ag_fn(_w_t(to_out_lin).contiguous(), _world_int, group_name)
+          Wp_req = _ag_fn(_w_row(ff_proj_lin).contiguous(), _world_int, group_name)
+          Wfo_req = _ag_fn(_w_t(ff_out_lin).contiguous(), _world_int, group_name)
+          ffn_loc = ff_out_lin.in_features
+          ffn_tot = ffn_loc * _world_int
+          h_loc = self.attn.heads
+          h_tot = h_loc * _world_int
+
+          rs_loc, norm_in = [], []
+          if _is_fsdp_in:
+            _in_slabs = hidden_states[1]
+            _ag_reqs = []
+            for i in range(_k_slabs - 1):
+              xi_loc = _in_slabs[i]
+              rs_loc.append(xi_loc)
+              h1_loc = mod_v(self.norm1(xi_loc), scale_msa, shift_msa)
+              _ag_reqs.append(_ag_fn(h1_loc.squeeze(0).contiguous(), _world_int, group_name))
+            r_last = _in_slabs[-1]
+            h1_last = mod_last(self.norm1(r_last), scale_msa, shift_msa)
+            for req in _ag_reqs:
+              norm_in.append(_wait(req).unsqueeze(0))
+            norm_in.append(h1_last)
+          else:
+            for i in range(_k_slabs - 1):
+              ri = hidden_states[:, cuts[i]:cuts[i + 1]]
+              L_loc = (cuts[i + 1] - cuts[i]) // _world_int
+              rs_loc.append(ri.view(1, _world_int, L_loc, -1).index_select(1, _rank_buf).squeeze(1))
+              norm_in.append(mod_v(self.norm1(ri), scale_msa, shift_msa))
+            r_last = hidden_states[:, cuts[-2]:cuts[-1]]
+            norm_in.append(mod_last(self.norm1(r_last), scale_msa, shift_msa))
+
+          attn_pkg = self.attn.processor(
+              self.attn, norm_in, rotary_emb=rotary_emb, attention_mask=attention_mask)
+          _is_lazy = isinstance(attn_pkg, tuple) and len(attn_pkg) == 8 and attn_pkg[0] == "qslab_lazy"
+          assert _is_lazy, "DT_TT_FSDP=1 requires DT_QSLAB_INTERLEAVE=1"
+
+          _sp = [1] * _world_int
+          Wo_full = Wp_full = Wfo_full = None
+          a2a_reqs = [None] * _k_slabs
+          out_slabs = [None] * _k_slabs
+
+          def _finish_bulk(p):
+            nonlocal Wo_full, Wp_full, Wfo_full
+            if Wo_full is None:
+              Wo_full = _wait(Wo_req)
+              Wp_full = _wait(Wp_req)
+              Wfo_full = _wait(Wfo_req)
+            L_loc = (cuts[p + 1] - cuts[p]) // _world_int
+            oi_recv = _wait(a2a_reqs[p])
+            oi_flat = oi_recv.permute(2, 0, 1, 3).reshape(1, L_loc, h_tot * 128)
+            att_loc = oi_flat @ Wo_full
+            h_loc_x = res_v(rs_loc[p], gate_msa, att_loc)
+            n_loc = mod_v(self.norm2(h_loc_x), scale_mlp, shift_mlp)
+            y = F_linear(n_loc, Wp_full)
+            yr = y.view(1, L_loc, _world_int, 2, ffn_loc)
+            mid = (yr[..., 0, :] * torch.nn.functional.silu(yr[..., 1, :])).reshape(1, L_loc, ffn_tot)
+            ff_loc = mid @ Wfo_full
+            out_slabs[p] = res_v(h_loc_x, gate_mlp, ff_loc)
+
+          for idx in range(_k_slabs):
+            oi = run_qslab_item_bhsd(attn_pkg, idx)
+            L_i = cuts[idx + 1] - cuts[idx]
+            if idx < _k_slabs - 1:
+              L_loc = L_i // _world_int
+              oi_send = oi.view(h_loc, _world_int, L_loc, 128).permute(1, 0, 2, 3).contiguous()
+              a2a_reqs[idx] = _a2a_fn(oi_send, _sp, _sp, group_name)
+              if idx >= 1:
+                _finish_bulk(idx - 1)
+            else:
+              pad_r = (-L_i) % _world_int
+              L_p = L_i + pad_r
+              L_loc = L_p // _world_int
+              oi_p = torch.nn.functional.pad(oi, (0, 0, 0, pad_r)) if pad_r else oi
+              oi_send = oi_p.view(h_loc, _world_int, L_loc, 128).permute(1, 0, 2, 3).contiguous()
+              a2a_reqs[idx] = _a2a_fn(oi_send, _sp, _sp, group_name)
+              if idx >= 1:
+                _finish_bulk(idx - 1)
+              if Wo_full is None:
+                Wo_full = _wait(Wo_req)
+                Wp_full = _wait(Wp_req)
+                Wfo_full = _wait(Wfo_req)
+              oi_recv = _wait(a2a_reqs[idx])
+              oi_flat = oi_recv.permute(2, 0, 1, 3).reshape(1, L_loc, h_tot * 128)
+              att_loc = oi_flat @ Wo_full
+              att_full = _ag_wait(att_loc.squeeze(0), _world_int, group_name).unsqueeze(0)[:, :L_i]
+              h_last = res_last(r_last, gate_msa, att_full)
+              n_last = mod_last(self.norm2(h_last), scale_mlp, shift_mlp)
+              n_p = torch.nn.functional.pad(n_last, (0, 0, 0, pad_r)) if pad_r else n_last
+              n_loc = n_p.view(1, _world_int, L_loc, -1).index_select(1, _rank_buf).squeeze(1)
+              y = F_linear(n_loc, Wp_full)
+              yr = y.view(1, L_loc, _world_int, 2, ffn_loc)
+              mid = (yr[..., 0, :] * torch.nn.functional.silu(yr[..., 1, :])).reshape(1, L_loc, ffn_tot)
+              ff_loc = mid @ Wfo_full
+              ff_full = _ag_wait(ff_loc.squeeze(0), _world_int, group_name).unsqueeze(0)[:, :L_i]
+              out_slabs[idx] = res_last(h_last, gate_mlp, ff_full)
+          return ("fsdp_slabs", out_slabs)
+
+        _carry = os.environ.get("DT_SLAB_CARRY") == "1"
+        if _carry:
+          rs = hidden_states if _is_slab_in else [hidden_states[:, cuts[i]:cuts[i + 1]] for i in range(_k_slabs)]
+          norm_in = [
+              mod_last(self.norm1(rs[i]), scale_msa, shift_msa) if i == _k_slabs - 1
+              else mod_v(self.norm1(rs[i]), scale_msa, shift_msa)
+              for i in range(_k_slabs)
+          ]
+          attn_out = self.attn.processor(self.attn, norm_in, rotary_emb=rotary_emb, attention_mask=attention_mask)
+        else:
+          h_full = torch.cat(hidden_states, dim=1) if _is_slab_in else hidden_states
+          norm_in = mod(self.norm1(h_full), scale_msa, shift_msa)
+          attn_out = self.attn(norm_in, rotary_emb, attention_mask)
+          rs = [h_full[:, cuts[i]:cuts[i + 1]] for i in range(_k_slabs)]
+        _is_lazy = isinstance(attn_out, tuple) and len(attn_out) == 8 and attn_out[0] == "qslab_lazy"
+        if _is_lazy or os.environ.get("DT_QSLAB_INTERLEAVE") == "1":
+          ar1s, hs, ar2s = [None] * _k_slabs, [None] * _k_slabs, [None] * _k_slabs
+          def _run_ffn(p):
+            up = torch.ops._c10d_functional.wait_tensor(ar1s[p])
+            last_p = (p == _k_slabs - 1)
+            hp = res_last(rs[p], gate_msa, up) if last_p else res_v(rs[p], gate_msa, up)
+            hs[p] = hp
+            np_ = mod_last(self.norm2(hp), scale_mlp, shift_mlp) if last_p else mod_v(self.norm2(hp), scale_mlp, shift_mlp)
+            fp = _lin_local(ff_out_lin, ff_in_act(np_))
+            ar2s[p] = torch.ops._c10d_functional.all_reduce(fp, "sum", group_name)
+          for idx in range(_k_slabs):
+            _a = run_qslab_item(attn_out, idx) if _is_lazy else (
+                attn_out[idx] if isinstance(attn_out, list) else attn_out[:, cuts[idx]:cuts[idx + 1]])
+            u = _lin_local(to_out_lin, _a)
+            ar1s[idx] = torch.ops._c10d_functional.all_reduce(u, "sum", group_name)
+            if idx >= 1:
+              _run_ffn(idx - 1)
+          _run_ffn(_k_slabs - 1)
+          outs = []
+          for idx in range(_k_slabs):
+            f = torch.ops._c10d_functional.wait_tensor(ar2s[idx])
+            last = (idx == _k_slabs - 1)
+            outs.append(res_last(hs[idx], gate_mlp, f) if last else res_v(hs[idx], gate_mlp, f))
+          return outs if _carry else torch.cat(outs, dim=1)
+        ar1s = []
+        for idx in range(_k_slabs):
+          _a = attn_out[idx] if isinstance(attn_out, list) else attn_out[:, cuts[idx]:cuts[idx + 1]]
+          u = _lin_local(to_out_lin, _a)
+          ar1s.append(torch.ops._c10d_functional.all_reduce(u, "sum", group_name))
+        hs, ar2s = [], []
+        for idx in range(_k_slabs):
+          u = torch.ops._c10d_functional.wait_tensor(ar1s[idx])
+          last = idx == _k_slabs - 1
+          h = res_last(rs[idx], gate_msa, u) if last else res_v(rs[idx], gate_msa, u)
+          hs.append(h)
+          n = mod_last(self.norm2(h), scale_mlp, shift_mlp) if last else mod_v(self.norm2(h), scale_mlp, shift_mlp)
+          f = _lin_local(ff_out_lin, ff_in_act(n))
+          ar2s.append(torch.ops._c10d_functional.all_reduce(f, "sum", group_name))
+        outs = []
+        for idx in range(_k_slabs):
+          f = torch.ops._c10d_functional.wait_tensor(ar2s[idx])
+          last = idx == _k_slabs - 1
+          outs.append(res_last(hs[idx], gate_mlp, f) if last else res_v(hs[idx], gate_mlp, f))
+        return outs if _carry else torch.cat(outs, dim=1)
       S0 = _pipe_slab_split(S, V)
       if V > 0:
         norm_in = mod(self.norm1(hidden_states), scale_msa, shift_msa)
@@ -296,6 +543,8 @@ def install(transformer, n: int, verbose=print) -> bool:
     except Exception:  # noqa: BLE001
       pass
     BULK["V"] = n_bulk if n_bulk >= _MIN_BULK * seq else 0
+    from diffusers_tpu.backends import ours_splash_tt as _ost
+    _ost.QSLAB_V = BULK["V"]
     if not BULK.get("said"):
       BULK["said"] = True
       verbose(f"  [text-bucket] video run {n_bulk} of {seq} rows "

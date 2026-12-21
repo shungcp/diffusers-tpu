@@ -30,8 +30,8 @@ import os
 # `jax_op` resolves the "jax.Array" annotation string in module globals.
 import jax
 
-STATE: dict = {"active": False, "layout": None, "op": None, "op_key": None,
-               "seq": 0, "calls": 0}
+STATE: dict = {"active": False, "layout": None, "op": None, "slab_ops": None,
+               "op_key": None, "seq": 0, "calls": 0}
 _REGISTERED: dict = {}
 
 
@@ -82,15 +82,19 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
   qk_fp8 = os.environ.get("DT_OURS_QK_FP8") == "1"
   pv_fp8 = os.environ.get("DT_OURS_PV_FP8") == "1"
   layout = STATE["layout"]
+  from diffusers_tpu.backends.ours_splash_tt import _qslab_cuts, kv_bkv
   if layout[0] == "tail":
     # c834: the runtime-length sparse kernel with a 4096 kv block was
     # pathological on ref2va 768p (21.1 s a sparse step vs 5.6), as the dense
     # one was (c804); use the kv-length block size (`DT_OURS_KV_BKV`).
-    from diffusers_tpu.backends.ours_splash_tt import kv_bkv
     bkv = kv_bkv(seq)
-  key = (seq, layout, bq, bkv, fixed_m, qk_fp8, pv_fp8)
+  cuts = _qslab_cuts(seq)
+  cuts_key = tuple(cuts) if cuts is not None else None
+  key = (seq, layout, bq, bkv, fixed_m, qk_fp8, pv_fp8, cuts_key)
   if key in _REGISTERED:
-    STATE["op"], STATE["op_key"], STATE["seq"] = _REGISTERED[key], key, seq
+    op, slab_ops = _REGISTERED[key]
+    STATE["op"], STATE["slab_ops"], STATE["op_key"], STATE["seq"] = (
+        op, slab_ops, key, seq)
     return
   table = _table(seq, layout, bq, bkv)
   kept = sum(len(r) for r in table)
@@ -99,8 +103,9 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
     # No block skipped means dense attention; use the dense kernel. This
     # happens for ref2va, where the window covers the whole sequence (same
     # as torchax). Forcing the sparse kernel here fails an assert at trace.
-    _REGISTERED[key] = None
-    STATE["op"], STATE["op_key"], STATE["seq"] = None, key, seq
+    _REGISTERED[key] = (None, None)
+    STATE["op"], STATE["slab_ops"], STATE["op_key"], STATE["seq"] = (
+        None, None, key, seq)
     print(f"  [sparse] layout {layout} keeps {kept}/{full} kv blocks, "
           f"same as dense; not switching to the sparse kernel", flush=True)
     return
@@ -108,33 +113,54 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
   # Not functools.partial: `jax_op` infers the schema from the signature and
   # requires every parameter (even bound ones) to be annotated; this kernel's
   # `kv_table` is not.
-  if layout[0] == "tail":
-    # Bucketed: the padded keys are masked by the runtime length.
-    def fn(query: jax.Array, key: jax.Array, value: jax.Array,
-           kv_len: jax.Array) -> jax.Array:
-      return sparse_splash.attention(
-          query, key, value, scale=None, block_q=bq, block_kv=bkv,
-          block_kv_compute=bkv, use_fixed_m=fixed_m, qk_fp8=qk_fp8,
-          pv_fp8=pv_fp8, kv_table=table, kv_len=kv_len[0])
-    _, vs, rpf, win = layout
-    tag = "_tail"
-  else:
+  def _make_op_fn(kv_tab):
+    if layout[0] == "tail":
+      def fn(query: jax.Array, key: jax.Array, value: jax.Array,
+             kv_len: jax.Array) -> jax.Array:
+        return sparse_splash.attention(
+            query, key, value, scale=None, block_q=bq, block_kv=bkv,
+            block_kv_compute=bkv, use_fixed_m=fixed_m, qk_fp8=qk_fp8,
+            pv_fp8=pv_fp8, kv_table=kv_tab, kv_len=kv_len[0])
+      return fn
     def fn(query: jax.Array, key: jax.Array, value: jax.Array) -> jax.Array:
       return sparse_splash.attention(
           query, key, value, scale=None, block_q=bq, block_kv=bkv,
           block_kv_compute=bkv, use_fixed_m=fixed_m, qk_fp8=qk_fp8,
-          pv_fp8=pv_fp8, kv_table=table)
+          pv_fp8=pv_fp8, kv_table=kv_tab)
+    return fn
+
+  if layout[0] == "tail":
+    _, vs, rpf, win = layout
+    tag = "_tail"
+  else:
     vs, rpf, win = layout
     tag = ""
   name = (f"pallas::h3_sparse_q{bq}_kv{bkv}_s{seq}_v{vs}_r{rpf}_w{win}{tag}"
           + ("_fm" if fixed_m else "")
           + ("_fp8" if qk_fp8 else "")
           + ("_pv8" if pv_fp8 else ""))
-  op = torch.tpu.pallas.jax_op(name, fn)
-  _REGISTERED[key] = op
-  STATE["op"], STATE["op_key"], STATE["seq"] = op, key, seq
+  op = torch.tpu.pallas.jax_op(name, _make_op_fn(table))
+  slab_ops = None
+  if cuts is not None and all(c % bq == 0 for c in cuts[:-1]):
+    num_kv = -(-seq // min(bkv, seq))
+    s_list = []
+    for i, (a, b) in enumerate(zip(cuts[:-1], cuts[1:])):
+      sub_tab = table[a // bq : -(-b // bq)]
+      kept_i = sum(len(r) for r in sub_tab)
+      full_i = len(sub_tab) * num_kv
+      if kept_i == full_i:
+        s_list.append(None)
+      else:
+        s_list.append(
+            torch.tpu.pallas.jax_op(f"{name}_s{i}_{a}_{b}", _make_op_fn(sub_tab)))
+    slab_ops = tuple(s_list)
+  _REGISTERED[key] = (op, slab_ops)
+  STATE["op"], STATE["slab_ops"], STATE["op_key"], STATE["seq"] = (
+      op, slab_ops, key, seq)
   print(f"  [sparse] registered {name}: keeps {kept}/{full} kv blocks "
-        f"({100 * kept / full:.0f}%)", flush=True)
+        f"({100 * kept / full:.0f}%)"
+        + (f" + {len(slab_ops)} Q-slab ops" if slab_ops is not None else ""),
+        flush=True)
 
 
 def install(pipe, window: int, dense_steps: int, bq: int, bkv: int,
@@ -174,6 +200,7 @@ def install(pipe, window: int, dense_steps: int, bq: int, bkv: int,
     # the `token_tags` length (it does for ref2va).
     from diffusers_tpu.backends import ours_splash_tt as _ot
     _ot.SPARSE_OP = STATE["op"] if STATE["active"] else None
+    _ot.SPARSE_SLAB_OPS = STATE["slab_ops"] if STATE["active"] else None
     _ot.SPARSE_SEQ = STATE["seq"] if STATE["active"] else 0
     return inner(*a, **k)
 
@@ -188,6 +215,7 @@ def install(pipe, window: int, dense_steps: int, bq: int, bkv: int,
     register(hs.shape[1], bq, bkv, fixed_m)
     from diffusers_tpu.backends import ours_splash_tt as _ot
     _ot.SPARSE_OP = STATE["op"]
+    _ot.SPARSE_SLAB_OPS = STATE["slab_ops"]
     _ot.SPARSE_SEQ = STATE["seq"]
 
   AotBlocks.PRE_TRACE.append(pre_trace)
