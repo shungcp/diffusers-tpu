@@ -45,7 +45,7 @@ Workload / 测试负载：**Pika-H3-Flex 6-step text-to-video with audio (`t2va`
 
 | Workflow & Resolution | 1 device (0.5 chip) | 2 devices (1 chip) | 4 devices (2 chips) | 8 devices / `v7x-8` (4 chips) |
 | :--- | :---: | :---: | :---: | :---: |
-| **text-to-video, `768×1344`, 345 frames** | **192.7 s** (`179.5 + 12.1`) | **101.4 s** (`91.1 + 9.2`) | **56.6 s** (`49.5 + 6.7`) | **24.6 s** (`21.7 + 2.5`, `libtpu 0.0.52`, `33.8 GiB`) *(was `29.3 s` on older libtpu)* |
+| **text-to-video, `768×1344`, 345 frames** | **192.7 s** (`179.5 + 12.1`) | **101.4 s** (`91.1 + 9.2`) | **56.6 s** (`49.5 + 6.7`) | **23.1 s** FP8 / **23.5 s** BF16 JAX / **22.9 s** BF16 `torch_tpu` (`libtpu 0.0.55`, 2026-12-23; was `24.6 / 29.3 s`) |
 | **reference-to-video, `768×1344`, 345 frames** | — | — | — | **33.1 s** (`29.0 + 3.6`) |
 | **text-to-video, `480×832`, 362 frames (15 s)** | — | — | — | **8.4 s** (`6.1 + 2.0`) |
 | **text-to-video, `480×832`, 141 frames (6 s)** | **12.4 s** (`9.4 + 2.1`) | — | — | **3.1 s** (`2.2 + 0.8`) |
@@ -81,6 +81,10 @@ Upgrading to **`libtpu 0.0.55`** and enabling SparseCore collective offload (dis
 | **`torch_tpu` (2026-12-23 BF16)** | + `AdaLN precomp` + `static_m` + `kv_mask_last_only` + `align256` + `split ff_proj` + BHSD 64-lane VAE (`ov32`, `uint8`) + compiled audio (`tail8k`, `aot-group 10`) | **`67.8 s`** *(`67.9 s` `COMPILE_SHELL=1`; `68.9 s` `aot-group 5`)* | `nan=0` | **`1.255×`** *(vs `85.1 s`)* | Beats native JAX BF16 (`68.3 s`) by `-0.5 s` |
 | **`torch_tpu` (2026-12-23 `--qk-fp8`)** | Same + `DT_OURS_QK_FP8=1` + `DT_TT_COMPILE_SHELL=1` (`tail8k`, `aot-group 10`) | **`66.1 s`** *(`66.4 s` `flat`)* | `nan=0` | **`1.287×`** *(vs `85.1 s`)* | New overall lossless-step record across all backends (`-0.3 s` vs JAX `--qk-fp8`) |
 | **`torch_tpu` (2026-12-23 Lossy)** | Same + `--cache-threshold 0.20 --sparse-window 16 --sparse-dense-steps 6` (`aot-group 10`) | **`19.6 s`** | **`17.5 + 2.1 s`** | **`1.372×`** *(vs `26.9 s`)* | Sub-20 s 768p 14.4 s audio-video, `nan=0` |
+| **`torch_tpu` (2026-12-23 `ref2va` & `Pika`)** | Same `DT_TT_FSDP=1` + `COMPILE_SHELL=1` (`aot-group 10`, `tail8k`) | `ref2va` **`87.3 s`** / lossy **`27.7 s`**<br>`Pika` BF16 **`22.9 s`** | `ref2va` lossy `24.7 + 3.0 s` | `1.10×` / `1.15×` / `1.29×` | All `nan=0`; `Pika` BF16 beats JAX FP8 (`23.1 s`) |
+| **JAX (2026-12-23 Full Matrix)** | Same (`flat + pb=0`, local `shard_map` VAE `1.2 s`, `libtpu 0.0.55`) | `t2va` lossy **`21.0 s`**<br>`ref2va` **`86.1 s`** / lossy **`30.3 s`**<br>`Pika` **`23.5 s`** BF16 / **`23.1 s`** FP8<br>**`Agnes-MoE` `69.3 s`** | `dec = 1.2 s` across all runs | `ref2va` lossy **`1.74×`** *(vs `52.6 s`)*; `Agnes` **`1.14×`** *(vs `79.2 s`)* | All `nan=0`, audio `-29` to `-63 dBFS` |
+| **`jax_server` (2026-12-23 Resident)** | `DT_VAE_LOCAL_SHARD_MAP=1` + Q-slab + `kv_mask_last_only` (`--no-audio`) | `t2va` **`69.5 s`** / lossy **`20.1 s`**<br>`ref2va` **`87.6 s`** | `dec = 1.4 s` | `1.27×` / `1.41×` *(vs `88.0 / 28.3 s`)* | Zero reload across warm requests |
+| **`torchax` (2026-12-23)** | `--native-dit` (`FULL_LANE_ROPE` + `optimize_for_inference` + `segments` + local VAE) / pure traced | **`68.5 s`** / **`78.2 s`** | `decode.video 1.5 s` | **`1.88×`** / **`1.64×`** *(vs `128.5 s`)* | `--native-dit` within `0.2 s` of native JAX (`68.3 s`), warmup `136.3 s` |
 
 ---
 
