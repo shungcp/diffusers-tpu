@@ -76,6 +76,11 @@ Upgrading to **`libtpu 0.0.55`** and enabling SparseCore collective offload (dis
 | **`torch_tpu` (`DT_TT_FSDP=1`)** | `libtpu 0.0.55` + `DT_TT_FSDP=1` (`TP-QKV + block FSDP`, zero `AR`, `k=6`, `--no-pretranspose`) | **`76.7 s`** *(`aot-group 10`)*<br>**`77.1 s`** *(`aot-group 5`)* | — | **`1.110×`**<br>**`1.104×`** | `aot-group 5` cuts compile to **`29.7 s`** (`run 0 = 110.5 s` vs `137.1 s` at `aot-group 10`) |
 | **`torch_tpu` (Lossy Champion)** | `DT_TT_FSDP=1` + `k=6` + `SPARSE_SLAB_OPS` (`aot-group 5`, `--cache-threshold 0.20 --sparse-window 16 --sparse-dense-steps 6`) | **`24.2 s`** | **`21.5 + 2.7 s`** | **`1.112×`** *(vs `26.9 s`)* | Beats prior JAX server (`28.3 s`) by `-4.1 s` |
 | **`torchax`** | `libtpu 0.0.55` + SparseCore/LHS flags + `pad2048` + `block_kv=4096` + `DT_QK_BARRIER=0` | **`81.7 s`** | `decode.video 3.2 s` | **`1.573×`** *(vs prior `128.5 s`)* | Warmup/compile `183.8 s` |
+| **JAX (2026-12-23 BF16)** | + static `fixed-m` (`static_m` + `Q`-scale fold) + `kv_mask_last_only` + local `shard_map` VAE (`1024×1024`, `ov32`, `flat + pb=0`) | **`68.3 s`** | **`65.7 + 1.2 s`** | **`1.174×`** *(`1.32×` vs `90.3 s`)* | `aud -53 dBFS`, `nan=0` (`pb=2` regresses to `69.0–69.5 s` on `v7x-8`) |
+| **JAX (2026-12-23 `--qk-fp8`)** | Same + `--qk-fp8` (`flat + pb=0`) | **`66.4 s`** | **`63.7 + 1.2 s`** | **`1.208×`** | `aud -53 dBFS`, `nan=0` |
+| **`torch_tpu` (2026-12-23 BF16)** | + `AdaLN precomp` + `static_m` + `kv_mask_last_only` + `align256` + `split ff_proj` + BHSD 64-lane VAE (`ov32`, `uint8`) + compiled audio (`tail8k`, `aot-group 10`) | **`67.8 s`** *(`67.9 s` `COMPILE_SHELL=1`; `68.9 s` `aot-group 5`)* | `nan=0` | **`1.255×`** *(vs `85.1 s`)* | Beats native JAX BF16 (`68.3 s`) by `-0.5 s` |
+| **`torch_tpu` (2026-12-23 `--qk-fp8`)** | Same + `DT_OURS_QK_FP8=1` + `DT_TT_COMPILE_SHELL=1` (`tail8k`, `aot-group 10`) | **`66.1 s`** *(`66.4 s` `flat`)* | `nan=0` | **`1.287×`** *(vs `85.1 s`)* | New overall lossless-step record across all backends (`-0.3 s` vs JAX `--qk-fp8`) |
+| **`torch_tpu` (2026-12-23 Lossy)** | Same + `--cache-threshold 0.20 --sparse-window 16 --sparse-dense-steps 6` (`aot-group 10`) | **`19.6 s`** | **`17.5 + 2.1 s`** | **`1.372×`** *(vs `26.9 s`)* | Sub-20 s 768p 14.4 s audio-video, `nan=0` |
 
 ---
 

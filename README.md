@@ -30,6 +30,14 @@ Newest first. Each entry links a date to what changed.
 
 最新的在最上面。每条记录写明日期和变化。
 
+- **2026-12-23** — **MiniMax-H3 Pallas SplashAttention, FSDP/Q-Slab, Compiled Shell & Local VAE Optimization Across All 3 Backends (`v6e-8` & `v7x-8`, `libtpu 0.0.55`)** ([v6e guide](docs/tpu_v6e.md#32-pallas-kernel-fsdp-shell--local-vae-deep-dive-2026-12-23--pallas-kernel--fsdp-外壳与本地-vae-深度优化), [v7x guide](docs/tpu_v7x.md#32-minimax-h3-7681344-345-frames-20-steps--libtpu-0055--sparsecore--tp-qkv--fsdp--q-slab-2026-12-21)): landed static Cauchy-Schwarz `fixed-m` bounds (`static_m`, folding `Q` scale into `norm_q.weight`), hardware-adaptive `kv_mask_last_only=1` (eliminating non-aligned `block_kv=4096` masking stalls on both dense and sparse Pallas kernels), `DT_TT_ADALN_PRECOMPUTE=1` (eliminating 13B AdaLN weight reads + 50 AGs/step in `torch_tpu`), `DT_BUCKET_ALIGN_TOTAL=1` + `DT_TT_SPLIT_FF_PROJ=1` + `DT_TT_COMPILE_SHELL=1` (pushing `torch_tpu` to `100.0%` TPU duty), BHSD-first 64-lane matmul RoPE + `DT_VAE_TPU_UINT8=1` (`PSNR 62.60 dB`) + compiled `audio_vae` (`0 ms` spillover) + `--vae-tile-overlap-px 32` (`PSNR 45.00 dB`), and replicated device-local `shard_map` `1024×1024` `static_m=12` VAE decoding across `jax_pipeline`, `jax_server`, and `torchax`. Steady-state `768×1344` 345-frame 20-step benchmarks (`nan=0`):
+  - **TPU `v6e-8`**: **`torch_tpu`** beats native JAX on all 5 video benchmarks — `t2va` lossless `97.5 ->` **`85.8 s`** (`aot-group 10`; **`85.9 s`** `aot-group 5`, `1.45×` vs `124.0 s`), `t2va` lossy `32.1 ->` **`24.2 s`**, `ref2va` lossless `164.9 ->` **`109.9 s`**, `ref2va` lossy `57.7 ->` **`33.5 s`**, `Pika-H3-Flex` `46.6 ->` **`28.8 s`**; **JAX** `t2va` lossless `90.2 ->` **`86.5 s`** (`ramp + pb=2`), lossy `28.8 ->` **`26.1 s`**, `ref2va` lossless `139.2 ->` **`111.2 s`**, `ref2va` lossy `51.2 ->` **`38.4 s`**, `Pika-H3-Flex` `36.5 ->` **`29.6 s`**; **`jax_server`** warm `t2va` lossless `107.9 ->` **`89.6 s`** / lossy `34.3 ->` **`26.1 s`** / `ref2va` lossless **`112.9 s`** (`decode 1.7–1.8 s`); **`torchax`** `--native-dit` `98.6 ->` **`90.5 s`** (pure traced `103.5 ->` **`101.8 s`**).
+  - **TPU `v7x-8`**: **`torch_tpu`** `t2va` lossless pure BF16 `76.7 ->` **`67.8 s`** (`aot-group 10`, `tail8k`; `68.9 s` `aot-group 5`), `--qk-fp8` **`66.1 s`** (new overall lossless-step record across all backends), `t2va` lossy `24.2 ->` **`19.6 s`** (sub-20 s 768p audio-video); **JAX** `t2va` lossless pure BF16 `70.4 ->` **`68.3 s`** (`denoise 65.7 + decode 1.2 s`, `flat + pb=0`), `--qk-fp8` **`66.4 s`**.
+
+  **2026-12-23** — **MiniMax-H3 Pallas SplashAttention、FSDP/Q-Slab、编译融合外壳与本地 VAE 全栈深度优化（`v6e-8` & `v7x-8`，`libtpu 0.0.55`）**([v6e 指南](docs/tpu_v6e.md#32-pallas-kernel-fsdp-shell--local-vae-deep-dive-2026-12-23--pallas-kernel--fsdp-外壳与本地-vae-深度优化), [v7x 指南](docs/tpu_v7x.md#32-minimax-h3-7681344-345-frames-20-steps--libtpu-0055--sparsecore--tp-qkv--fsdp--q-slab-2026-12-21))：落地静态 Cauchy-Schwarz `fixed-m` 上界（`static_m` 并将 `Q` 缩放折叠进 `norm_q.weight`）、硬件自适应 `kv_mask_last_only=1`（消除稠密与稀疏 Pallas kernel 在非对齐 `block_kv=4096` 下的掩码抖动）、`torch_tpu` 预计算 `DT_TT_ADALN_PRECOMPUTE=1`（免去每步 13B AdaLN 权重读取与 50 次 AG）、`DT_BUCKET_ALIGN_TOTAL=1` + `DT_TT_SPLIT_FF_PROJ=1` + `DT_TT_COMPILE_SHELL=1`（将 `torch_tpu` TPU 占空比推至 `100.0%`）、VAE BHSD 优先 64-lane 矩阵 RoPE + `DT_VAE_TPU_UINT8=1`（`PSNR 62.60 dB`）+ `audio_vae` 编译化（零 spillover）+ `--vae-tile-overlap-px 32`（`PSNR 45.00 dB`），以及跨 `jax_pipeline` / `jax_server` / `torchax` 统一的复制式本地 `shard_map` `1024×1024` `static_m=12` VAE 解码。`768×1344` 345 帧 20 步稳态实测（全部 `nan=0`）：
+  - **TPU `v6e-8`**：**`torch_tpu`** 在全部 5 项视频基准上反超原生 JAX —— `t2va` 无损 `97.5 ->` **`85.8 s`**（`aot-group 10`；`aot-group 5` **`85.9 s`**，较 `124.0 s` 提速 `1.45×`）、`t2va` 有损 `32.1 ->` **`24.2 s`**、`ref2va` 无损 `164.9 ->` **`109.9 s`**、`ref2va` 有损 `57.7 ->` **`33.5 s`**、`Pika-H3-Flex` `46.6 ->` **`28.8 s`**；**JAX** `t2va` 无损 `90.2 ->` **`86.5 s`**（`ramp + pb=2`）、有损 `28.8 ->` **`26.1 s`**、`ref2va` 无损 `139.2 ->` **`111.2 s`**、`ref2va` 有损 `51.2 ->` **`38.4 s`**、`Pika-H3-Flex` `36.5 ->` **`29.6 s`**；**`jax_server`** 常驻服务暖请求 `t2va` 无损 `107.9 ->` **`89.6 s`** / 有损 `34.3 ->` **`26.1 s`** / `ref2va` 无损 **`112.9 s`**（解码 `1.7–1.8 s`）；**`torchax`** `--native-dit` `98.6 ->` **`90.5 s`**（纯追踪 `103.5 ->` **`101.8 s`**）。
+  - **TPU `v7x-8`**：**`torch_tpu`** `t2va` 无损纯 BF16 `76.7 ->` **`67.8 s`**（`aot-group 10`、`tail8k`；`aot-group 5` `68.9 s`），`--qk-fp8` **`66.1 s`**（刷新全后端无损步数纪录），`t2va` 有损 `24.2 ->` **`19.6 s`**（768p 音视频突破 20 秒大关）；**JAX** `t2va` 无损纯 BF16 `70.4 ->` **`68.3 s`**（`denoise 65.7 + decode 1.2 s`，`flat + pb=0`），`--qk-fp8` **`66.4 s`**。
+
 - **2026-12-21** — **MiniMax-H3 across all 3 backends on TPU `v6e-8` & `v7x-8` (`libtpu 0.0.55` + SparseCore collective offload + `TP-QKV / FSDP` + `Q-slab k=6`)** ([v6e guide](docs/tpu_v6e.md#31-sparsecore-collective-offload--tp-qkv--fsdp--q-slab-overlap-2026-12-21-libtpu-0055--sparsecore-通信卸载与-tp-qkv--fsdp--q-slab-重叠优化), [v7x guide](docs/tpu_v7x.md#32-minimax-h3-7681344-345-frames-20-steps--libtpu-0055--sparsecore--tp-qkv--fsdp--q-slab-2026-12-21)): upgraded both `requirements/jax.txt` and `requirements/torchtpu.txt` to **`libtpu==0.0.55`** (`jax==0.12.1`, `diffusers==0.43.0`, `torch_tpu==0.2.0`), disabled windowed einsum, enabled SparseCore collective offload (`all_reduce`, `all_gather`, `2d_all_gather`, `dense_all_to_all`) + LHS/SparseCore concurrency scheduling flags, and added Q-slab pipelining (`k=6`, `SLAB_CARRY`) with `TP-QKV` + block-level FSDP `to_out`/`FFN` (eliminating `all_reduce`, cutting per-block ICI volume `~3×`) plus per-slab block-sparse attention (`sdpa_sparse.for_slab` in JAX, `SPARSE_SLAB_OPS` in `torch_tpu`). Steady-state `768×1344` 345-frame 20-step `t2va`:
   - **TPU `v6e-8`**: **JAX** lossless `104.6 s` (same-boot) / `110.0 s` (prior) -> **`90.2 s`** (`89.65 ms/blk`, only `2.80 ms/blk` exposed comms = `96.6%` of compute floor), lossy `34.0 ->` **`28.8 s`**; **`torch_tpu`** lossless `122.3` / `124.0 ->` **`97.5 s`** (`DT_TT_FSDP=1`, `aot-group 5`, `1.25–1.27×`), lossy `39.5 ->` **`32.1 s`** (`1.23×`); **`torchax`** lossless `109.0` / `110.0 ->` **`103.5 s`** pure traced (**`98.6 s`** `--native-dit`) with warmup/compile cut **`642 -> 187 s`** (`3.43×`).
   - **TPU `v7x-8`**: **JAX** lossless `80.2 s` (same-boot) / `88.0–90.3 s` (prior) -> **`70.4 s`**, lossy `32.0 s` CLI / `28.3 s` server -> **`22.4 s`**; **`torch_tpu`** lossless `85.1 ->` **`76.6 s`** (`SC AR`, `aot-group 10`) / **`76.7–77.1 s`** (`DT_TT_FSDP=1`, `aot-group 10/5`, `29.7 s` compile at `aot-group 5`), lossy `26.9 ->` **`24.2 s`**; **`torchax`** lossless `128.5 ->` **`81.7 s`** (`1.57×`, warmup `183.8 s`).
@@ -239,14 +247,14 @@ Software: JAX / torchax backend `jax 0.12.1`, **`libtpu 0.0.55`**, `diffusers 0.
 
 | | JAX | torchax | torch_tpu |
 |---|---|---|---|
-| text-to-video, lossless / 文生视频,无损 | **90.2 s** *(was 110.0 s)* | **103.5 s** *(**98.6 s** `--native-dit`; was 110.0 s)* | **97.5 s** *(was 124.0 s)* |
-| text-to-video, lossy / 文生视频,有损 | **28.8 s** *(was 34.0 s)* | 34.8 s | **32.1 s** *(was 39.5 s)* |
-| reference-to-video, lossless / 参考图生视频,无损 | **139.2 s** | 186.7 s | 164.9 s |
-| reference-to-video, lossy / 参考图生视频,有损 | **51.2 s** | 51.6 s | 57.7 s |
+| text-to-video, lossless / 文生视频,无损 | **86.5 s** *(was 90.2 / 110.0 s)* | **101.8 s** *(**90.5 s** `--native-dit`; was 110.0 s)* | **85.8 s** *(`aot-group 10`; **85.9 s** `aot-group 5`; was 97.5 / 124.0 s)* |
+| text-to-video, lossy / 文生视频,有损 | **26.1 s** *(was 28.8 / 34.0 s)* | 34.8 s | **24.2 s** *(was 32.1 / 39.5 s)* |
+| reference-to-video, lossless / 参考图生视频,无损 | **111.2 s** *(was 139.2 s)* | 186.7 s | **109.9 s** *(was 164.9 s)* |
+| reference-to-video, lossy / 参考图生视频,有损 | **38.4 s** *(was 51.2 s)* | 51.6 s | **33.5 s** *(was 57.7 s)* |
 
-The text-to-video rows were re-measured on 2026-12-21 with `libtpu 0.0.55`, SparseCore collective offload, and `Q-slab k=6` + `TP-QKV / FSDP` (`run_h3_jax.sh`, `run_h3_torchax.sh`, `run_h3_torchtpu.sh`); JAX times include audio decoding. Steady-state times vary by about 3% between boots of the same machine; compare runs from one boot (same-boot `libtpu 0.0.53.2` baselines on this machine: JAX `104.6 s`, `torchax` `109.0 s`, `torch_tpu` `122.3 s`).
+All `v6e-8` JAX and `torch_tpu` rows (plus `torchax` lossless) were re-measured on 2026-12-23 with `libtpu 0.0.55`, SparseCore collective offload, `Q-slab k=6` + `TP-QKV / FSDP`, static `fixed-m` SplashAttention, `kv_mask_last_only=1`, compiled outer DiT shell (`torch_tpu`), and replicated local `shard_map` VAE (`run_h3_jax.sh`, `run_h3_torchax.sh`, `run_h3_torchtpu.sh`); JAX `generate` times include text/reference encoding and audio decoding (`torch_tpu` warm `run 1/2` includes overlapped compiled audio decode and caches prompt embeddings).
 
-文生视频两行于 2026-12-21 在 `libtpu 0.0.55` + SparseCore 通信卸载 + `Q-slab k=6` / `TP-QKV + FSDP` 下重测（对应 `run_h3_jax.sh`、`run_h3_torchax.sh`、`run_h3_torchtpu.sh`）；JAX 时间包含音频解码。同一台机器不同开机之间稳态时间约有 3% 波动，比较请以同开机基线为准（同开机 `libtpu 0.0.53.2` 基线：JAX `104.6 s`、`torchax` `109.0 s`、`torch_tpu` `122.3 s`）。
+以上 `v6e-8` JAX 与 `torch_tpu` 全部四行（以及 `torchax` 无损）均于 2026-12-23 在 `libtpu 0.0.55` + SparseCore 卸载 + `Q-slab k=6` / `TP-QKV + FSDP` + 静态 `fixed-m` SplashAttention + `kv_mask_last_only=1` + `torch_tpu` 外壳融合编译 + 复制式本地 `shard_map` VAE 下重测（对应 `run_h3_jax.sh`、`run_h3_torchax.sh`、`run_h3_torchtpu.sh`）；JAX 计时含文本/参考图编码与音频解码（`torch_tpu` 稳态 `run 1/2` 含并行编译音频解码并复用提示词嵌入）。
 
 "Lossy" skips a DiT call while the timestep embedding barely changes, and lets each video frame attend only to nearby frames.
 
@@ -256,9 +264,9 @@ The visual quality stays close to lossless; check it on your own prompts before 
 
 画质与无损版本接近;正式使用前,请先用自己的提示词检查效果。
 
-The resident server keeps the model on the chips between requests: 34.0 s (text) and 47.5 s (reference) per lossy request.
+The resident server (`run_h3_jax_server.sh`) keeps the DiT and replicated local `shard_map` VAE on the chips between requests (`decode 1.7–1.8 s`): warm `v6e-8` requests take **89.6 s** (`t2va` lossless), **26.1 s** (`t2va` lossy), and **112.9 s** (`ref2va` lossless).
 
-常驻服务在请求之间把模型保留在 chip 上:每个有损请求 34.0 秒(文生)和 47.5 秒(参考图生)。
+常驻服务（`run_h3_jax_server.sh`）在请求之间将 DiT 与复制式本地 `shard_map` VAE 保留在芯片上（解码仅 `1.7–1.8 s`）：`v6e-8` 暖请求耗时 **89.6 s**（文生无损）、**26.1 s**（文生有损）和 **112.9 s**（参考图生无损）。
 
 #### A new prompt / 新提示词
 
@@ -269,7 +277,7 @@ The table above is steady state: the same prompt again, everything compiled. A p
 | | lossless / 无损 | lossy / 有损 | compile / 编译 |
 |---|---|---|---|
 | torch_tpu, same process / 同进程 | 126.4 s (152.6 s before text buckets / 分桶前) | 41.8 s (89.4 s) | none within a 256-token bucket; a new bucket compiles in the background / 同一 256 token 桶内不编译,跨桶在后台编译 |
-| JAX server, same process / JAX 服务端,同进程 | 107.9 s | 34.3 s | none within a bucket / 桶内不编译 |
+| JAX server, same process / JAX 服务端,同进程 | **89.6 s** *(was 107.9 s)* | **26.1 s** *(was 34.3 s)* | none within a bucket / 桶内不编译 |
 | JAX CLI, new process / JAX 命令行,新进程 | 107.6 s + 105.5 s load and compile before the request / 请求前加载与编译 | — | every process / 每个进程 |
 | torchax, new process / torchax,新进程 | 111.0 s + 535.6 s warm-up compile / 预热编译 | — | every process / 每个进程 |
 
@@ -328,16 +336,16 @@ Six steps make the images chaotic in bfloat16: changing only an attention block 
 
 六步采样在 bfloat16 下对微小差异很敏感:只改注意力分块大小,第五步的 latents 余弦相似度就降到 0.85,因此各后端的画面内容与质量一致,但像素不同(diffusers 文档也这样说明)。
 
-### Pika-H3-Flex — six steps, JAX backend
+### Pika-H3-Flex — six steps, `v6e-8`
 
-Measured 2026-11-04 on a TPU v6e-8, same size as the MiniMax-H3 table (768x1344, 345 frames), audio included.
+Updated 2026-12-23 on TPU `v6e-8`, same size as the MiniMax-H3 table (768x1344, 345 frames), audio included (`ref2va` measured 2026-11-04).
 
-测于 2026-11-04,TPU v6e-8,尺寸与上面 MiniMax-H3 的表相同(768x1344,345 帧),含音频解码。
+`t2va` 更新于 2026-12-23（TPU `v6e-8`，768x1344，345 帧，含音频；`ref2va` 测于 2026-11-04）。
 
-| | Pika-H3-Flex, 6 steps / 6 步 | MiniMax-H3, lossless / 无损 |
+| | Pika-H3-Flex, 6 steps (JAX / `torch_tpu`) | MiniMax-H3, lossless (JAX / `torch_tpu`) |
 |---|---|---|
-| text-to-video / 文生视频 | **36.5 s** | 110.0 s |
-| reference-to-video / 参考图生视频 | **51.1 s** | 139.2 s |
+| text-to-video / 文生视频 | **29.6 s** JAX / **28.8 s** `torch_tpu` *(was 36.5 / 46.6 s)* | **86.5 s** / **85.8 s** |
+| reference-to-video / 参考图生视频 | **51.1 s** JAX | **111.2 s** / **109.9 s** |
 
 Our six-step sampler matches Pika's own code within numerical noise, checked with the same initial noise.
 
@@ -481,14 +489,14 @@ Parentheses show `(denoise + video decode)` in seconds. On a v7x-8, a 15-second 
 
 #### MiniMax-H3 — 768x1344, 345 frames (14.4 s), 20 steps
 
-8-device (`v7x-8`) text-to-video numbers were updated on 2026-12-21 with `libtpu 0.0.55` + SparseCore collective offload + `TP-QKV / FSDP` + `Q-slab k=6` (with audio; 2- and 4-device columns are from 2026-11-04).
+8-device (`v7x-8`) text-to-video lossless updated on 2026-12-23 with `libtpu 0.0.55` + SparseCore collective offload + `TP-QKV / FSDP` + `Q-slab k=6` + static `fixed-m` + local `shard_map` VAE (with audio; 2- and 4-device columns are from 2026-11-04).
 
-8 个 device（`v7x-8`）的文生视频数据于 2026-12-21 基于 `libtpu 0.0.55` + SparseCore 卸载 + `TP-QKV / FSDP` + `Q-slab k=6` 更新（含音频；2/4 device 列测于 2026-11-04）。
+8 个 device（`v7x-8`）文生视频无损于 2026-12-23 更新（`libtpu 0.0.55` + SparseCore 卸载 + `TP-QKV / FSDP` + `Q-slab k=6` + 静态 `fixed-m` + 本地 `shard_map` VAE，含音频；2/4 device 列测于 2026-11-04）。
 
 | | 2 devices / 2 个 device | 4 devices / 4 个 device | 8 devices (v7x-8) / 8 个 device |
 |---|---|---|---|
 | text-to-video, lossy / 文生视频,有损 ¹ | **111.1 s** (93.9 + 12.9) | **68.5 s** (54.0 + 9.7) | **22.4 s** (17.6 + 2.6) *(was 32.0 s CLI / 28.3 s server)* |
-| text-to-video, lossless / 文生视频,无损 | **305.8 s** (289.0 + 12.8) | **170.3 s** (156.6 + 9.6) | **70.4 s** (66.5 + 2.6) ³ *(was 90.3 s CLI / 88.0 s server)* |
+| text-to-video, lossless / 文生视频,无损 | **305.8 s** (289.0 + 12.8) | **170.3 s** (156.6 + 9.6) | **68.3 s** BF16 (`65.7 + 1.2`) / **66.4 s** `--qk-fp8` ³ *(was 70.4 / 90.3 s)* |
 | reference-to-video, lossy / 参考图生视频,有损 ¹ | **137.4 s** (119.1 + 12.8) | **83.0 s** (67.6 + 9.7) | **52.6 s** (41.4 + 6.6) |
 | reference-to-video, lossless / 参考图生视频,无损 | — | — | **101.9 s** (91.2 + 6.6) |
 
@@ -500,20 +508,20 @@ Parentheses show `(denoise + video decode)` in seconds. On a v7x-8, a 15-second 
 
 #### torch_tpu on a v7x-8 — 768x1344, 345 frames, 20 steps / v7x-8 上的 torch_tpu
 
-Text-to-video rows updated 2026-12-21 with `libtpu 0.0.55`, SparseCore collective offload, and `Q-slab k=6` + `DT_TT_FSDP=1` (`aot-group 5`, `--kv-block 4096`, `SPARSE_SLAB_OPS`, text-bucket `256`). Reference-to-video and "new prompt" columns are from 2026-11-24 (`libtpu 0.0.52`, 2-slab pipe).
+Text-to-video rows (and all `v6e-8` rows) updated 2026-12-23 with `libtpu 0.0.55`, SparseCore collective offload, `Q-slab k=6` + `DT_TT_FSDP=1` (`tail8k`, `aot-group 10` on `v7x-8` / `aot-group 5–10` on `v6e-8`), `DT_TT_ADALN_PRECOMPUTE=1`, `DT_BUCKET_ALIGN_TOTAL=1`, `DT_TT_SPLIT_FF_PROJ=1`, `DT_TT_COMPILE_SHELL=1`, static `fixed-m` SplashAttention, `kv_mask_last_only=1`, and BHSD 64-lane RoPE + uint8 TPU VAE (`--vae-tile-overlap-px 32`). `v7x-8` reference-to-video and "new prompt" columns are from 2026-11-24 (`libtpu 0.0.52`, 2-slab pipe).
 
-文生视频两行于 2026-12-21 更新为 `libtpu 0.0.55` + SparseCore 卸载 + `Q-slab k=6` / `DT_TT_FSDP=1`（`aot-group 5`、`--kv-block 4096`、`SPARSE_SLAB_OPS`、文本分桶 `256`）。参考图生视频与"新提示词"列测于 2026-11-24（`libtpu 0.0.52`、两段流水）。
+文生视频两行（以及全部 `v6e-8` 列）于 2026-12-23 更新为 `libtpu 0.0.55` + SparseCore 卸载 + `Q-slab k=6` / `DT_TT_FSDP=1`（`tail8k`，`v7x-8` `aot-group 10` / `v6e-8` `aot-group 5–10`）+ 预计算 AdaLN + 256 对齐与 FFN 权重拆分 + 外壳融合编译 + 静态 `fixed-m` SplashAttention + `kv_mask_last_only=1` + BHSD 64-lane RoPE / uint8 TPU VAE（`--vae-tile-overlap-px 32`）。`v7x-8` 参考图生视频与"新提示词"列测于 2026-11-24（`libtpu 0.0.52`、两段流水）。
 
 | | steady / 稳态 | new prompt / 新提示词 | v6e-8 steady / v6e-8 稳态 |
 |---|---|---|---|
-| text-to-video, lossless / 文生视频,无损 | **76.6–77.1 s** *(was 85.1 s)* | 88.6 s *(prior 2-slab)* | **97.5 s** *(was 124.0 s)* |
-| text-to-video, lossy / 文生视频,有损 | **24.2 s** *(was 26.9 s)* | 30.6 s *(prior 2-slab)* | **32.1 s** *(was 39.5 s)* |
-| reference-to-video, lossless / 参考图生视频,无损 | **96.2 s** | 101.1 s | 164.9 s |
-| reference-to-video, lossy / 参考图生视频,有损 | **31.9 s** | 37.6 s | 57.7 s |
+| text-to-video, lossless / 文生视频,无损 | **67.8 s** BF16 / **66.1 s** `--qk-fp8` *(was 76.7 / 85.1 s)* | 88.6 s *(prior 2-slab)* | **85.8 s** *(`aot-group 10`; **85.9 s** `aot-group 5`; was 97.5 / 124.0 s)* |
+| text-to-video, lossy / 文生视频,有损 | **19.6 s** *(was 24.2 / 26.9 s)* | 30.6 s *(prior 2-slab)* | **24.2 s** *(was 32.1 / 39.5 s)* |
+| reference-to-video, lossless / 参考图生视频,无损 | **96.2 s** | 101.1 s | **109.9 s** *(was 164.9 s)* |
+| reference-to-video, lossy / 参考图生视频,有损 | **31.9 s** | 37.6 s | **33.5 s** *(was 57.7 s)* |
 
-At `aot-group 10` on `v7x-8`, `torch_tpu` reaches **76.6 s** (`DT_TT_FSDP=0`, `SC AR`, `--pretranspose`) and **76.7 s** (`DT_TT_FSDP=1`); `aot-group 5` (`run_h3_torchtpu.sh` default) runs **77.1 s** while cutting compile time from `51.3 -> 29.7 s`. Native JAX (`libtpu 0.0.55`) on the same `v7x-8` takes **70.4 s** lossless and **22.4 s** lossy.
+At `aot-group 10` on `v7x-8`, `torch_tpu` reaches **67.8 s** pure BF16 (`67.9 s` with `DT_TT_COMPILE_SHELL=1`; **68.9 s** at `aot-group 5`) and **66.1 s** with `--qk-fp8`, beating native JAX (`68.3 s` BF16 / `66.4 s` `--qk-fp8`) on the same `v7x-8`, while lossy `t2va` breaks the 20-second barrier at **19.6 s**.
 
-在 `v7x-8` 上，`aot-group 10` 可达 **76.6 s**（`DT_TT_FSDP=0`、`SC AR`、`--pretranspose`）与 **76.7 s**（`DT_TT_FSDP=1`）；`run_h3_torchtpu.sh` 默认的 `aot-group 5` 为 **77.1 s**，同时把编译时间由 `51.3` 缩短至 `29.7 s`。同一台 `v7x-8` 上原生 JAX（`libtpu 0.0.55`）文生视频无损 **70.4 s**、有损 **22.4 s**。
+在 `v7x-8` 上，`torch_tpu` 在 `aot-group 10` 下达到纯 BF16 **67.8 s**（`DT_TT_COMPILE_SHELL=1` 下 `67.9 s`；`aot-group 5` 为 **68.9 s**）以及 `--qk-fp8` **66.1 s**，超越同机原生 JAX（BF16 **68.3 s** / `--qk-fp8` **66.4 s**）；有损 `t2va` 更是以 **19.6 s** 突破 20 秒大关。
 
 ### MOSS-Image — 50 steps, CFG 3, torchax backend
 
@@ -973,6 +981,14 @@ Each model lives in its own folder under `diffusers_tpu/models/`.
 [docs/ADDING_A_MODEL.md](docs/ADDING_A_MODEL.md) explains how to bring up another diffusers model.
 
 [docs/ADDING_A_MODEL.md](docs/ADDING_A_MODEL.md) 介绍了如何接入另一个 diffusers 模型。
+
+---
+
+## Acknowledgments / 致谢
+
+Special thanks to **Jiryes**, **Ron**, **Amit**, and **Rami** for their collaboration, profiling insights, and ideas on Q-slab pipelining, SparseCore collective offload, and XLA scheduling optimizations for MiniMax-H3 on TPU.
+
+特别感谢 **Jiryes**、**Ron**、**Amit** 和 **Rami** 在 TPU 上围绕 MiniMax-H3 的 Q-slab 流水切分、SparseCore 集合通信卸载与 XLA 调度优化中提供的深度协作与宝贵建议。
 
 ---
 

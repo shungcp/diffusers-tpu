@@ -17,16 +17,17 @@
 
 | Workflow / 模式 | JAX (`libtpu 0.0.55`) | `torchax` (`libtpu 0.0.55`) | `torch_tpu` (`libtpu 0.0.55`) |
 | :--- | :---: | :---: | :---: |
-| **text-to-video, lossless / 文生视频, 无损** | **90.2 s** *(was `104.6 / 110.0 s`)* | **103.5 s** *(pure traced; **98.6 s** `--native-dit`; was `109.0 / 110.0 s`)* | **97.5 s** *(`DT_TT_FSDP=1`, `k=6`, `aot-group 5`; was `122.3 / 124.0 s`)* |
-| **text-to-video, lossy / 文生视频, 有损** | **28.8 s** *(was `34.0 s`)* | 34.8 s | **32.1 s** *(`DT_TT_FSDP=1` + `SPARSE_SLAB_OPS`; was `39.5 / 43.2 s`)* |
-| **reference-to-video, lossless / 参考图生视频, 无损** | **139.2 s** | 186.7 s | 164.9 s |
-| **reference-to-video, lossy / 参考图生视频, 有损** | **51.2 s** | 51.6 s | 57.7 s |
+| **text-to-video, lossless / 文生视频, 无损** | **86.5 s** *(`ramp + pb=2`; was `90.2 / 110.0 s`)* | **101.8 s** *(pure traced; **90.5 s** `--native-dit`; was `103.5 / 98.6 s`)* | **85.8 s** *(`aot-group 10`; **85.9 s** `aot-group 5`; was `97.5 / 124.0 s`)* |
+| **text-to-video, lossy / 文生视频, 有损** | **26.1 s** *(`denoise 22.0 + decode 1.7 s`; was `28.8 / 34.0 s`)* | 34.8 s | **24.2 s** *(`denoise 22.3 + decode 2.0 s`; was `32.1 / 39.5 s`)* |
+| **reference-to-video, lossless / 参考图生视频, 无损** | **111.2 s** *(`denoise 107.9 + decode 1.7 s`; was `139.2 s`)* | 186.7 s | **109.9 s** *(`denoise 107.0 + decode 3.0 s`; was `164.9 s`)* |
+| **reference-to-video, lossy / 参考图生视频, 有损** | **38.4 s** *(`denoise 34.0 + decode 1.7 s`; was `51.2 s`)* | 51.6 s | **33.5 s** *(`denoise 30.9 + decode 2.7 s`; was `57.7 s`)* |
+| **Resident `jax_server` (`t2va` lossless / lossy / `ref2va` lossless)** | **89.6 s** / **26.1 s** / **112.9 s** *(decode `1.7–1.8 s`)* | — | — |
 
 ### 2.2 Pika-H3-Flex — 6 steps, `768×1344`, 345 frames (with audio)
 
 | Workflow / 模式 | JAX | `torchax` | `torch_tpu` |
 | :--- | :---: | :---: | :---: |
-| **text-to-video (`t2va`) / 文生视频** | **36.5 s** (`38.3 s` w/o fused uint8 decode) | **38.5 s** | **46.6 s** |
+| **text-to-video (`t2va`) / 文生视频** | **29.6 s** *(was `36.5 s`)* | **38.5 s** | **28.8 s** *(was `46.6 s`)* |
 | **reference-to-video (`ref2va`) / 参考图生视频** | **51.1 s** | — | — |
 
 ---
@@ -99,6 +100,26 @@ Upgrading to **`libtpu 0.0.55`** and pairing three mechanisms unlocks near-compl
 | **`torchax`** | `libtpu 0.0.55` + SparseCore/LHS flags + `vmem64` + `pad2048` + `block_kv=4096` | `104.3 s` | `decode 4.1 s` | `1.045×` | Warmup `187.3 s` (`3.43×` faster compile), `PSNR 19.74 dB` |
 | **`torchax` (Pure Traced)** | + **`DT_QK_BARRIER=0`** | **`103.5 s`** | `decode 4.1 s` | **`1.053×`** | Warmup **`187.1 s`**, `PSNR 20.19 dB` |
 | **`torchax` (`--native-dit`)** | + **`--native-dit` (`block_kv=4096`, `TP-QKV + FSDP + Q-slab k=6`)** | **`98.6 s`** | `decode 4.1 s` | **`1.105×`** | Warmup **`183.7 s`** |
+
+### 3.2 Pallas Kernel, FSDP Shell & Local VAE Deep-Dive (2026-12-23) / Pallas Kernel、FSDP 外壳与本地 VAE 深度优化
+
+Following XProf microsecond profiling against the measured `77.5–78.4 s` pure SplashAttention + MXU kernel floor on `v6e-8`, a second optimization wave pushed **`torch_tpu` past native JAX across all five video benchmarks** while cutting JAX, `jax_server`, and `torchax` end-to-end latencies simultaneously:
+
+基于 XProf 微秒级剖析（对照 `v6e-8` 上实测 `77.5–78.4 s` 的纯 SplashAttention + MXU 硬件下限），第二轮全栈优化使 **`torch_tpu` 在全部 5 项视频基准上反超原生 JAX**，同时同步压低了 JAX、`jax_server` 与 `torchax` 的端到端耗时：
+
+1. **Static Cauchy-Schwarz `fixed-m` + `Q`-scale folding & `kv_mask_last_only=1`**: replaces per-step `K`-centering and norm reductions on safe blocks (`35/50` group-level, `40/50` with `DT_TT_PER_BLOCK_STATIC_M=1`) and eliminates the `v6e` `block_kv=4096` `has_pad` masking cliff across both dense (`splash.py`) and sparse (`sparse_splash.py`) Pallas kernels (`ref2va` lossy `44.8 -> 33.5 s`).
+2. **`torch_tpu` DiT & Outer Shell Cleanup (`DT_TT_ADALN_PRECOMPUTE=1`, `DT_BUCKET_ALIGN_TOTAL=1`, `DT_TT_SPLIT_FF_PROJ=1`, `DT_TT_COMPILE_SHELL=1`)**: removes 13B AdaLN weight reads + 50 AGs/step, aligns total sequence to 256 (`%slice 10016->10014` `0.69 -> 0.00 ms/blk`), splits BF16 `ff_proj` before AG (`4×/blk %copy` `0.59 -> 0.00 ms/blk`), pre-slices `proj_out`/`audio_proj_out`, and fuses head/tail into compiled graphs (`100.0%` TPU duty, `-0.6–0.7 s`).
+3. **VAE & Audio Decode Overhaul**: BHSD-first 64-lane matmul RoPE + Pallas `op_vae_sm12` + `DT_VAE_TPU_UINT8=1` (`PSNR 62.60 dB` vs CPU FP32) + `--vae-tile-overlap-px 32` (`PSNR 45.00 dB` vs `64`) + `DT_COMPILE_AUDIO_VAE=1` (`556 ms` eager audio spillover -> `0 ms`) on `torch_tpu` (`decode 3.1 -> 1.9–2.0 s`), and replicated device-local `shard_map` `1024×1024` `static_m=12` VAE across `jax_pipeline`, `jax_server` (`decode 3.8 -> 1.7–1.8 s`), and `torchax` (`decode 9.8 -> 1.9 s`).
+4. **Chip-Adaptive Q-Slab Scheduling**: on `v6e-8`, JAX peaks with `DT_JAX_QSLAB_SCHEDULE=ramp` + `DT_JAX_QSLAB_PIPE_BARRIER=2` (**`86.5 s`** vs `86.9 s` at `pb=0`), while `torch_tpu` peaks with `tail8k` + `DT_TT_QSLAB_PIPE_BARRIER=0` (**`85.8 s`** `aot-group 10` / **`85.9 s`** `aot-group 5`).
+
+| Backend / 后端 | Milestone Configuration / 优化配置 | `t2va` Lossless | `t2va` Lossy | `ref2va` Lossless | `ref2va` Lossy | `Pika-H3-Flex` | Notes / Quality |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`torch_tpu`** | 2026-12-21 baseline (`DT_TT_FSDP=1`, `k=6`, `aot-group 5`) | `97.5 s` | `32.1 s` | `164.9 s` | `57.7 s` | `46.6 s` | Prior `libtpu 0.0.55` |
+| **`torch_tpu`** | + `AdaLN precomp` + `static_m` + `kv_mask_last_only` + `align256` + `split ff_proj` + BHSD 64-lane VAE (`ov32`) + compiled audio | `86.6 s` *(`86.4 s` per-blk `static_m`)* | `24.4 s` | `110.3 s` | **`33.5 s`** | `29.0 s` | `nan=0`, `uint8 PSNR 62.60 dB`, `ov32 PSNR 45.00 dB` |
+| **`torch_tpu` (Champion)** | + **`DT_TT_COMPILE_SHELL=1`** (`aot-group 5` / `aot-group 10`) | **`85.9 s`** / **`85.8 s`** | **`24.2 s`** | **`109.9 s`** | `34.3 s` | **`28.8 s`** | `100.0%` TPU duty, DiT `83.50 s` (`~7%` from `78.4 s` kernel floor) |
+| **JAX (Champion)** | `ramp` + `pb=2` + `static_m` + `kv_mask_last_only` + local `shard_map` VAE (`1024×1024`, `ov32`) | **`86.5 s`** | **`26.1 s`** | **`111.2 s`** | **`38.4 s`** | **`29.6 s`** | Includes prompt/ref encode + audio (`-53` to `-63 dBFS`), `nan=0` |
+| **`jax_server` (Resident)** | Q-slab + `kv_mask_last_only` + replicated local `shard_map` VAE (`--no-audio`) | **`89.6 s`** | **`26.1 s`** | **`112.9 s`** | — | — | Warm decode `1.7–1.8 s` (down from `3.8–3.9 s`) |
+| **`torchax`** | Pure traced / `--native-dit` (`FULL_LANE_ROPE` + `optimize_for_inference` + `segments` + local VAE) | `101.8 s` / **`90.5 s`** | `34.8 s` | `186.7 s` | `51.6 s` | `38.5 s` | `--native-dit` DiT `84.1 s` + decode `1.9 s` |
 
 ## 4. MiniMax-H3-Image on `v6e-8` / `v6e-8` 上的 MiniMax-H3-Image
 
