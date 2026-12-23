@@ -572,7 +572,14 @@ def _splash_attention_forward(
   # (classes, head_class) with one such table per class.
   if kv_table_dyn is not None:
     table_arr, counts_arr = kv_table_dyn
-    head_class = [0] * num_q_heads
+    assert int(table_arr.shape[0]) in (1, num_q_heads), (
+        f"kv_table_dyn class dim {table_arr.shape[0]} must be 1 or {num_q_heads}"
+    )
+    head_class = (
+        list(range(num_q_heads))
+        if int(table_arr.shape[0]) == num_q_heads
+        else [0] * num_q_heads
+    )
     width = int(table_arr.shape[2])
   elif kv_table is None:
     kv_table = [list(range(num_kv_blocks))] * num_q_blocks

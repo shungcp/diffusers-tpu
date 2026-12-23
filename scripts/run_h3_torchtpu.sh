@@ -35,15 +35,30 @@ export TORCH_TPU_SLICEBUILDER_ADDRESSES=$(for j in 0 1 2 3 4 5 6 7; do printf "l
 # torch_tpu environments usually lack torchvision; diffusers only needs a few names from it.
 export PYTHONPATH=$R/compat/torchvision_stub${PYTHONPATH:+:$PYTHONPATH}
 # SparseCore collective offload + Q-slab FSDP pipeline + compiled outer shell (libtpu 0.0.55+):
-# v6e-8 lossless 128.3 -> 85.9 s (aot-group 5) / 85.8 s (aot-group 10), lossy 24.4 s;
-# v7x-8 lossless 85.1 -> 67.8 s (aot-group 10, 66.4 s --qk-fp8), lossy 19.6 s.
+# v6e-8 lossless 128.3 -> 85.6 s (aot-group 5) / 85.5 s (aot-group 10), lossy 24.0 s (window 16) / 23.3 s (--sparse-topk 0.30);
+# v7x-8 lossless 85.1 -> 67.8 s (aot-group 10, 66.1 s --qk-fp8), lossy 19.5 s.
 # Override any variable to disable.
-_n_vfio=$(ls /dev/vfio/[0-9]* 2>/dev/null | wc -l || echo 0)
+# Detect v6e/v5e (32/16 GiB HBM) by PCI device ID (0x006f=v6e, 0x0063=v5e);
+# both v6e-8 and v7x-8 expose 8 /dev/vfio entries. Fall back to env hints if sysfs is hidden.
+_is_small_hbm=0
+if [ -r /sys/bus/pci/devices ]; then
+  if grep -qE "0x006f|0x0063" /sys/bus/pci/devices/*/device 2>/dev/null; then
+    _is_small_hbm=1
+  fi
+else
+  case "${TPU_ACCELERATOR_TYPE:-}" in v6e*|v5e*) _is_small_hbm=1 ;; esac
+fi
+case "${TORCH_TPU_TOPOLOGY:-}" in *,*,*,*) _is_small_hbm=0 ;; esac
 _vmem_flag=""
 _def_aot_group=10
-if [ "$_n_vfio" -ge 8 ]; then
+_def_vae_batch=12
+if [ "$_is_small_hbm" = "1" ]; then
   _vmem_flag=" --xla_tpu_scoped_vmem_limit_kib=65536"
   _def_aot_group=5
+  _def_vae_batch=6
+fi
+if [ -z "${LD_PRELOAD+x}" ] && [ "${DT_USE_TCMALLOC:-1}" = "1" ] && [ -f /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 ]; then
+  export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4
 fi
 export LIBTPU_INIT_ARGS=${LIBTPU_INIT_ARGS:-"--xla_tpu_dvfs_p_state=7 --slicebuilder_use_insecure_grpc=true --xla_tpu_spmd_rng_bit_generator_unsafe=true --xla_tpu_enable_dot_strength_reduction=true --xla_tpu_enable_latency_hiding_scheduler=true --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_async_collective_fusion_fuse_all_reduce=true --xla_tpu_enable_async_collective_fusion_multiple_steps=true --xla_tpu_overlap_compute_collective_tc=true --xla_enable_async_all_gather=true --xla_tpu_enable_async_all_to_all=true --xla_jf_spmd_threshold_for_windowed_einsum_mib=1000000 --xla_tpu_enable_sparse_core_collective_offload_all_reduce=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all=true --xla_tpu_enable_concurrent_sparse_core_offloading=true --xla_tpu_enable_sparse_core_offload_queuing_in_lhs=true --xla_tpu_scheduler_using_real_cost_model=true --xla_tpu_use_aggressive_scheduling=true --xla_tpu_enable_scheduler_memory_pressure_tracking=true${_vmem_flag}"}
 export DT_SPMD_SAFE=${DT_SPMD_SAFE-1}
@@ -62,6 +77,7 @@ export DT_TT_ADALN_PRECOMPUTE=${DT_TT_ADALN_PRECOMPUTE-1}
 export DT_BUCKET_ALIGN_TOTAL=${DT_BUCKET_ALIGN_TOTAL-1}
 export DT_TT_SPLIT_FF_PROJ=${DT_TT_SPLIT_FF_PROJ-1}
 export DT_TT_COMPILE_SHELL=${DT_TT_COMPILE_SHELL-1}
+export DT_TT_SHARD_TAIL=${DT_TT_SHARD_TAIL-1}
 export DT_SPLASH_VMEM_SCRATCH=${DT_SPLASH_VMEM_SCRATCH-1}
 export DT_SPLASH_COST_ESTIMATE=${DT_SPLASH_COST_ESTIMATE-1}
 export DT_SPLASH_PARALLEL_Q=${DT_SPLASH_PARALLEL_Q-1}
@@ -75,7 +91,9 @@ export DT_TT_FOLD_Q_SCALE=${DT_TT_FOLD_Q_SCALE-1}
 export DT_OURS_VAE_SPLASH=${DT_OURS_VAE_SPLASH-1}
 export DT_OURS_VAE_FULL_ROPE=${DT_OURS_VAE_FULL_ROPE-1}
 export DT_VAE_AOT_GROUP=${DT_VAE_AOT_GROUP-6}
-export DT_VAE_TILE_BATCH=${DT_VAE_TILE_BATCH-6}
+export DT_VAE_ALIGN_SEQ=${DT_VAE_ALIGN_SEQ-8}
+export DT_VAE_TILE_BATCH=${DT_VAE_TILE_BATCH-$_def_vae_batch}
+export DT_VAE_COMPILE_UINT8=${DT_VAE_COMPILE_UINT8-1}
 export DT_VAE_ICI_TAIL_SPLIT=${DT_VAE_ICI_TAIL_SPLIT-1}
 export DT_VAE_TPU_UINT8=${DT_VAE_TPU_UINT8-1}
 export DT_OVERLAP_AUDIO_DECODE=${DT_OVERLAP_AUDIO_DECODE-1}

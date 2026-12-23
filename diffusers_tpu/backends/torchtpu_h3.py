@@ -186,6 +186,10 @@ def parse_args():
                       "video row attends only to video rows within this many "
                       "latent frames (text/audio rows stay dense). Ported "
                       "from torchax (sparse_attn_tt.py). 0 = dense.")
+  p.add_argument("--sparse-topk", type=float, default=0.0,
+                 help="Lossy. After --sparse-dense-steps DiT calls, dynamically "
+                      "select this fraction of KV blocks per Q-block via online "
+                      "block-mean Q/K scoring (model-agnostic, e.g. 0.35; 0 = off).")
   p.add_argument("--sparse-dense-steps", type=int, default=6)
   p.add_argument("--cache-threshold", type=float, default=0.0,
                  help="Lossy. Skip a denoise step and reuse the previous "
@@ -705,13 +709,14 @@ def main():
   _step_cache_reset = (_install_step_cache(pipe, args.cache_threshold)
                        if args.cache_threshold > 0 else None)
   _sparse_reset = None
-  if args.sparse_window > 0:
+  if args.sparse_window > 0 or args.sparse_topk > 0:
     from diffusers_tpu.backends import ours_splash_tt as _ot
     from diffusers_tpu.backends import sparse_attn_tt
     # Install after the step cache so skipped calls are counted too.
     _sparse_reset = sparse_attn_tt.install(
         pipe, args.sparse_window, args.sparse_dense_steps,
-        _ot.BQ, _ot.BKV, fixed_m=not args.ours_no_fixed_m)
+        _ot.BQ, _ot.BKV, fixed_m=not args.ours_no_fixed_m,
+        topk=args.sparse_topk)
   if args.hbm_trace:
     _vae = getattr(pipe, 'vae', None)
     if _vae is not None:
@@ -2152,6 +2157,28 @@ def _shard_decode(vae, verbose=print):
     )
     got = {}
     _u8_params = getattr(vae, "_dt_uint8_out", None)
+    if _u8_params is not None and os.environ.get("DT_VAE_COMPILE_UINT8", "1") == "1":
+      _u8_fn = getattr(vae, "_dt_compiled_u8", None)
+      if _u8_fn is None:
+        try:
+          def _u8_raw(x, p_mean, p_std):
+            return (
+                (x.float() * p_std + p_mean)
+                .clamp(0.0, 1.0)
+                .mul(255.0)
+                .round()
+                .to(torch.uint8)
+                .permute(0, 2, 3, 4, 1)
+                .contiguous()
+            )
+          _u8_fn = torch.compile(_u8_raw, backend="tpu", dynamic=False)
+          vae._dt_compiled_u8 = _u8_fn
+        except Exception:  # noqa: BLE001
+          _u8_fn = False
+          vae._dt_compiled_u8 = False
+    else:
+      _u8_fn = False
+
     if _opt1:
       run_id = getattr(_decode, "_calls", 0)
       _decode._calls = run_id + 1
@@ -2159,21 +2186,38 @@ def _shard_decode(vae, verbose=print):
       os.makedirs(base, exist_ok=True)
 
     def _emit_clip(i, clip):
+      nonlocal _u8_fn
       for j in range(int(token_drop > 0) + 1):
         frame_start = j * chunk_num_frames
         chunk = clip[:, :, frame_start:frame_start + chunk_num_frames]
         c = chunk[:, :, vae.frame_pre_padding:]
         if _u8_params is not None:
           p_mean, p_std = _u8_params
-          c = (
-              (c.float() * p_std + p_mean)
-              .clamp(0.0, 1.0)
-              .mul(255.0)
-              .round()
-              .to(torch.uint8)
-              .permute(0, 2, 3, 4, 1)
-              .contiguous()
-          )
+          if callable(_u8_fn):
+            try:
+              c = _u8_fn(c, p_mean, p_std)
+            except Exception:  # noqa: BLE001
+              _u8_fn = False
+              vae._dt_compiled_u8 = False
+              c = (
+                  (c.float() * p_std + p_mean)
+                  .clamp(0.0, 1.0)
+                  .mul(255.0)
+                  .round()
+                  .to(torch.uint8)
+                  .permute(0, 2, 3, 4, 1)
+                  .contiguous()
+              )
+          else:
+            c = (
+                (c.float() * p_std + p_mean)
+                .clamp(0.0, 1.0)
+                .mul(255.0)
+                .round()
+                .to(torch.uint8)
+                .permute(0, 2, 3, 4, 1)
+                .contiguous()
+            )
         t = c.to("cpu")
         if _opt1 and rank0_only and global_rank == 0:
           got[(i, j)] = t

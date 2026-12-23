@@ -217,8 +217,15 @@ def _op_for(bq: int, bkv: int, fixed_m: bool, *, pre_scaled: bool = False,
   return op
 
 
+_VAE_TRUE_LEN = {"n": None}
+
+
 def _vae_op_for(static_m: float | None = None):
-  """Register dedicated 1024x1024 Pallas SplashAttention op for VAE decoder."""
+  """Register dedicated 1024x1024 Pallas SplashAttention ops for VAE decoder.
+
+  Registers dense, last-block-masked `kv_len`, and full-masked `kv_len`
+  variants up front (before Dynamo tracing, where `jax_op` fails on Py3.14).
+  """
   bq = int(os.environ.get("DT_VAE_BLOCK_Q", "1024"))
   bkv = int(os.environ.get("DT_VAE_BLOCK_KV", "1024"))
   key = ("vae", bq, bkv, static_m)
@@ -235,11 +242,31 @@ def _vae_op_for(static_m: float | None = None):
         use_vmem_scratch=True, use_cost_estimate=True,
         static_m=static_m, transpose_out=False)
 
+  def _mk_kv(last_only: bool):
+    def fn_vae_kv(query: jax.Array, key: jax.Array, value: jax.Array,
+                  kv_len: jax.Array) -> jax.Array:
+      return csa.attention(
+          query, key, value, scale=None, block_q=bq,
+          block_kv=bkv, block_kv_compute=bkv,
+          use_fixed_m=True, qk_fp8=False, pv_fp8=False,
+          kv_len=kv_len[0], kv_mask_last_only=last_only,
+          use_vmem_scratch=True, use_cost_estimate=True,
+          static_m=static_m, transpose_out=False)
+    tag_kv = (f"_sm{int(round(static_m))}" if static_m is not None else "") + (
+        "_kv_lo" if last_only else "_kv"
+    )
+    o = torch.tpu.pallas.jax_op(f"pallas::h3_vae_splash_q{bq}_kv{bkv}{tag_kv}", fn_vae_kv)
+    o.register_fake(lambda query, key, value, kv_len:
+                    torch.empty_like(query, memory_format=torch.contiguous_format))
+    return o
+
   tag = f"_sm{int(round(static_m))}" if static_m is not None else ""
   op = torch.tpu.pallas.jax_op(f"pallas::h3_vae_splash_q{bq}_kv{bkv}{tag}", fn_vae)
   op.register_fake(lambda query, key, value:
                    torch.empty_like(query, memory_format=torch.contiguous_format))
   _REGISTERED[key] = op
+  _REGISTERED[key + ("kv_lo",)] = _mk_kv(True)
+  _REGISTERED[key + ("kv",)] = _mk_kv(False)
   return op
 
 
@@ -614,9 +641,16 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
       op_kv_lo_sm100 = _REGISTERED[sm_key + ("kv_lo",)]
       op_kv4_lo_sm100 = _REGISTERED[sm_key + ("kv4_lo",)]
     op_vae = op_vae_sm12 = None
+    op_vae_kv_lo = op_vae_kv = op_vae_sm12_kv_lo = op_vae_sm12_kv = None
     if os.environ.get("DT_OURS_VAE_SPLASH", "1") == "1":
+      _vbq = int(os.environ.get("DT_VAE_BLOCK_Q", "1024"))
+      _vbkv = int(os.environ.get("DT_VAE_BLOCK_KV", "1024"))
       op_vae = _vae_op_for(static_m=None)
+      op_vae_kv_lo = _REGISTERED[("vae", _vbq, _vbkv, None, "kv_lo")]
+      op_vae_kv = _REGISTERED[("vae", _vbq, _vbkv, None, "kv")]
       op_vae_sm12 = _vae_op_for(static_m=12.0)
+      op_vae_sm12_kv_lo = _REGISTERED[("vae", _vbq, _vbkv, 12.0, "kv_lo")]
+      op_vae_sm12_kv = _REGISTERED[("vae", _vbq, _vbkv, 12.0, "kv")]
   except Exception as exc:  # noqa: BLE001
     verbose(f"  [ours] registration failed: {type(exc).__name__}: "
             f"{' '.join(str(exc).split())[:160]}", flush=True)
@@ -1073,7 +1107,27 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
               getattr(getattr(attn, "norm_q", None), "weight", None) is None
               and getattr(getattr(attn, "norm_k", None), "weight", None) is None
           )
-          if _affine_free and op_vae_sm12 is not None:
+          _kvl_vae = _VAE_TRUE_LEN["n"]
+          if _kvl_vae is not None and _kvl_vae < q.shape[-2]:
+            _bkv_v = int(os.environ.get("DT_VAE_BLOCK_KV", "1024"))
+            _pad_v = q.shape[-2] - _kvl_vae
+            _r_v = q.shape[-2] % _bkv_v
+            _lo_v = (_r_v == 0 and _pad_v <= _bkv_v) or (_r_v >= _pad_v)
+            _kvl_t = torch.full((1,), int(_kvl_vae), dtype=torch.int32, device=q.device)
+            if _affine_free and op_vae_sm12_kv_lo is not None:
+              _vop = op_vae_sm12_kv_lo if _lo_v else op_vae_sm12_kv
+              out = _vop(q, k, v, _kvl_t)
+            else:
+              pos_v = torch.arange(k.shape[-2], device=k.device)
+              keep_v = (pos_v < _kvl_vae)[None, None, :, None]
+              z0 = torch.zeros((), dtype=k.dtype, device=k.device)
+              q = torch.where(keep_v, q, z0)
+              k = torch.where(keep_v, k, z0)
+              mean_v = (k.float().sum(dim=-2, keepdim=True) / float(_kvl_vae)).to(k.dtype)
+              k = torch.where(keep_v, k - mean_v, z0)
+              _vop = op_vae_kv_lo if _lo_v else op_vae_kv
+              out = _vop(q, k, v, _kvl_t)
+          elif _affine_free and op_vae_sm12 is not None:
             out = op_vae_sm12(q, k, v)
           else:
             k = k - k.mean(dim=-2, keepdim=True)
@@ -1087,6 +1141,75 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
         return attn.to_out[0](out)
 
       h3_vae.MiniMaxH3VideoAttnProcessor.__call__ = _vae_bhsd_call
+      # Pad Video VAE decoder token sequence (e.g. 1797 = 1792 + 4 + 1 -> 1800)
+      # to a multiple of 8 so TPU MXU/VPU sublane tiling eliminates all physical
+      # unaligned `%as_strided`/`%reshape` HBM copies across all 36 blocks, while
+      # masking padded keys via `kv_len=1797` in SplashAttention (lossless).
+      _vae_align = int(os.environ.get("DT_VAE_ALIGN_SEQ", "8"))
+      if _vae_align > 1 and hasattr(h3_vae, "MiniMaxH3VideoViTDecoder3d"):
+        from diffusers.models.modeling_utils import get_parameter_dtype as _gpd
+        from diffusers_tpu.backends.aot_dit import AotBlocks as _AotVae
+        if not getattr(_AotVae, "_dt_vae_kv_keyed", False):
+          _AotVae.KEY_EXTRA.append(lambda: ("vae_kv", _VAE_TRUE_LEN["n"]))
+          _AotVae._dt_vae_kv_keyed = True
+
+        def _vae_dec_aligned_fwd(self, hidden_states):
+          batch_size, num_channels, num_frames, height, width = hidden_states.shape
+          hidden_states = hidden_states.permute(0, 2, 3, 4, 1).reshape(
+              batch_size, num_frames * height * width, num_channels
+          )
+          hidden_states = self.proj_in(hidden_states)
+          num_patches = hidden_states.shape[1]
+          register_tokens = self.register_tokens.expand(batch_size, -1, -1).to(hidden_states.dtype)
+          cls_token = torch.zeros_like(hidden_states[:, :1, :])
+          hidden_states = torch.cat([hidden_states, register_tokens, cls_token], dim=1)
+          s_true = hidden_states.shape[1]
+          _b0_hd = (
+              getattr(getattr(self.transformer_blocks[0], "attn", None), "head_dim", 64)
+              if getattr(self, "transformer_blocks", None) else 0
+          )
+          pad = (
+              (-s_true) % _vae_align
+              if (hidden_states.device.type == "tpu" and _b0_hd == 64 and s_true >= 512)
+              else 0
+          )
+          grids = [
+              2.0 * (torch.arange(0.5, size, dtype=torch.float32, device=hidden_states.device) / size) - 1.0
+              for size in (num_frames, height, width)
+          ]
+          position_ids = torch.stack(torch.meshgrid(*grids, indexing="ij"), dim=-1).flatten(0, 2)
+          position_ids = position_ids.unsqueeze(0).expand(batch_size, -1, -1)
+          suffix_ids = position_ids.new_zeros((batch_size, self.num_register_tokens + 1 + pad, 3))
+          position_ids = torch.cat([position_ids, suffix_ids], dim=1)
+          if pad > 0:
+            hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, pad))
+          rotary_emb = self.rope(position_ids)
+          prev_kv = _VAE_TRUE_LEN["n"]
+          _VAE_TRUE_LEN["n"] = s_true if pad > 0 else None
+          try:
+            for block in self.transformer_blocks:
+              if torch.is_grad_enabled() and self.gradient_checkpointing:
+                hidden_states = self._gradient_checkpointing_func(block, hidden_states, rotary_emb)
+              else:
+                hidden_states = block(hidden_states, rotary_emb)
+          finally:
+            _VAE_TRUE_LEN["n"] = prev_kv
+          hidden_states = self.norm_out(hidden_states).to(_gpd(self.proj_out))
+          hidden_states = self.proj_out(hidden_states)
+          hidden_states = hidden_states[:, :num_patches, :]
+          patch_size, patch_size_t = self.patch_size, self.patch_size_t
+          hidden_states = hidden_states.view(
+              batch_size, num_frames, height, width,
+              self.out_channels, patch_size_t, patch_size, patch_size,
+          )
+          hidden_states = hidden_states.permute(0, 4, 1, 5, 2, 6, 3, 7).contiguous()
+          return hidden_states.reshape(
+              batch_size, self.out_channels,
+              num_frames * patch_size_t, height * patch_size, width * patch_size,
+          )
+
+        h3_vae.MiniMaxH3VideoViTDecoder3d.forward = _vae_dec_aligned_fwd
+        verbose(f"  [ours-vae] 8-aligned decoder sequence padding enabled (align={_vae_align})", flush=True)
       verbose("  [ours-vae] BHSD-first norm + 64-lane matmul RoPE enabled", flush=True)
 
   verbose("  [ours] attention routed to this repo's Pallas kernel", flush=True)

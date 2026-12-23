@@ -1125,7 +1125,9 @@ def install(transformer, n: int, verbose=print, aot_group: int = 1) -> bool:
     try:
       from diffusers_tpu.backends import sparse_attn_tt as _sp
       lay = _sp.STATE.get("layout")
-      if lay is not None and lay[0] != "tail":
+      if lay is not None and lay[0] == "topk":
+        _sp.STATE["layout"] = ("tail_topk", n_bulk, lay[2])
+      elif lay is not None and lay[0] not in ("tail", "tail_topk"):
         _sp.STATE["layout"] = ("tail", n_bulk, lay[1], lay[2])
     except Exception:  # noqa: BLE001
       pass
@@ -1281,7 +1283,52 @@ def install(transformer, n: int, verbose=print, aot_group: int = 1) -> bool:
     from diffusers_tpu.backends.tp_h3 import init_parallel as _ip_out
     _g_out = getattr(_ip_out, "group_name", None) if _x_is_tuple else None
 
+    _tail_rank_buf = (
+        getattr(self.transformer_blocks[0], "_dt_rank_idx", None)
+        if _x_is_tuple and self.transformer_blocks else None
+    )
+    _shard_tail = (
+        _x_is_tuple and _cat_vta and _fsdp_cuts is not None
+        and len(_fsdp_cuts) >= 2
+        and _fsdp_cuts[-2] <= _v_len_cur
+        and _tail_rank_buf is not None
+        and all((_fsdp_cuts[i + 1] - _fsdp_cuts[i]) % _world_f == 0
+                for i in range(len(_fsdp_cuts) - 2))
+        and os.environ.get("DT_TT_SHARD_TAIL", "1") == "1"
+    )
+
     def _run_tail_eager(x_in, te_in, ts_idx_in, v_idx, a_idx):
+      if _shard_tail:
+        # Pure-video slabs 0..k-2: run point-wise `norm_out + proj_out` locally
+        # on each rank's 1/8 shard and all-gather only the tiny output channels
+        # (5376 -> 16/24 = >200x less ICI traffic and 8x less tail compute).
+        _n_slabs = len(x_in)
+        _v_parts = []
+        _ag_v_reqs = []
+        for i in range(_n_slabs - 1):
+          c0, c1 = _fsdp_cuts[i], _fsdp_cuts[i + 1]
+          l_loc = (c1 - c0) // _world_f
+          ts_loc = ts_idx_in[c0:c1].view(_world_f, l_loc).index_select(0, _tail_rank_buf).squeeze(0)
+          y_loc = self.proj_out(self.norm_out(x_in[i], te_in, ts_loc).to(_proj_dtype))
+          _ag_v_reqs.append(torch.ops._c10d_functional.all_gather_into_tensor(
+              y_loc.squeeze(0).contiguous(), _world_f, _g_out))
+        c0_last, c1_last = _fsdp_cuts[-2], _fsdp_cuts[-1]
+        _last_req = torch.ops._c10d_functional.all_gather_into_tensor(
+            x_in[-1].squeeze(0).contiguous(), _world_f, _g_out)
+        for req in _ag_v_reqs:
+          _v_parts.append(torch.ops._c10d_functional.wait_tensor(req).unsqueeze(0))
+        g_last = torch.ops._c10d_functional.wait_tensor(_last_req).unsqueeze(0)
+        L_i = min(c1_last, sequence_length) - c0_last
+        if g_last.shape[1] > L_i:
+          g_last = g_last[:, :L_i]
+        x_last = self.norm_out(g_last, te_in, ts_idx_in[c0_last:c0_last + L_i]).to(_proj_dtype)
+        v_rem = _v_len_cur - c0_last
+        if v_rem > 0:
+          _v_parts.append(self.proj_out(x_last[:, :v_rem]))
+        a0 = _v_len_cur + n_txt - c0_last
+        a_out = self.audio_proj_out(x_last[:, a0:a0 + _a_len_cur])
+        v_out = torch.cat(_v_parts, dim=1) if len(_v_parts) > 1 else _v_parts[0]
+        return v_out, a_out
       if _x_is_tuple:
         _ag_reqs = [
             torch.ops._c10d_functional.all_gather_into_tensor(
@@ -1313,7 +1360,7 @@ def install(transformer, n: int, verbose=print, aot_group: int = 1) -> bool:
     if _compile_shell:
       _x_sig = tuple(tuple(t.shape) for t in x) if _x_is_tuple else tuple(x.shape)
       _tkey = (
-          "tail", _x_is_tuple, _x_sig, tuple(temb.shape), temb.dtype,
+          "tail", _x_is_tuple, _shard_tail, _x_sig, tuple(temb.shape), temb.dtype,
           tuple(timestep_indices.shape), _v_len_cur, n_txt, _a_len_cur,
           sequence_length, _cat_vta, _fsdp_cuts, _proj_dtype,
           os.environ.get("DT_SPMD_SAFE"),

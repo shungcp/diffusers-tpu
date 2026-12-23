@@ -41,6 +41,10 @@ def parse_args():
                   help="lossy: temporal-window block-sparse attention (same layout and "
                        "kernel as torchax --sparse-window); the first "
                        "--sparse-dense-steps calls stay dense")
+  ap.add_argument("--sparse-topk", type=float, default=0.0,
+                  help="lossy: content-adaptive per-head online block-mean top-k "
+                       "sparse attention (fraction of KV blocks kept in (0, 1), e.g. 0.35; "
+                       "always retains global conditioning and self-diagonal blocks)")
   ap.add_argument("--sparse-dense-steps", type=int, default=6)
   ap.add_argument("--cache-threshold", type=float, default=0.0,
                   help="lossy: step-skip cache, same criterion as torchax / torch_tpu "
@@ -1000,7 +1004,149 @@ def main():
   # (text and audio rows still see everything). The table is built for the
   # padded query length against the true key length (padded keys dropped).
   sdpa_sparse = None
-  if args.sparse_window and sdpa is not None:
+  if args.sparse_topk and not (0.0 < args.sparse_topk < 1.0):
+    raise ValueError(f"--sparse-topk must be in (0, 1), got {args.sparse_topk}")
+  if args.sparse_topk and sdpa is not None:
+    from ...kernels import sparse_splash
+    _vi = video_idx_np[n_ref:]
+    _vs = int(_vi.min())
+    _qlen = (-(-seq // dit.PAD_SEQUENCE_TO) * dit.PAD_SEQUENCE_TO
+             if dit.PAD_SEQUENCE_TO else seq)
+    _bq, _bkv = min(args.block_q, _qlen), min(args.block_kv, seq)
+    _nkv_tot = -(-seq // _bkv)
+    _nq_tot = -(-_qlen // _bq)
+    _glob_cols = [j for j in range(_nkv_tot) if j * _bkv < _vs]
+
+    def _build_mand(s_off: int, s_len: int):
+      nq_l = -(-s_len // _bq)
+      m = np.zeros((nq_l, _nkv_tot), dtype=np.bool_)
+      for qi in range(nq_l):
+        q0, q1 = s_off + qi * _bq, min(s_off + (qi + 1) * _bq, _qlen)
+        for gj in _glob_cols:
+          m[qi, gj] = True
+        if q0 < _vs:
+          m[qi, 0] = True
+        for kj in range(_nkv_tot):
+          if kj * _bkv < q1 and min((kj + 1) * _bkv, seq) > q0:
+            m[qi, kj] = True
+      return m
+
+    _max_mand = int(_build_mand(0, _qlen).sum(axis=1).max())
+    _k_keep = max(4, _max_mand, int(round(args.sparse_topk * _nkv_tot)))
+    _per_head_tk = os.environ.get("DT_SPARSE_TOPK_PER_HEAD", "1") == "1"
+    _qk_fp8_tk = args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1"
+    _bkvc_tk = args.block_kv_compute or args.block_kv
+    if _k_keep >= _nkv_tot:
+      print(f"  [sparse-topk] k_keep={_k_keep} >= {_nkv_tot} kv blocks "
+            f"(max_mand={_max_mand}), equivalent to dense; not applied", flush=True)
+    else:
+      print(f"  [sparse-topk] online block-mean top-k: keeping {_k_keep}/{_nkv_tot} "
+            f"kv blocks ({100 * _k_keep / _nkv_tot:.0f}%, per_head={_per_head_tk}, "
+            f"global_cols={_glob_cols})", flush=True)
+      _k_pad_len = _nkv_tot * _bkv - seq
+      _k_den = np.full((_nkv_tot,), float(_bkv), dtype=np.float32)
+      if _k_pad_len > 0:
+        _k_den[-1] = float(seq - (_nkv_tot - 1) * _bkv)
+      _k_den_j = jnp.asarray(_k_den)[None, :, None]
+
+      def _compute_k_bar(k_full):
+        # Computed outside shard_map so XLA CSE hoists the K-block pooling ONCE
+        # per transformer block across all k Q-slabs instead of recomputing k times.
+        _B, _H, _, _D = k_full.shape
+        kp = jnp.pad(k_full, ((0, 0), (0, 0), (0, _k_pad_len), (0, 0))) if _k_pad_len else k_full
+        return (
+            kp.reshape(_B, _H, _nkv_tot, _bkv, _D).astype(jnp.float32).sum(axis=(0, 3))
+            / (_B * _k_den_j)
+        )
+
+      def _make_topk_caller(s_off: int, s_len: int):
+        from jax.experimental.shard_map import shard_map as _sm_tk
+        from jax.sharding import PartitionSpec as _P_tk
+        _nq = -(-s_len // _bq)
+        _mand_j = jnp.asarray(_build_mand(s_off, s_len))
+        _q_pad_len = _nq * _bq - s_len
+        _valid_q = max(0, min(s_len, seq - s_off))
+        _q_mask_tail = (_valid_q < s_len)
+        if _q_mask_tail:
+          _q_den = np.array([
+              float(max(1, min((qi + 1) * _bq, _valid_q) - qi * _bq))
+              for qi in range(_nq)
+          ], dtype=np.float32)
+          _q_den_j = jnp.asarray(_q_den)[None, :, None]
+        else:
+          _q_den_j = None
+
+        def _call(q, k, v, *, pre_centered_k=False, k_norm_max=None,
+                  q_norm_max=None, static_m=None, pre_scaled=False):
+          if q.shape[2] != s_len or k.shape[2] != seq:
+            return sdpa(q, k, v, pre_centered_k=pre_centered_k,
+                        k_norm_max=k_norm_max, q_norm_max=q_norm_max,
+                        static_m=static_m, pre_scaled=pre_scaled)
+          if not pre_centered_k and static_m is None:
+            k = k - jnp.mean(k, axis=2, keepdims=True)
+          k_bar_g = _compute_k_bar(k)
+          qs, kvs, out_c = dit.tp_attn_specs(mesh, q.shape, True)
+          kb_spec = _P_tk(kvs[1], None, None) if len(kvs) > 1 and kvs[1] is not None else _P_tk()
+          _kn_arg = None if static_m is not None else k_norm_max
+          _q_ub_arg = None if static_m is not None else q_norm_max
+
+          def _local_tk(q_, k_, v_, kb_, kn_=None):
+            _B, _H, _, _D = q_.shape
+            if _q_mask_tail:
+              _qv = jnp.where((jnp.arange(s_len) < _valid_q)[None, None, :, None], q_, 0)
+              qp = jnp.pad(_qv, ((0, 0), (0, 0), (0, _q_pad_len), (0, 0))) if _q_pad_len else _qv
+              q_bar = qp.reshape(_B, _H, _nq, _bq, _D).astype(jnp.float32).sum(axis=(0, 3)) / (_B * _q_den_j)
+            else:
+              qp = jnp.pad(q_, ((0, 0), (0, 0), (0, _q_pad_len), (0, 0))) if _q_pad_len else q_
+              q_bar = qp.reshape(_B, _H, _nq, _bq, _D).astype(jnp.float32).mean(axis=(0, 3))
+            if _per_head_tk:
+              sc = jnp.einsum("hqd,hkd->hqk", q_bar, kb_)
+              sc = jnp.where(_mand_j[None, :, :], jnp.float32(1e9), sc)
+              _, top_idx = jax.lax.top_k(sc, _k_keep)
+              tab = jnp.sort(top_idx, axis=-1).astype(jnp.int32)
+              cnt = jnp.full((_H, _nq), _k_keep, jnp.int32)
+            else:
+              sc = jnp.einsum("hqd,hkd->qk", q_bar, kb_)
+              sc = jnp.where(_mand_j, jnp.float32(1e9), sc)
+              _, top_idx = jax.lax.top_k(sc, _k_keep)
+              tab = jnp.sort(top_idx, axis=-1).astype(jnp.int32)[None, :, :]
+              cnt = jnp.full((1, _nq), _k_keep, jnp.int32)
+            return sparse_splash.attention(
+                q_, k_, v_, scale=None, block_q=args.block_q, block_kv=args.block_kv,
+                block_kv_compute=_bkvc_tk, use_fixed_m=True,
+                qk_fp8=_qk_fp8_tk, pv_fp8=_pv_fp8,
+                kv_table_dyn=(tab, cnt),
+                k_norm_max=kn_, q_norm_max=_q_ub_arg,
+                static_m=static_m, pre_scaled=pre_scaled)
+
+          with jax.default_matmul_precision("default"):
+            if _kn_arg is not None:
+              kn_spec = _P_tk(kvs[1]) if len(kvs) > 1 and kvs[1] is not None else _P_tk()
+              out = _sm_tk(
+                  _local_tk, mesh=mesh,
+                  in_specs=(qs, kvs, kvs, kb_spec, kn_spec),
+                  out_specs=qs, check_rep=False,
+              )(q, k, v, k_bar_g, _kn_arg)
+            else:
+              out = _sm_tk(
+                  lambda q_, k_, v_, kb_: _local_tk(q_, k_, v_, kb_, None),
+                  mesh=mesh,
+                  in_specs=(qs, kvs, kvs, kb_spec),
+                  out_specs=qs, check_rep=False,
+              )(q, k, v, k_bar_g)
+          return out if args.attn_keep_heads else jax.lax.with_sharding_constraint(out, out_c)
+        return _call
+
+      sdpa_sparse = _make_topk_caller(0, _qlen)
+      sdpa_sparse.accepts_hoisted_kv = True
+
+      def _for_slab_tk(s_i: int, e_i: int):
+        if s_i % _bq != 0 or e_i % _bq != 0:
+          return sdpa
+        return _make_topk_caller(s_i, e_i - s_i)
+
+      sdpa_sparse.for_slab = _for_slab_tk
+  elif args.sparse_window and sdpa is not None:
     from ...kernels import sparse_splash
     # Only generated video rows are windowed. The ref2va packing is
     # [text][reference frame rows][audio][generated video]; all rows before

@@ -10,9 +10,20 @@
 set -eu
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 export DT_QK_BARRIER=${DT_QK_BARRIER:-0}
-_n_vfio=$(ls /dev/vfio/[0-9]* 2>/dev/null | wc -l || echo 0)
-if [ "$_n_vfio" -ge 8 ]; then
+_is_small_hbm=0
+if [ -r /sys/bus/pci/devices ]; then
+  if grep -qE "0x006f|0x0063" /sys/bus/pci/devices/*/device 2>/dev/null; then
+    _is_small_hbm=1
+  fi
+else
+  case "${TPU_ACCELERATOR_TYPE:-}" in v6e*|v5e*) _is_small_hbm=1 ;; esac
+fi
+_vmem_flag=""
+_cli_vmem=()
+if [ "$_is_small_hbm" = "1" ]; then
   _def_sched=ramp; _def_pb=2
+  _vmem_flag=" --xla_tpu_scoped_vmem_limit_kib=65536"
+  _cli_vmem=(--scoped-vmem-kib 65536)
 else
   _def_sched=flat; _def_pb=0
 fi
@@ -21,6 +32,8 @@ export DT_JAX_QSLAB=${DT_JAX_QSLAB:-6}
 export DT_JAX_SLAB_CARRY=${DT_JAX_SLAB_CARRY:-1}
 export DT_JAX_QSLAB_SCHEDULE=${DT_JAX_QSLAB_SCHEDULE:-$_def_sched}
 export DT_JAX_QSLAB_PIPE_BARRIER=${DT_JAX_QSLAB_PIPE_BARRIER:-$_def_pb}
+export DT_JAX_REPL_X0=${DT_JAX_REPL_X0:-1}
+export DT_JAX_QSLAB_FP8=${DT_JAX_QSLAB_FP8:-1}
 export DT_SPLASH_VMEM_SCRATCH=${DT_SPLASH_VMEM_SCRATCH:-1}
 export DT_SPLASH_COST_ESTIMATE=${DT_SPLASH_COST_ESTIMATE:-1}
 export DT_SPLASH_PARALLEL_Q=${DT_SPLASH_PARALLEL_Q:-1}
@@ -49,11 +62,10 @@ export LIBTPU_INIT_ARGS=${LIBTPU_INIT_ARGS:-"--xla_tpu_dvfs_p_state=7 \
 --xla_tpu_enable_sparse_core_offload_queuing_in_lhs=true \
 --xla_tpu_scheduler_using_real_cost_model=true \
 --xla_tpu_use_aggressive_scheduling=true \
---xla_tpu_enable_scheduler_memory_pressure_tracking=true \
---xla_tpu_scoped_vmem_limit_kib=65536"}
+--xla_tpu_enable_scheduler_memory_pressure_tracking=true${_vmem_flag}"}
 exec "${PYTHON:-python}" -u -m diffusers_tpu.models.minimax_h3.torchax_pipeline \
   --num-frames 345 --steps 20 \
-  --fixed-m --warmup --scoped-vmem-kib 65536 --full-lane-rope --timestep-pad \
+  --fixed-m --warmup ${_cli_vmem[@]+"${_cli_vmem[@]}"} --full-lane-rope --timestep-pad \
   --pad-sequence-to 2048 --block-kv 4096 --vae-tile-overlap-px 32 \
   --jax-vae --text-encoder-on-tpu --text-encoder-tp \
   --cache-threshold 0.20 --sparse-window 16 --sparse-dense-steps 6 \
