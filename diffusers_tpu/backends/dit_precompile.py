@@ -61,6 +61,10 @@ def install(aot, text_model, transformer=None) -> bool:
     _say("  [precompile] off: segment-wise modulation bakes value-derived runs "
          "into the program")
     return False
+  if os.environ.get("DT_ADALN_MODE") == "where_blend":
+    _say("  [precompile] off: where_blend bakes value-derived runs "
+         "into the program")
+    return False
   def _release_go(*_a, **_k):
     go = _S.pop("go", None)
     if go is not None:
@@ -70,7 +74,16 @@ def install(aot, text_model, transformer=None) -> bool:
 
   def run(block, args, kwargs, group=False):
     if group:
-      key = (aot._shape_key(args, kwargs) + ("g",)
+      if isinstance(block, tuple):
+        _sm_sig = tuple(
+            getattr(getattr(b, "attn", None), "_dt_static_m", None)
+            for b in block
+        )
+        _gkey = (("g", len(block), _sm_sig) if any(x is not None for x in _sm_sig)
+                 else ("g", len(block)))
+      else:
+        _gkey = ("g",)
+      key = (aot._shape_key(args, kwargs) + _gkey
              + tuple(f() for f in aot.KEY_EXTRA))
       ev = _S["pending"].get(key)
       if ev is not None:

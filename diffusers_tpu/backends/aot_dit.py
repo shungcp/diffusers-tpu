@@ -80,12 +80,87 @@ def _flat_group(modules, hidden_states, *rest, **kwargs):
 
   Uses `type(m).forward` like `_flat_forward`, so hooks stay in Python.
   Saves a program launch per layer and keeps intermediates on chip.
+  When `DT_XBLK_OVERLAP=1` and `DT_POST_ATTN_PIPE=1` (and `DT_TT_FSDP!=1`),
+  chains the final slab's deferred collective(s) across consecutive blocks.
   """
-  for m in modules:
+  # Precomputed AdaLN `(G, 6, 3*N_t, D)` passed as `rest[0]`: slice per block.
+  _has_grp_mods = (
+      len(rest) >= 1
+      and isinstance(rest[0], torch.Tensor)
+      and rest[0].ndim == 4
+      and rest[0].shape[0] == len(modules)
+      and rest[0].shape[1] == 6
+  )
+  if (os.environ.get("DT_XBLK_OVERLAP") == "1"
+      and os.environ.get("DT_POST_ATTN_PIPE") == "1"
+      and os.environ.get("DT_TT_FSDP") != "1"
+      and len(modules) > 1
+      and modules[0].__dict__.get("_aot_fwd_xblk") is not None):
+    pending = None
+    n = len(modules)
+    for idx, m in enumerate(modules):
+      fwd_xblk = m.__dict__["_aot_fwd_xblk"]
+      _r = (rest[0][idx], *rest[1:]) if _has_grp_mods else rest
+      res = fwd_xblk(m, hidden_states, *_r, pending_xblk=pending,
+                     defer_tail=(idx < n - 1), **kwargs)
+      if isinstance(res, tuple):
+        pending = res
+      else:
+        hidden_states = res
+        pending = None
+    return hidden_states
+  _in_was_fsdp = (
+      isinstance(hidden_states, tuple)
+      and len(hidden_states) > 0
+      and all(isinstance(t, torch.Tensor) for t in hidden_states)
+  )
+  _orig_seq = hidden_states.shape[1] if isinstance(hidden_states, torch.Tensor) else None
+  _first_fwd = modules[0].__dict__.get("_aot_fwd") or type(modules[0]).forward
+  _xblk_h1 = (
+      _in_was_fsdp
+      and len(modules) > 1
+      and os.environ.get("DT_TT_FSDP") == "1"
+      and os.environ.get("DT_TT_XBLK_H1_PREFETCH", "0") == "1"
+      and getattr(_first_fwd, "_supports_xblk_h1", False)
+  )
+  _prefetched_h1 = None
+  for idx, m in enumerate(modules):
     fwd = m.__dict__.get("_aot_fwd") or type(m).forward
-    hidden_states = fwd(m, hidden_states, *rest, **kwargs)
-  if (isinstance(hidden_states, tuple) and len(hidden_states) == 2
-      and hidden_states[0] == "fsdp_slabs"):
+    _r = (rest[0][idx], *rest[1:]) if _has_grp_mods else rest
+    if _xblk_h1:
+      _next_m = modules[idx + 1] if idx + 1 < len(modules) else None
+      _next_t = (
+          rest[0][idx + 1] if (_next_m is not None and _has_grp_mods)
+          else (rest[0] if (_next_m is not None and len(rest) >= 1) else None)
+      )
+      res = fwd(
+          m, hidden_states, *_r,
+          _prefetched_h1=_prefetched_h1,
+          _next_blk=_next_m,
+          _next_temb=_next_t,
+          **kwargs,
+      )
+      if isinstance(res, tuple) and len(res) == 2 and res[0] == "fsdp_prefetch":
+        hidden_states, _prefetched_h1 = res[1]
+      else:
+        hidden_states = res
+        _prefetched_h1 = None
+    else:
+      hidden_states = fwd(m, hidden_states, *_r, **kwargs)
+  if (isinstance(hidden_states, tuple)
+      and len(hidden_states) > 0
+      and all(isinstance(t, torch.Tensor) for t in hidden_states)):
+    if not _in_was_fsdp:
+      from diffusers_tpu.backends.tp_h3 import init_parallel as _ip
+      from diffusers_tpu.backends.tt_common import all_gather_wait as _agw
+      _gname = getattr(_ip, "group_name", None)
+      _world = int(os.environ.get("WORLD_SIZE", "1"))
+      _full = [_agw(s.squeeze(0), _world, _gname).unsqueeze(0) for s in hidden_states]
+      hidden_states = torch.cat(_full, dim=1)
+      if _orig_seq is not None and hidden_states.shape[1] > _orig_seq:
+        hidden_states = hidden_states[:, :_orig_seq]
+  elif (isinstance(hidden_states, tuple) and len(hidden_states) == 2
+        and hidden_states[0] == "fsdp_slabs"):
     from diffusers_tpu.backends.tp_h3 import init_parallel as _ip
     from diffusers_tpu.backends.tt_common import all_gather_wait as _agw
     _slabs = hidden_states[1]
@@ -307,7 +382,19 @@ class AotBlocks:
     return compiled, art
 
   def _run(self, block, args, kwargs, group: bool = False):
-    key = (self._shape_key(args, kwargs) + (("g",) if group else ())
+    if group and isinstance(block, tuple):
+      _sm_sig = tuple(
+          getattr(getattr(b, "attn", None), "_dt_static_m", None)
+          for b in block
+      )
+      _gkey = (("g", len(block), _sm_sig) if any(x is not None for x in _sm_sig)
+               else ("g", len(block)))
+    elif group:
+      _gkey = ("g",)
+    else:
+      _sm_val = getattr(getattr(block, "attn", None), "_dt_static_m", None)
+      _gkey = (("sm", _sm_val),) if _sm_val is not None else ()
+    key = (self._shape_key(args, kwargs) + _gkey
            + tuple(f() for f in self.KEY_EXTRA))
     # Cache one program per shape: the time embedding is (1, 2688) on step 1
     # and (2, 2688) afterwards, so a single-slot cache would recompile twice

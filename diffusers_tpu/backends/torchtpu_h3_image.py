@@ -220,6 +220,9 @@ def main():
   )
   segmented_mod_tt.install(transformer, verbose=say)
   ours_splash_tt.install(verbose=say)
+  ours_splash_tt.prepare_dit_blocks(
+      transformer, aot_group=args.aot_group, fixed_m=True, verbose=say
+  )
   if args.fp8 or args.pretranspose:
     n_conv = 0
     for block in transformer.transformer_blocks:

@@ -231,7 +231,12 @@ def convert_block_linears(
     n += 1
   act = block.ff.net[0]
   proj = getattr(act, "proj", None)
-  if isinstance(proj, torch.nn.Linear):
+  # Under DT_TT_FSDP=1 (BF16), ff.net[0].proj is column-parallel and all-gathered
+  # along dim 0 into (2*ffn_tot, hidden); keeping standard (out, in) avoids a
+  # 308 MB/blk (15.4 GB/step) transpose inside einsum("blc,wcd->blwd").
+  if isinstance(proj, torch.nn.Linear) and not (
+      os.environ.get("DT_TT_FSDP") == "1" and not fp8
+  ):
     act.proj = TpuFastLinear(proj, fp8=fp8, fp8_op=fp8_op, fp8_mode=fp8_mode)
     n += 1
   if isinstance(block.ff.net[2], torch.nn.Linear):

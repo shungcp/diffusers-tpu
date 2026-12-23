@@ -13,6 +13,7 @@ denoise) vs 72 s with this kernel under torchax.
 from __future__ import annotations
 
 import functools
+import math
 import os
 
 import jax
@@ -41,17 +42,75 @@ PV_FP8 = os.environ.get("DT_OURS_PV_FP8") == "1"
 # Sparse op to use, or None for dense. Set by sparse_attn_tt before each DiT call.
 SPARSE_OP = None
 SPARSE_SLAB_OPS = None
+SPARSE_OP_SM100 = None
+SPARSE_SLAB_OPS_SM100 = None
 SPARSE_SEQ: int = 0
+QSLAB_V = 0  # set eagerly by text_bucket_tt (bulk video rows)
+TEXT_BUCKET_N: int = 0  # set by text_bucket_tt.install() when bucketing is active
+VAE_SAFE_STATIC_M: float | None = None  # set by torchtpu_h3 when VAE norms are affine=False
+
+# Populated by `install()` so cross-block Q-slab paths reuse the registered
+# SplashAttention ops and BHSD RoPE rotation matrix with zero in-graph imports.
+_TORCH = None
+_OP = None
+_OP_KV = None
+_OP_KV4 = None
+_OP_KV_LO = None
+_OP_KV4_LO = None
+_OP_KN = None
+_OP_KV_KN = None
+_OP_KV4_KN = None
+_OP_KV_LO_KN = None
+_OP_KV4_LO_KN = None
+_OP_PS = None
+_OP_PS_KN = None
+_OP_KV_PS = None
+_OP_KV4_PS = None
+_OP_KV_LO_PS = None
+_OP_KV4_LO_PS = None
+_OP_KV_PS_KN = None
+_OP_KV4_PS_KN = None
+_OP_KV_LO_PS_KN = None
+_OP_KV4_LO_PS_KN = None
+_OP_SM100 = None
+_OP_KV_SM100 = None
+_OP_KV4_SM100 = None
+_OP_KV_LO_SM100 = None
+_OP_KV4_LO_SM100 = None
+_OP_VAE = None
+_OP_VAE_SM12 = None
+_Q_PRESCALED: bool = False
+_FIXED_M: bool = True
+_ROT_TPU = None
+_BHSD_MODE: str = "full"
 
 
-def _op_for(bq: int, bkv: int, fixed_m: bool):
+def _lin(mod, x):
+  """Applies linear module supporting standard, `TpuFastLinear`, and pretransposed weights."""
+  fn = getattr(mod, "forward_local", None)
+  if fn is not None:
+    return fn(x)
+  if getattr(mod, "_dt_pretransposed", False):
+    y = _TORCH.matmul(x, mod.weight)
+    return y + mod.bias if mod.bias is not None else y
+  return _TORCH.nn.functional.linear(x, mod.weight, mod.bias)
+
+
+def _op_for(bq: int, bkv: int, fixed_m: bool, *, pre_scaled: bool = False,
+            static_m: float | None = None):
   """Register (and cache) one torch op per block-size configuration.
 
   `jax_op` infers the schema from `jax.Array` annotations, so the kernel is
   wrapped in a function with exactly (query, key, value); a functools.partial
   would leave csa.attention's kwarg-only `kv_len` and raise NotImplementedError.
   """
-  key = (bq, bkv, fixed_m, QK_FP8, PV_FP8)
+  vmem_scratch = os.environ.get("DT_SPLASH_VMEM_SCRATCH", "1") == "1"
+  cost_est = os.environ.get("DT_SPLASH_COST_ESTIMATE", "1") == "1"
+  par_q = os.environ.get("DT_SPLASH_PARALLEL_Q", "1") == "1"
+  in_vmem_t = os.environ.get("DT_SPLASH_IN_VMEM_T", "1") == "1"
+  fixed_only = os.environ.get("DT_SPLASH_FIXED_ONLY", "0").strip().lower()
+  key = (bq, bkv, fixed_m, QK_FP8, PV_FP8, vmem_scratch, cost_est,
+         par_q, in_vmem_t, fixed_only, pre_scaled, static_m)
   if key in _REGISTERED:
     return _REGISTERED[key]
   import torch
@@ -61,36 +120,72 @@ def _op_for(bq: int, bkv: int, fixed_m: bool):
     return csa.attention(
         query, key, value, scale=None, block_q=bq,
         block_kv=bkv, block_kv_compute=bkv,
-        use_fixed_m=fixed_m, qk_fp8=QK_FP8, pv_fp8=PV_FP8)
+        use_fixed_m=fixed_m, qk_fp8=QK_FP8, pv_fp8=PV_FP8,
+        use_vmem_scratch=vmem_scratch, use_cost_estimate=cost_est,
+        pre_scaled=pre_scaled, static_m=static_m,
+        fixed_m_only=fixed_only, transpose_out=in_vmem_t)
 
+  def fn_kn(query: jax.Array, key: jax.Array, value: jax.Array,
+            k_norm_max: jax.Array) -> jax.Array:
+    return csa.attention(
+        query, key, value, scale=None, block_q=bq,
+        block_kv=bkv, block_kv_compute=bkv,
+        use_fixed_m=fixed_m, qk_fp8=QK_FP8, pv_fp8=PV_FP8,
+        use_vmem_scratch=vmem_scratch, use_cost_estimate=cost_est,
+        pre_scaled=pre_scaled, k_norm_max=k_norm_max,
+        fixed_m_only=fixed_only, transpose_out=in_vmem_t)
+
+  sm_tag = f"_sm{int(round(static_m))}" if static_m is not None else ""
   name = (f"pallas::h3_splash_q{bq}_kv{bkv}"
           + ("_fm" if fixed_m else "")
           + ("_fp8" if QK_FP8 else "")
-          + ("_pv8" if PV_FP8 else ""))
+          + ("_pv8" if PV_FP8 else "")
+          + ("_vscr" if vmem_scratch else "")
+          + ("_cest" if cost_est else "")
+          + ("_pq" if (vmem_scratch and par_q) else "")
+          + ("_vt" if in_vmem_t else "")
+          + ("_ps" if pre_scaled else "")
+          + sm_tag
+          + (f"_fo_{fixed_only}" if (fixed_m and static_m is None and fixed_only != "0") else ""))
   op = torch.tpu.pallas.jax_op(name, fn)
-  # Variant with a runtime key length (`text_bucket_tt`): keys at or past
-  # `kv_len[0]` are masked inside the kernel, so one compiled program serves
-  # every true length up to the padded shape.
-  # The runtime-length kernel with a 4096 kv block and fixed-m is
-  # pathologically slow on long sequences (768p ref2va, 118k rows: 363 ms
-  # against 89.6 without kv_len); a 2048 kv block is 94.3 ms (single-chip
-  # sweep, 11-21). `DT_OURS_KV_BKV` overrides.
-  # c860/c861 (single chip, bq 2048, fixed-m): the 4096 block is as fast as
-  # the unmasked kernel while the last kv block is short (S % 4096 in
-  # 1..2560: 63.4 vs 63.2 ms at 98k rows; t2va 768p 69.7 vs 69.3) and 4x
-  # slow once it is nearly full or exactly full (S % 4096 = 0 or >= 2872);
-  # 2048 is always 4-5% slower than unmasked. Both variants are registered
-  # and `kv_bkv(S)` picks per shape (static at trace). `DT_OURS_KV_BKV` pins one.
-  def mk_kv(bkv_kv):
+  op_kn = None if static_m is not None else torch.tpu.pallas.jax_op(name + "_kn", fn_kn)
+
+  def mk_kv(bkv_kv, last_only: bool = False):
     def fn_kv(query: jax.Array, key: jax.Array, value: jax.Array,
               kv_len: jax.Array) -> jax.Array:
       return csa.attention(
           query, key, value, scale=None, block_q=bq,
           block_kv=bkv_kv, block_kv_compute=bkv_kv,
-          use_fixed_m=fixed_m, qk_fp8=QK_FP8, pv_fp8=PV_FP8, kv_len=kv_len[0])
-    return torch.tpu.pallas.jax_op(name + f"_kvlen{bkv_kv}", fn_kv)
-  op_kv = mk_kv(2048)
-  op_kv4 = mk_kv(4096)
+          use_fixed_m=fixed_m, qk_fp8=QK_FP8, pv_fp8=PV_FP8, kv_len=kv_len[0],
+          kv_mask_last_only=last_only,
+          use_vmem_scratch=vmem_scratch, use_cost_estimate=cost_est,
+          pre_scaled=pre_scaled, static_m=static_m,
+          transpose_out=in_vmem_t)
+    suffix = f"_kvlen{bkv_kv}" + ("_lo" if last_only else "")
+    return torch.tpu.pallas.jax_op(name + suffix, fn_kv)
+
+  def mk_kv_kn(bkv_kv, last_only: bool = False):
+    def fn_kv_kn(query: jax.Array, key: jax.Array, value: jax.Array,
+                 kv_len: jax.Array, k_norm_max: jax.Array) -> jax.Array:
+      return csa.attention(
+          query, key, value, scale=None, block_q=bq,
+          block_kv=bkv_kv, block_kv_compute=bkv_kv,
+          use_fixed_m=fixed_m, qk_fp8=QK_FP8, pv_fp8=PV_FP8, kv_len=kv_len[0],
+          kv_mask_last_only=last_only,
+          use_vmem_scratch=vmem_scratch, use_cost_estimate=cost_est,
+          pre_scaled=pre_scaled, k_norm_max=k_norm_max,
+          transpose_out=in_vmem_t)
+    suffix = f"_kvlen{bkv_kv}" + ("_lo" if last_only else "") + "_kn"
+    return torch.tpu.pallas.jax_op(name + suffix, fn_kv_kn)
+
+  op_kv = mk_kv(2048, False)
+  op_kv4 = mk_kv(4096, False)
+  op_kv_lo = mk_kv(2048, True)
+  op_kv4_lo = mk_kv(4096, True)
+  op_kv_kn = None if static_m is not None else mk_kv_kn(2048, False)
+  op_kv4_kn = None if static_m is not None else mk_kv_kn(4096, False)
+  op_kv_lo_kn = None if static_m is not None else mk_kv_kn(2048, True)
+  op_kv4_lo_kn = None if static_m is not None else mk_kv_kn(4096, True)
   # jax_op's default fake kernel runs a full, uncached jax.export of the
   # kernel every time Dynamo traces a call, only to read the output shape.
   # The output has the query's shape and dtype. Bitwise identical output;
@@ -99,49 +194,365 @@ def _op_for(bq: int, bkv: int, fixed_m: bool):
   def _fake(query, key, value):
     return torch.empty_like(query, memory_format=torch.contiguous_format)
 
-  for o in (op_kv, op_kv4):
+  if op_kn is not None:
+    op_kn.register_fake(lambda query, key, value, k_norm_max:
+                        torch.empty_like(query, memory_format=torch.contiguous_format))
+  for o in (op_kv, op_kv4, op_kv_lo, op_kv4_lo):
     o.register_fake(lambda query, key, value, kv_len:
                     torch.empty_like(query, memory_format=torch.contiguous_format))
+  for o in (op_kv_kn, op_kv4_kn, op_kv_lo_kn, op_kv4_lo_kn):
+    if o is not None:
+      o.register_fake(lambda query, key, value, kv_len, k_norm_max:
+                      torch.empty_like(query, memory_format=torch.contiguous_format))
   _REGISTERED[key] = op
+  _REGISTERED[key + ("kn",)] = op_kn
   _REGISTERED[key + ("kv",)] = op_kv
   _REGISTERED[key + ("kv4",)] = op_kv4
+  _REGISTERED[key + ("kv_lo",)] = op_kv_lo
+  _REGISTERED[key + ("kv4_lo",)] = op_kv4_lo
+  _REGISTERED[key + ("kv_kn",)] = op_kv_kn
+  _REGISTERED[key + ("kv4_kn",)] = op_kv4_kn
+  _REGISTERED[key + ("kv_lo_kn",)] = op_kv_lo_kn
+  _REGISTERED[key + ("kv4_lo_kn",)] = op_kv4_lo_kn
   return op
 
 
-QSLAB_V = 0  # set eagerly by text_bucket_tt (bulk video rows)
+def _vae_op_for(static_m: float | None = None):
+  """Register dedicated 1024x1024 Pallas SplashAttention op for VAE decoder."""
+  bq = int(os.environ.get("DT_VAE_BLOCK_Q", "1024"))
+  bkv = int(os.environ.get("DT_VAE_BLOCK_KV", "1024"))
+  key = ("vae", bq, bkv, static_m)
+  if key in _REGISTERED:
+    return _REGISTERED[key]
+  import torch
+  from diffusers_tpu.kernels import splash as csa
+
+  def fn_vae(query: jax.Array, key: jax.Array, value: jax.Array) -> jax.Array:
+    return csa.attention(
+        query, key, value, scale=None, block_q=bq,
+        block_kv=bkv, block_kv_compute=bkv,
+        use_fixed_m=True, qk_fp8=False, pv_fp8=False,
+        use_vmem_scratch=True, use_cost_estimate=True,
+        static_m=static_m, transpose_out=False)
+
+  tag = f"_sm{int(round(static_m))}" if static_m is not None else ""
+  op = torch.tpu.pallas.jax_op(f"pallas::h3_vae_splash_q{bq}_kv{bkv}{tag}", fn_vae)
+  op.register_fake(lambda query, key, value:
+                   torch.empty_like(query, memory_format=torch.contiguous_format))
+  _REGISTERED[key] = op
+  return op
 
 
-def _qslab_cuts(S: int):
-  """Row cuts matching text_bucket_tt's K-slab pipeline, or None."""
-  if os.environ.get("DT_QSLAB_ATTN") != "1":
+def prepare_dit_blocks(transformer, *, aot_group: int = 1, fixed_m: bool = True,
+                       verbose=print):
+  """Analyze RMSNorm weights for proven static_m and fold 1/sqrt(D)*log2(e) into norm_q.
+
+  Must run after weights are loaded and before `AotBlocks.install()` / offload
+  staging. Assigns `static_m=100.0` uniformly per AOT group so `AotBlocks`
+  compiles at most two graphs (all-safe groups vs hybrid groups).
+  """
+  import math
+  import torch
+
+  blocks = getattr(transformer, "transformer_blocks", None)
+  if not blocks:
+    return
+  want_static_m = (
+      fixed_m and not PV_FP8
+      and os.environ.get("DT_TT_STATIC_M", "1") == "1"
+  )
+  want_fold_q = os.environ.get("DT_TT_FOLD_Q_SCALE", "1") == "1"
+  LOG2_E = 1.4426950408889634
+  infl = 1.163 if QK_FP8 else 1.03
+
+  safe_flags = []
+  for b in blocks:
+    attn = getattr(b, "attn", None)
+    nq = getattr(attn, "norm_q", None)
+    nk = getattr(attn, "norm_k", None)
+    wq = getattr(nq, "weight", None)
+    wk = getattr(nk, "weight", None)
+    if (want_static_m and wq is not None and wk is not None
+        and wq.ndim == 1 and wq.numel() == 128 and wk.numel() == 128
+        and not getattr(attn, "_dt_q_prescaled", False)):
+      with torch.no_grad():
+        aq = wq.detach().float().abs().cpu()
+        ak = wk.detach().float().abs().cpu()
+        half = 48
+        q_rot = torch.maximum(aq[:half], aq[half:2 * half])
+        k_rot = torch.maximum(ak[:half], ak[half:2 * half])
+        m_blk = float(torch.maximum(
+            (q_rot * k_rot).max(), (aq[2 * half:] * ak[2 * half:]).max()
+        ).item())
+        b_safe = infl * math.sqrt(128.0) * LOG2_E * m_blk
+        safe_flags.append(b_safe <= 100.0)
+    else:
+      safe_flags.append(False)
+
+  per_blk_sm = os.environ.get("DT_TT_PER_BLOCK_STATIC_M", "0") == "1"
+  g = 1 if per_blk_sm else max(1, int(aot_group))
+  n_static = 0
+  for start in range(0, len(blocks), g):
+    end = min(len(blocks), start + g)
+    grp_safe = all(safe_flags[start:end])
+    for i in range(start, end):
+      blocks[i].attn._dt_static_m = 100.0 if grp_safe else None
+      if grp_safe:
+        n_static += 1
+
+  n_folded = 0
+  if want_fold_q:
+    q_factor = LOG2_E / math.sqrt(128.0)
+    with torch.no_grad():
+      for b in blocks:
+        attn = getattr(b, "attn", None)
+        nq = getattr(attn, "norm_q", None)
+        wq = getattr(nq, "weight", None)
+        if (wq is not None and wq.ndim == 1 and wq.numel() == 128
+            and not getattr(attn, "_dt_q_prescaled", False)):
+          wq.mul_(q_factor)
+          attn._dt_q_prescaled = True
+          n_folded += 1
+  global _Q_PRESCALED
+  _Q_PRESCALED = (n_folded == len(blocks) and n_folded > 0)
+  verbose(f"  [ours] DiT prep: {n_static}/{len(blocks)} blocks proven static_m=100.0 "
+          f"(group={g}), {n_folded}/{len(blocks)} norm_q pre-scaled", flush=True)
+
+
+def _weighted_qslab_cuts(S: int, v_len: int, k: int, weights: tuple[float, ...], al: int):
+  """`al`-aligned weighted Q-slab cuts keeping slabs `0..k-2` inside `v_len`."""
+  if S < k * al or v_len < k * al or len(weights) < k:
+    return None
+  w_sum = float(sum(weights[:k]))
+  if w_sum <= 0.0:
+    return None
+  pts = [0]
+  acc = 0
+  for i in range(k - 1):
+    rem_leading = (k - 1) - i
+    max_bulk = v_len - acc - (rem_leading - 1) * al
+    max_seq = S - acc - al
+    max_here = (min(max_bulk, max_seq) // al) * al
+    if max_here < al:
+      return None
+    raw = int(round((S * float(weights[i]) / w_sum) / al)) * al
+    sz = max(al, min(raw, max_here))
+    acc += sz
+    pts.append(acc)
+  pts.append(S)
+  return pts
+
+
+def qslab_cuts(S: int, *, require_qslab_env: bool = True):
+  """Row cuts matching `text_bucket_tt`'s K-slab pipeline, or None.
+
+  Supports `DT_QSLAB_SCHEDULE=flat` (default) as well as `ramp` (weights
+  `2..k+1`), `front`, and `taper`. When `QSLAB_V == 0` (e.g. ref2va), falls
+  back to `v_len = S` so Q-slab overlap works on both T2VA and REF2VA.
+  """
+  if require_qslab_env and os.environ.get("DT_QSLAB_ATTN") != "1":
     return None
   k = int(os.environ.get("DT_POST_ATTN_SLABS", "2"))
   if k <= 2:
     return None
-  V = QSLAB_V
-  if V <= 0:
-    return None
+  v_len = QSLAB_V if QSLAB_V > 0 else S
   al = int(os.environ.get("DT_POST_ATTN_ALIGN", "4096"))
-  step = max(al, ((V // k) // al) * al)
+  if S < k * al or v_len < k * al:
+    return None
+  sched = os.environ.get("DT_QSLAB_SCHEDULE", "flat").strip().lower()
+  if sched == "ramp":
+    pts = _weighted_qslab_cuts(S, v_len, k, tuple(float(2 + i) for i in range(k)), al)
+    if pts is not None:
+      return pts
+  elif sched == "front":
+    pts = _weighted_qslab_cuts(
+        S, v_len, k, tuple(float(i + 1 if i < k - 1 else k + 2) for i in range(k)), al)
+    if pts is not None:
+      return pts
+  elif sched == "taper":
+    pts = _weighted_qslab_cuts(
+        S, v_len, k,
+        tuple(float(3 + min(i, k - 1 - i) if i < k - 1 else 2) for i in range(k)), al)
+    if pts is not None:
+      return pts
+  elif sched == "tail8k":
+    tail_target = max(al, int(os.environ.get("DT_QSLAB_TAIL", "8192")))
+    tail_sz = max(al, ((tail_target + al - 1) // al) * al)
+    prefix = S - tail_sz
+    if prefix >= (k - 1) * al and prefix <= v_len:
+      base = ((prefix // (k - 1)) // al) * al
+      rem = (prefix - base * (k - 1)) // al
+      pts = [0]
+      acc = 0
+      for i in range(k - 1):
+        acc += base + (al if i < rem else 0)
+        pts.append(acc)
+      pts.append(S)
+      return pts
+  elif sched == "arch":
+    arch_w = (14.0, 18.0, 20.0, 22.0, 20.0, 8.0) if k == 6 else tuple(
+        float(2 + min(i, k - 2 - i) if i < k - 1 else 1) for i in range(k))
+    pts = _weighted_qslab_cuts(S, v_len, k, arch_w, al)
+    if pts is not None:
+      return pts
+  step = max(al, ((v_len // k) // al) * al)
+  if (k - 1) * step >= S:
+    return None
   return [i * step for i in range(k)] + [S]
+
+
+_qslab_cuts = qslab_cuts
+
+
+def apply_bhsd_rope(x, cos, sin):
+  """Applies MiniMax-H3 RoPE to one `(B, H, S, D)` tensor."""
+  rotary_dim = cos.shape[-1]
+  if _BHSD_MODE == "full" and _ROT_TPU is not None and x.shape[-1] == 128:
+    if rotary_dim == 128:
+      cs = cos if cos.ndim == 4 else cos[None, None, :, :]
+      sn = sin if sin.ndim == 4 else sin[None, None, :, :]
+      return x * cs.to(x.dtype) + (x @ _ROT_TPU) * sn.to(x.dtype)
+    if rotary_dim == 96:
+      cos128 = _TORCH.nn.functional.pad(cos.to(x.dtype), (0, 32), value=1.0)[None, None, :, :]
+      sin128 = _TORCH.nn.functional.pad(sin.to(x.dtype), (0, 32), value=0.0)[None, None, :, :]
+      return x * cos128 + (x @ _ROT_TPU) * sin128
+  cos_b = cos.to(x.dtype)[None, None, :, :]
+  sin_b = sin.to(x.dtype)[None, None, :, :]
+  xr, xp = x[..., :rotary_dim], x[..., rotary_dim:]
+  x1, x2 = xr.chunk(2, dim=-1)
+  return _TORCH.cat((xr * cos_b + _TORCH.cat((-x2, x1), dim=-1) * sin_b, xp), dim=-1)
+
+
+def run_q_slabs(q_slabs, key, value, attn_mask, bounds, *,
+                static_m: float | None = None, pre_scaled: bool = False):
+  """Runs registered SplashAttention (dense or per-slab sparse) over pre-split Q slabs."""
+  kvmask = (attn_mask is not None and attn_mask.numel() == 1
+            and not attn_mask.dtype.is_floating_point)
+  S_tot = key.shape[-2]
+  use_sm = static_m is not None and _FIXED_M and pre_scaled and _OP_SM100 is not None
+  sp_slabs = (SPARSE_SLAB_OPS_SM100 if (use_sm and SPARSE_SLAB_OPS_SM100 is not None)
+              else SPARSE_SLAB_OPS)
+  use_sparse = (sp_slabs is not None and S_tot == SPARSE_SEQ
+                and len(sp_slabs) == len(q_slabs))
+  if kvmask:
+    kv = attn_mask.reshape(1).to(_TORCH.int32)
+    pos = _TORCH.arange(S_tot, device=key.device)
+    keep = (pos < kv)[None, None, :, None]
+    zero = _TORCH.zeros((), dtype=key.dtype, device=key.device)
+    key = _TORCH.where(keep, key, zero)
+    if _FIXED_M and not use_sm:
+      mean = (key.float().sum(dim=-2, keepdim=True) / kv.float()).to(key.dtype)
+      key = _TORCH.where(keep, key - mean, zero)
+    value = _TORCH.where(keep, value, zero)
+    okv = _select_kv_op(S_tot, use_sm=use_sm, pre_scaled=pre_scaled)
+    ops = tuple(s if s is not None else okv for s in sp_slabs) if use_sparse else None
+    k_norm = (key.float().square().sum(dim=-1).sqrt().amax(dim=(0, 2))
+              if (_FIXED_M and not use_sm
+                  and os.environ.get("DT_SPLASH_HOIST_KNORM", "1") == "1")
+              else None)
+    return [
+        _call_slab_op(
+            ops[i] if ops is not None else okv,
+            _TORCH.where(keep[:, :, lo:hi, :], q_s, zero), key, value, kv, k_norm)
+        .transpose(1, 2).flatten(2, 3).type_as(q_s)
+        for i, (q_s, (lo, hi)) in enumerate(zip(q_slabs, bounds))
+    ]
+  if _FIXED_M and not use_sm:
+    key = key - key.mean(dim=-2, keepdim=True)
+  base_op = (_OP_SM100 if use_sm else (_OP_PS if (pre_scaled and _OP_PS is not None) else _OP))
+  ops = tuple(s if s is not None else base_op for s in sp_slabs) if use_sparse else None
+  k_norm = (key.float().square().sum(dim=-1).sqrt().amax(dim=(0, 2))
+            if (_FIXED_M and not use_sm
+                and os.environ.get("DT_SPLASH_HOIST_KNORM", "1") == "1")
+            else None)
+  outs = []
+  for i, q_s in enumerate(q_slabs):
+    fn = ops[i] if ops is not None else base_op
+    o = _call_slab_op(fn, q_s, key, value, None, k_norm)
+    outs.append(o.transpose(1, 2).flatten(2, 3).type_as(q_s))
+  return outs
+
+
+def _call_slab_op(fn, qi, key, value, kv, k_norm):
+  if k_norm is not None:
+    if kv is not None:
+      if fn is _OP_KV4_LO_PS and _OP_KV4_LO_PS_KN is not None:
+        return _OP_KV4_LO_PS_KN(qi, key, value, kv, k_norm)
+      if fn is _OP_KV_LO_PS and _OP_KV_LO_PS_KN is not None:
+        return _OP_KV_LO_PS_KN(qi, key, value, kv, k_norm)
+      if fn is _OP_KV4_PS and _OP_KV4_PS_KN is not None:
+        return _OP_KV4_PS_KN(qi, key, value, kv, k_norm)
+      if fn is _OP_KV_PS and _OP_KV_PS_KN is not None:
+        return _OP_KV_PS_KN(qi, key, value, kv, k_norm)
+      if fn is _OP_KV4_LO and _OP_KV4_LO_KN is not None:
+        return _OP_KV4_LO_KN(qi, key, value, kv, k_norm)
+      if fn is _OP_KV_LO and _OP_KV_LO_KN is not None:
+        return _OP_KV_LO_KN(qi, key, value, kv, k_norm)
+      if fn is _OP_KV4 and _OP_KV4_KN is not None:
+        return _OP_KV4_KN(qi, key, value, kv, k_norm)
+      if fn is _OP_KV and _OP_KV_KN is not None:
+        return _OP_KV_KN(qi, key, value, kv, k_norm)
+    else:
+      if fn is _OP_PS and _OP_PS_KN is not None:
+        return _OP_PS_KN(qi, key, value, k_norm)
+      if fn is _OP and _OP_KN is not None:
+        return _OP_KN(qi, key, value, k_norm)
+  return fn(qi, key, value, kv) if kv is not None else fn(qi, key, value)
 
 
 def run_qslab_item(pkg, idx: int):
   """Execute one Q-slab attention call from a lazy package, returning `(B, L_i, H*D)`."""
-  _, q_src, key, value, kv, op_fn, cuts, q_dtype = pkg
+  if len(pkg) == 9:
+    _, q_src, key, value, kv, op_fn, cuts, q_dtype, k_norm = pkg
+  else:
+    _, q_src, key, value, kv, op_fn, cuts, q_dtype = pkg
+    k_norm = None
   qi = q_src[idx] if isinstance(q_src, list) else q_src[:, :, cuts[idx]:cuts[idx + 1]]
   fn = op_fn[idx] if isinstance(op_fn, (list, tuple)) else op_fn
-  o = fn(qi, key, value, kv) if kv is not None else fn(qi, key, value)
+  o = _call_slab_op(fn, qi, key, value, kv, k_norm)
   return o.transpose(1, 2).flatten(2, 3).to(q_dtype)
 
 
 def run_qslab_item_bhsd(pkg, idx: int):
   """Execute one Q-slab attention call returning `(B, H_loc, L_i, D)` in `q_dtype`."""
-  _, q_src, key, value, kv, op_fn, cuts, q_dtype = pkg
+  if len(pkg) == 9:
+    _, q_src, key, value, kv, op_fn, cuts, q_dtype, k_norm = pkg
+  else:
+    _, q_src, key, value, kv, op_fn, cuts, q_dtype = pkg
+    k_norm = None
   qi = q_src[idx] if isinstance(q_src, list) else q_src[:, :, cuts[idx]:cuts[idx + 1]]
   fn = op_fn[idx] if isinstance(op_fn, (list, tuple)) else op_fn
-  o = fn(qi, key, value, kv) if kv is not None else fn(qi, key, value)
+  o = _call_slab_op(fn, qi, key, value, kv, k_norm)
   return o.to(q_dtype)
+
+
+def _use_kv_last_only(seq: int, bkv: int) -> bool:
+  """True when runtime KV padding is guaranteed to sit solely inside the final KV block."""
+  if os.environ.get("DT_SPLASH_KV_MASK_LAST_ONLY", "1") != "1":
+    return False
+  n = TEXT_BUCKET_N
+  if n <= 0 or seq <= 0 or bkv <= 0:
+    return False
+  r = seq % bkv
+  last_block_len = r if r else bkv
+  return last_block_len >= n
+
+
+def _select_kv_op(seq: int, *, use_sm: bool, pre_scaled: bool):
+  """Selects the runtime-KV op (2048 vs 4096, last-block-only vs general)."""
+  bkv = kv_bkv(seq)
+  lo = _use_kv_last_only(seq, bkv)
+  if use_sm:
+    if bkv == 4096:
+      return _OP_KV4_LO_SM100 if (lo and _OP_KV4_LO_SM100 is not None) else _OP_KV4_SM100
+    return _OP_KV_LO_SM100 if (lo and _OP_KV_LO_SM100 is not None) else _OP_KV_SM100
+  if pre_scaled and _OP_KV_PS is not None:
+    if bkv == 4096:
+      return _OP_KV4_LO_PS if (lo and _OP_KV4_LO_PS is not None) else _OP_KV4_PS
+    return _OP_KV_LO_PS if (lo and _OP_KV_LO_PS is not None) else _OP_KV_PS
+  if bkv == 4096:
+    return _OP_KV4_LO if (lo and _OP_KV4_LO is not None) else _OP_KV4
+  return _OP_KV_LO if (lo and _OP_KV_LO is not None) else _OP_KV
 
 
 def kv_bkv(seq: int) -> int:
@@ -164,13 +575,73 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
   from diffusers.models import attention_dispatch
 
   try:
+    vmem_scratch = os.environ.get("DT_SPLASH_VMEM_SCRATCH", "1") == "1"
+    cost_est = os.environ.get("DT_SPLASH_COST_ESTIMATE", "1") == "1"
+    par_q = os.environ.get("DT_SPLASH_PARALLEL_Q", "1") == "1"
+    in_vmem_t = os.environ.get("DT_SPLASH_IN_VMEM_T", "1") == "1"
+    fixed_only = os.environ.get("DT_SPLASH_FIXED_ONLY", "0").strip().lower()
     op = _op_for(BQ, BKV, fixed_m)   # the only config used; register before compiling
-    op_kv = _REGISTERED[(BQ, BKV, fixed_m, QK_FP8, PV_FP8, "kv")]
-    op_kv4 = _REGISTERED[(BQ, BKV, fixed_m, QK_FP8, PV_FP8, "kv4")]
+    base_key = (BQ, BKV, fixed_m, QK_FP8, PV_FP8, vmem_scratch, cost_est,
+                par_q, in_vmem_t, fixed_only, False, None)
+    op_kn = _REGISTERED[base_key + ("kn",)]
+    op_kv = _REGISTERED[base_key + ("kv",)]
+    op_kv4 = _REGISTERED[base_key + ("kv4",)]
+    op_kv_lo = _REGISTERED[base_key + ("kv_lo",)]
+    op_kv4_lo = _REGISTERED[base_key + ("kv4_lo",)]
+    op_kv_kn = _REGISTERED[base_key + ("kv_kn",)]
+    op_kv4_kn = _REGISTERED[base_key + ("kv4_kn",)]
+    op_kv_lo_kn = _REGISTERED[base_key + ("kv_lo_kn",)]
+    op_kv4_lo_kn = _REGISTERED[base_key + ("kv4_lo_kn",)]
+    op_ps = _op_for(BQ, BKV, fixed_m, pre_scaled=True)
+    ps_key = (BQ, BKV, fixed_m, QK_FP8, PV_FP8, vmem_scratch, cost_est,
+              par_q, in_vmem_t, fixed_only, True, None)
+    op_ps_kn = _REGISTERED[ps_key + ("kn",)]
+    op_kv_ps = _REGISTERED[ps_key + ("kv",)]
+    op_kv4_ps = _REGISTERED[ps_key + ("kv4",)]
+    op_kv_lo_ps = _REGISTERED[ps_key + ("kv_lo",)]
+    op_kv4_lo_ps = _REGISTERED[ps_key + ("kv4_lo",)]
+    op_kv_ps_kn = _REGISTERED[ps_key + ("kv_kn",)]
+    op_kv4_ps_kn = _REGISTERED[ps_key + ("kv4_kn",)]
+    op_kv_lo_ps_kn = _REGISTERED[ps_key + ("kv_lo_kn",)]
+    op_kv4_lo_ps_kn = _REGISTERED[ps_key + ("kv4_lo_kn",)]
+    op_sm100 = op_kv_sm100 = op_kv4_sm100 = op_kv_lo_sm100 = op_kv4_lo_sm100 = None
+    if fixed_m and not PV_FP8:
+      op_sm100 = _op_for(BQ, BKV, True, pre_scaled=True, static_m=100.0)
+      sm_key = (BQ, BKV, True, QK_FP8, PV_FP8, vmem_scratch, cost_est,
+                par_q, in_vmem_t, fixed_only, True, 100.0)
+      op_kv_sm100 = _REGISTERED[sm_key + ("kv",)]
+      op_kv4_sm100 = _REGISTERED[sm_key + ("kv4",)]
+      op_kv_lo_sm100 = _REGISTERED[sm_key + ("kv_lo",)]
+      op_kv4_lo_sm100 = _REGISTERED[sm_key + ("kv4_lo",)]
+    op_vae = op_vae_sm12 = None
+    if os.environ.get("DT_OURS_VAE_SPLASH", "1") == "1":
+      op_vae = _vae_op_for(static_m=None)
+      op_vae_sm12 = _vae_op_for(static_m=12.0)
   except Exception as exc:  # noqa: BLE001
     verbose(f"  [ours] registration failed: {type(exc).__name__}: "
             f"{' '.join(str(exc).split())[:160]}", flush=True)
     return False
+
+  global _TORCH, _OP, _OP_KV, _OP_KV4, _OP_KV_LO, _OP_KV4_LO
+  global _OP_KN, _OP_KV_KN, _OP_KV4_KN, _OP_KV_LO_KN, _OP_KV4_LO_KN
+  global _OP_PS, _OP_PS_KN, _OP_KV_PS, _OP_KV4_PS, _OP_KV_LO_PS, _OP_KV4_LO_PS
+  global _OP_KV_PS_KN, _OP_KV4_PS_KN, _OP_KV_LO_PS_KN, _OP_KV4_LO_PS_KN
+  global _OP_SM100, _OP_KV_SM100, _OP_KV4_SM100, _OP_KV_LO_SM100, _OP_KV4_LO_SM100
+  global _OP_VAE, _OP_VAE_SM12
+  global _FIXED_M, _ROT_TPU, _BHSD_MODE
+  _TORCH = torch
+  _OP, _OP_KV, _OP_KV4, _OP_KV_LO, _OP_KV4_LO = op, op_kv, op_kv4, op_kv_lo, op_kv4_lo
+  _OP_KN, _OP_KV_KN, _OP_KV4_KN, _OP_KV_LO_KN, _OP_KV4_LO_KN = (
+      op_kn, op_kv_kn, op_kv4_kn, op_kv_lo_kn, op_kv4_lo_kn)
+  _OP_PS, _OP_PS_KN = op_ps, op_ps_kn
+  _OP_KV_PS, _OP_KV4_PS, _OP_KV_LO_PS, _OP_KV4_LO_PS = (
+      op_kv_ps, op_kv4_ps, op_kv_lo_ps, op_kv4_lo_ps)
+  _OP_KV_PS_KN, _OP_KV4_PS_KN, _OP_KV_LO_PS_KN, _OP_KV4_LO_PS_KN = (
+      op_kv_ps_kn, op_kv4_ps_kn, op_kv_lo_ps_kn, op_kv4_lo_ps_kn)
+  _OP_SM100, _OP_KV_SM100, _OP_KV4_SM100, _OP_KV_LO_SM100, _OP_KV4_LO_SM100 = (
+      op_sm100, op_kv_sm100, op_kv4_sm100, op_kv_lo_sm100, op_kv4_lo_sm100)
+  _OP_VAE, _OP_VAE_SM12 = op_vae, op_vae_sm12
+  _FIXED_M = fixed_m
 
   original = attention_dispatch.dispatch_attention_fn
   state = {"n": 0, "fallback": 0}
@@ -183,6 +654,10 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
     # fullgraph and dict mutation becomes a side-effect replay.
     # `is_compiling()` constant-folds to True so these branches vanish.
     already_bhsd = kwargs.pop("_already_bhsd", False)
+    _pre_scaled = kwargs.pop("_pre_scaled", False)
+    _static_m = kwargs.pop("_static_m", None)
+    use_sm = (_static_m is not None and fixed_m and _pre_scaled
+              and op_sm100 is not None)
     seq_ax = -2 if already_bhsd else -3
     tracing = torch.compiler.is_compiling()
     # A one-element integer `attn_mask` is a runtime key length
@@ -198,24 +673,31 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
       # the real rows only, padded queries zeroed so their content cannot
       # change a head's fixed-m choice (the JAX fix, ebfe29a).
       key = torch.where(keep, key, torch.zeros((), dtype=key.dtype, device=key.device))
-      if fixed_m:
+      if fixed_m and not use_sm:
         mean = (key.float().sum(dim=-2, keepdim=True) / kv.float()).to(key.dtype)
         key = torch.where(keep, key - mean, torch.zeros((), dtype=key.dtype, device=key.device))
       query = torch.where(keep, query, torch.zeros((), dtype=query.dtype, device=query.device))
       value = torch.where(keep, value, torch.zeros((), dtype=value.dtype, device=value.device))
-      okv = op_kv4 if kv_bkv(key.shape[-2]) == 4096 else op_kv
+      okv = _select_kv_op(key.shape[-2], use_sm=use_sm, pre_scaled=_pre_scaled)
       _cuts = _qslab_cuts(query.shape[-2]) if tracing else None
-      if SPARSE_OP is not None and query.shape[-2] == SPARSE_SEQ:
-        if (_cuts is not None and SPARSE_SLAB_OPS is not None
-            and len(SPARSE_SLAB_OPS) == len(_cuts) - 1):
-          okv = tuple(s if s is not None else okv for s in SPARSE_SLAB_OPS)
+      _sp_op = SPARSE_OP_SM100 if (use_sm and SPARSE_OP_SM100 is not None) else SPARSE_OP
+      _sp_slabs = SPARSE_SLAB_OPS_SM100 if (use_sm and SPARSE_SLAB_OPS_SM100 is not None) else SPARSE_SLAB_OPS
+      if _sp_op is not None and query.shape[-2] == SPARSE_SEQ:
+        if (_cuts is not None and _sp_slabs is not None
+            and len(_sp_slabs) == len(_cuts) - 1):
+          okv = tuple(s if s is not None else okv for s in _sp_slabs)
         else:
-          return SPARSE_OP(query, key, value, kv).transpose(1, 2)
+          return _sp_op(query, key, value, kv).transpose(1, 2)
       if _cuts is not None:
+        k_norm = (key.float().square().sum(dim=-1).sqrt().amax(dim=(0, 2))
+                  if (fixed_m and not use_sm
+                      and os.environ.get("DT_SPLASH_HOIST_KNORM", "1") == "1")
+                  else None)
         if os.environ.get("DT_QSLAB_INTERLEAVE") == "1":
-          return ("qslab_lazy", query, key, value, kv, okv, _cuts, query.dtype)
-        return [(okv[i] if isinstance(okv, tuple) else okv)(
-                    query[:, :, a:b], key, value, kv).transpose(1, 2)
+          return ("qslab_lazy", query, key, value, kv, okv, _cuts, query.dtype, k_norm)
+        return [_call_slab_op(
+                    okv[i] if isinstance(okv, tuple) else okv,
+                    query[:, :, a:b], key, value, kv, k_norm).transpose(1, 2)
                 for i, (a, b) in enumerate(zip(_cuts[:-1], _cuts[1:]))]
       return okv(query, key, value, kv).transpose(1, 2)
     if TRIPWIRE and max(query.shape) > 1000:   # skip the 56-token text refiner
@@ -224,6 +706,21 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
           f"[ours tripwire] dispatch reached. q={tuple(query.shape)} "
           f"k={tuple(key.shape)} tracing={tracing} mask={m} "
           f"causal={is_causal} dropout={dropout_p}")
+    # Dedicated 1024x1024 Pallas SplashAttention for VAE decoder (seq ~1792, D=64).
+    if (op_vae is not None and attn_mask is None and not dropout_p and not is_causal
+        and query.shape[-1] == 64
+        and 512 <= query.shape[seq_ax] < MIN_SEQ
+        and 512 <= key.shape[seq_ax] < MIN_SEQ):
+      if not already_bhsd:
+        query = query.transpose(1, 2)
+        key = key.transpose(1, 2)
+        value = value.transpose(1, 2)
+      if VAE_SAFE_STATIC_M is not None and op_vae_sm12 is not None:
+        out = op_vae_sm12(query, key, value)
+      else:
+        key = key - key.mean(dim=-2, keepdim=True)
+        out = op_vae(query, key, value)
+      return out if already_bhsd else out.transpose(1, 2)
     if (attn_mask is not None or dropout_p or is_causal
         or query.shape[seq_ax] < MIN_SEQ or key.shape[seq_ax] < MIN_SEQ):
       if not tracing:
@@ -236,20 +733,15 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
         query = query.transpose(1, 2)
         key = key.transpose(1, 2)
         value = value.transpose(1, 2)
+      if _pre_scaled:
+        query = query * (math.sqrt(query.shape[-1]) / 1.4426950408889634)
       return original(query, key, value, attn_mask=attn_mask,
                       dropout_p=dropout_p, is_causal=is_causal, **kwargs)
-    # Match the torchax call exactly (`torchax_pipeline.py`): block 2048/2048,
-    # use_fixed_m=True, plus `k = k - mean(k, axis=-2)` beforehand. The two go
-    # together: fixed-m's no-flush guarantee presumes a k-smoothed key.
-    #
-    # Layout: diffusers passes `(B, seq, heads, dim)` but `kernels/splash.py`
-    # expects `(B, heads, seq, dim)`, so transpose. Key centering must then
-    # run along `dim=-2` (the sequence axis after the transpose).
     if not already_bhsd:
       query = query.transpose(1, 2)
       key = key.transpose(1, 2)
       value = value.transpose(1, 2)
-    if fixed_m:
+    if fixed_m and not use_sm:
       key = key - key.mean(dim=-2, keepdim=True)
     if not tracing:
       state["n"] += 1
@@ -257,27 +749,29 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
         verbose(f"  [ours] hit {state['n']}, q={tuple(query.shape)} "
                 f"block=({BQ},{BKV}) fallbacks={state['fallback']}",
                 flush=True)
-    # Sparse attention (`--sparse-window`, see sparse_attn_tt). Read this
-    # module's global SPARSE_OP rather than another module's dict: Dynamo
-    # only guards on globals the function reads directly, otherwise it would
-    # reuse the dense program. ref2va's token_refiner (7,183 tokens) also
-    # reaches here but its length differs from SPARSE_SEQ, so it stays dense.
     _cuts = _qslab_cuts(query.shape[-2]) if tracing else None
-    _op_use = op
-    if SPARSE_OP is not None and query.shape[-2] == SPARSE_SEQ:
-      if (_cuts is not None and SPARSE_SLAB_OPS is not None
-          and len(SPARSE_SLAB_OPS) == len(_cuts) - 1):
-        _op_use = tuple(s if s is not None else op for s in SPARSE_SLAB_OPS)
+    _op_use = op_sm100 if use_sm else (op_ps if _pre_scaled else op)
+    _sp_op = SPARSE_OP_SM100 if (use_sm and SPARSE_OP_SM100 is not None) else SPARSE_OP
+    _sp_slabs = SPARSE_SLAB_OPS_SM100 if (use_sm and SPARSE_SLAB_OPS_SM100 is not None) else SPARSE_SLAB_OPS
+    if _sp_op is not None and query.shape[-2] == SPARSE_SEQ:
+      if (_cuts is not None and _sp_slabs is not None
+          and len(_sp_slabs) == len(_cuts) - 1):
+        _op_use = tuple(s if s is not None else _op_use for s in _sp_slabs)
       else:
-        return SPARSE_OP(query, key, value).transpose(1, 2)
+        return _sp_op(query, key, value).transpose(1, 2)
     # Back to `(B, seq, heads, dim)` for the caller.
     if _cuts is not None:
       if os.environ.get("DT_QSLAB_INTERLEAVE") == "1":
-        return ("qslab_lazy", query, key, value, None, _op_use, _cuts, query.dtype)
-      return [(_op_use[i] if isinstance(_op_use, tuple) else _op_use)(
-                  query[:, :, a:b], key, value).transpose(1, 2)
+        k_norm = (key.float().square().sum(dim=-1).sqrt().amax(dim=(0, 2))
+                  if (fixed_m and not use_sm
+                      and os.environ.get("DT_SPLASH_HOIST_KNORM", "1") == "1")
+                  else None)
+        return ("qslab_lazy", query, key, value, None, _op_use, _cuts, query.dtype, k_norm)
+      return [_call_slab_op(
+                  _op_use[i] if isinstance(_op_use, tuple) else _op_use,
+                  query[:, :, a:b], key, value, None, None).transpose(1, 2)
               for i, (a, b) in enumerate(zip(_cuts[:-1], _cuts[1:]))]
-    return op(query, key, value).transpose(1, 2)
+    return _op_use(query, key, value).transpose(1, 2)
 
   attention_dispatch.dispatch_attention_fn = dispatch
   import diffusers.models.transformers.transformer_minimax_h3 as h3
@@ -305,29 +799,39 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
     _rot_cpu[_idx, _idx + half] = 1
     from diffusers_tpu.backends.tp_h3 import init_parallel as _init_parallel
     _rot_tpu = _rot_cpu.to("tpu") if bhsd_mode == "full" else None
+    _ROT_TPU = _rot_tpu
+    _BHSD_MODE = bhsd_mode
 
     def _bhsd_call(self, attn, hidden_states, rotary_emb=None, attention_mask=None):
       kvmask = (attention_mask is not None and attention_mask.numel() == 1
                 and not attention_mask.dtype.is_floating_point)
       if isinstance(hidden_states, list):
         # Slab-carried QKV path (`DT_SLAB_CARRY=1` / `DT_TT_FSDP=1`): `hidden_states`
-        # arrives as `k` slabs `[(B, s_i, C), ...]`, avoiding full-sequence Q concat;
-        # only K and V are concatenated on each rank's local heads.
+        # arrives as `k` slabs `[(B, s_i, C), ...]` (or lazy `("ag_req", req, L_i)`
+        # entries waited per slab to overlap Phase-A h1 all-gathers with QKV).
         slabs = hidden_states
         k_n = len(slabs)
         cuts = [0]
         for s_t in slabs:
-          cuts.append(cuts[-1] + s_t.shape[1])
+          if isinstance(s_t, tuple) and s_t[0] == "ag_req":
+            cuts.append(cuts[-1] + s_t[2])
+          else:
+            cuts.append(cuts[-1] + s_t.shape[1])
         S_tot = cuts[-1]
-        dev = slabs[0].device
-        q_dtype = slabs[0].dtype
+        first_t = slabs[0][1] if (isinstance(slabs[0], tuple) and slabs[0][0] == "ag_req") else slabs[0]
+        dev = first_t.device
+        q_dtype = first_t.dtype
         cos128 = sin128 = cos_b = sin_b = None
         use_full_rope = False
         rotary_dim = 0
         if rotary_emb is not None:
           cos, sin = rotary_emb
           rotary_dim = cos.shape[-1]
-          if bhsd_mode == "full" and _rot_tpu is not None and rotary_dim == 96:
+          if bhsd_mode == "full" and _rot_tpu is not None and rotary_dim == 128:
+            use_full_rope = True
+            cos128 = cos if cos.ndim == 4 else cos[None, None, :, :]
+            sin128 = sin if sin.ndim == 4 else sin[None, None, :, :]
+          elif bhsd_mode == "full" and _rot_tpu is not None and rotary_dim == 96:
             use_full_rope = True
             cos128 = torch.nn.functional.pad(cos.to(q_dtype), (0, 32), value=1.0)[None, None, :, :]
             sin128 = torch.nn.functional.pad(sin.to(q_dtype), (0, 32), value=0.0)[None, None, :, :]
@@ -335,7 +839,13 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
             cos_b = cos.to(q_dtype)[None, None, :, :]
             sin_b = sin.to(q_dtype)[None, None, :, :]
         qs, ks, vs = [], [], []
+        _wait_t = torch.ops._c10d_functional.wait_tensor
         for idx, xi in enumerate(slabs):
+          if isinstance(xi, tuple) and xi[0] == "ag_req":
+            _req, _li = xi[1], xi[2]
+            xi = _wait_t(_req).unsqueeze(0)
+            if xi.shape[1] != _li:
+              xi = xi[:, :_li]
           a, b = cuts[idx], cuts[idx + 1]
           if attn.fused_projections:
             qi, ki, vi = attn.to_qkv(xi).chunk(3, dim=-1)
@@ -343,6 +853,8 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
             qi = attn.to_q(xi)
             ki = attn.to_k(xi)
             vi = attn.to_v(xi)
+          # Transpose to (B, H, S_i, D) BEFORE RMSNorm so S_i (8-aligned) occupies
+          # the sublane dim instead of H_loc=7 (avoids 7->8 tile padding waste).
           qi = attn.norm_q(qi.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
           ki = attn.norm_k(ki.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
           vi = vi.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
@@ -362,6 +874,10 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
           qs.append(qi)
           ks.append(ki)
           vs.append(vi)
+        _pre_scaled = getattr(attn, "_dt_q_prescaled", False)
+        _static_m = getattr(attn, "_dt_static_m", None)
+        use_sm = (_static_m is not None and fixed_m and _pre_scaled
+                  and op_sm100 is not None)
         if kvmask:
           kv = attention_mask.reshape(1).to(torch.int32)
           a_last, b_last = cuts[-2], cuts[-1]
@@ -370,7 +886,7 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
           ks[-1] = torch.where(keep_last, ks[-1], z)
           qs[-1] = torch.where(keep_last, qs[-1], z)
           vs[-1] = torch.where(keep_last, vs[-1], z)
-          if fixed_m:
+          if fixed_m and not use_sm:
             k_sum = ks[0].float().sum(dim=-2, keepdim=True)
             for ki in ks[1:]:
               k_sum = k_sum + ki.float().sum(dim=-2, keepdim=True)
@@ -380,22 +896,27 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
           else:
             key = torch.cat(ks, dim=2)
           value = torch.cat(vs, dim=2)
-          okv = op_kv4 if kv_bkv(S_tot) == 4096 else op_kv
+          okv = _select_kv_op(S_tot, use_sm=use_sm, pre_scaled=_pre_scaled)
         else:
           kv = None
           key = torch.cat(ks, dim=2)
-          if fixed_m:
+          if fixed_m and not use_sm:
             key = key - key.mean(dim=-2, keepdim=True)
           value = torch.cat(vs, dim=2)
-          okv = op
-        if SPARSE_SLAB_OPS is not None and S_tot == SPARSE_SEQ and len(SPARSE_SLAB_OPS) == k_n:
-          okv = tuple(s if s is not None else okv for s in SPARSE_SLAB_OPS)
+          okv = op_sm100 if use_sm else (op_ps if _pre_scaled else op)
+        _sp_slabs = SPARSE_SLAB_OPS_SM100 if (use_sm and SPARSE_SLAB_OPS_SM100 is not None) else SPARSE_SLAB_OPS
+        if _sp_slabs is not None and S_tot == SPARSE_SEQ and len(_sp_slabs) == k_n:
+          okv = tuple(s if s is not None else okv for s in _sp_slabs)
+        k_norm = (key.float().square().sum(dim=-1).sqrt().amax(dim=(0, 2))
+                  if (fixed_m and not use_sm
+                      and os.environ.get("DT_SPLASH_HOIST_KNORM", "1") == "1")
+                  else None)
         if os.environ.get("DT_QSLAB_INTERLEAVE") == "1":
-          return ("qslab_lazy", qs, key, value, kv, okv, cuts, q_dtype)
+          return ("qslab_lazy", qs, key, value, kv, okv, cuts, q_dtype, k_norm)
         return [
-            ((okv[i] if isinstance(okv, tuple) else okv)(qs[i], key, value, kv)
-             if kv is not None else
-             (okv[i] if isinstance(okv, tuple) else okv)(qs[i], key, value))
+            _call_slab_op(
+                okv[i] if isinstance(okv, tuple) else okv,
+                qs[i], key, value, kv, k_norm)
             .transpose(1, 2).flatten(2, 3).to(q_dtype)
             for i in range(k_n)
         ]
@@ -407,22 +928,35 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
         query = attn.to_q(hidden_states)
         key = attn.to_k(hidden_states)
         value = attn.to_v(hidden_states)
-      # Transpose to (B, H, S, D) immediately so norm_q, norm_k and RoPE
-      # operate on (S, D) 2D tiles matching the VPU/HBM (8, 128) sublane x lane layout.
-      query = query.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
-      key = key.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
+      # Transpose to (B, H, S, D) BEFORE RMSNorm so S (8-aligned) occupies
+      # the sublane dim instead of H_loc=7 (avoids 7->8 tile padding waste).
+      query = attn.norm_q(query.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
+      key = attn.norm_k(key.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
       value = value.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
-      query = attn.norm_q(query)
-      key = attn.norm_k(key)
       if rotary_emb is not None:
         cos, sin = rotary_emb
         rotary_dim = cos.shape[-1]
-        if bhsd_mode == "full" and _rot_tpu is not None and rotary_dim == 96 and query.shape[-1] == 128:
-          pad = 32
-          cos128 = torch.nn.functional.pad(cos.to(query.dtype), (0, pad), value=1.0)[None, None, :, :]
-          sin128 = torch.nn.functional.pad(sin.to(query.dtype), (0, pad), value=0.0)[None, None, :, :]
-          query = query * cos128 + (query @ _rot_tpu) * sin128
-          key = key * cos128 + (key @ _rot_tpu) * sin128
+        if bhsd_mode == "full" and _rot_tpu is not None and query.shape[-1] == 128:
+          if rotary_dim == 128:
+            cos128 = cos if cos.ndim == 4 else cos[None, None, :, :]
+            sin128 = sin if sin.ndim == 4 else sin[None, None, :, :]
+            query = query * cos128 + (query @ _rot_tpu) * sin128
+            key = key * cos128 + (key @ _rot_tpu) * sin128
+          elif rotary_dim == 96:
+            pad = 32
+            cos128 = torch.nn.functional.pad(cos.to(query.dtype), (0, pad), value=1.0)[None, None, :, :]
+            sin128 = torch.nn.functional.pad(sin.to(query.dtype), (0, pad), value=0.0)[None, None, :, :]
+            query = query * cos128 + (query @ _rot_tpu) * sin128
+            key = key * cos128 + (key @ _rot_tpu) * sin128
+          else:
+            cos_b = cos.to(query.dtype)[None, None, :, :]
+            sin_b = sin.to(query.dtype)[None, None, :, :]
+            qr, qp = query[..., :rotary_dim], query[..., rotary_dim:]
+            q1, q2 = qr.chunk(2, dim=-1)
+            query = torch.cat((qr * cos_b + torch.cat((-q2, q1), dim=-1) * sin_b, qp), dim=-1)
+            kr, kp = key[..., :rotary_dim], key[..., rotary_dim:]
+            k1, k2 = kr.chunk(2, dim=-1)
+            key = torch.cat((kr * cos_b + torch.cat((-k2, k1), dim=-1) * sin_b, kp), dim=-1)
         else:
           cos_b = cos.to(query.dtype)[None, None, :, :]
           sin_b = sin.to(query.dtype)[None, None, :, :]
@@ -435,8 +969,10 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
       out = dispatch(
           query, key, value, attn_mask=attention_mask if kvmask else None,
           dropout_p=0.0, is_causal=False, _already_bhsd=True,
+          _pre_scaled=getattr(attn, "_dt_q_prescaled", False),
+          _static_m=getattr(attn, "_dt_static_m", None),
       )
-      if isinstance(out, tuple) and len(out) == 8 and out[0] == "qslab_lazy":
+      if isinstance(out, tuple) and len(out) >= 8 and out[0] == "qslab_lazy":
         return out
       if isinstance(out, list):
         out = [o.flatten(2, 3).type_as(query) for o in out]
@@ -462,6 +998,96 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
     if h3_img is not None and hasattr(h3_img, "MiniMaxH3ImageAttnProcessor"):
       h3_img.MiniMaxH3ImageAttnProcessor.__call__ = _bhsd_call
     verbose(f"  [ours] BHSD-first norm+RoPE enabled (mode={bhsd_mode})", flush=True)
+
+  # BHSD-first norm + 64-lane matmul RoPE for MiniMaxH3 Video VAE (D=64, rot=48):
+  # replaces 48-dim slice/chunk/cat partial RoPE + BSHD reshapes (~51% of VAE VPU).
+  if (op_vae is not None
+      and os.environ.get("DT_OURS_VAE_FULL_ROPE", "1") == "1"):
+    try:
+      import diffusers.models.autoencoders.autoencoder_kl_minimax_h3 as h3_vae
+    except Exception:  # noqa: BLE001
+      h3_vae = None
+    if h3_vae is not None and hasattr(h3_vae, "MiniMaxH3VideoAttnProcessor"):
+      _rot64 = torch.zeros((64, 64), dtype=torch.bfloat16)
+      _i24 = torch.arange(24)
+      _rot64[_i24 + 24, _i24] = -1.0
+      _rot64[_i24, _i24 + 24] = 1.0
+      try:
+        _rot64_tpu = _rot64.to(device=torch.device("tpu"))
+      except Exception:  # noqa: BLE001
+        _rot64_tpu = None
+
+      if _rot64_tpu is not None and hasattr(h3_vae, "MiniMaxH3VideoRotaryPosEmbed"):
+        _orig_vae_rope = getattr(
+            h3_vae.MiniMaxH3VideoRotaryPosEmbed, "_dt_orig_forward",
+            h3_vae.MiniMaxH3VideoRotaryPosEmbed.forward,
+        )
+        h3_vae.MiniMaxH3VideoRotaryPosEmbed._dt_orig_forward = _orig_vae_rope
+
+        def _vae_rope_pad64(self, position_ids):
+          cos, sin = _orig_vae_rope(self, position_ids)
+          if cos.shape[-1] == 48:
+            cos = torch.nn.functional.pad(cos, (0, 16), value=1.0).transpose(1, 2)
+            sin = torch.nn.functional.pad(sin, (0, 16), value=0.0).transpose(1, 2)
+          return cos, sin
+
+        h3_vae.MiniMaxH3VideoRotaryPosEmbed.forward = _vae_rope_pad64
+
+      def _vae_bhsd_call(self, attn, hidden_states, rotary_emb=None):
+        q = attn.to_q(hidden_states).unflatten(2, (attn.heads, -1)).transpose(1, 2)
+        k = attn.to_k(hidden_states).unflatten(2, (attn.heads, -1)).transpose(1, 2)
+        v = attn.to_v(hidden_states).unflatten(2, (attn.heads, -1)).transpose(1, 2)
+        q_dtype = q.dtype
+        q = attn.norm_q(q.float()).to(q_dtype)
+        k = attn.norm_k(k.float()).to(q_dtype)
+        if rotary_emb is not None:
+          cos, sin = rotary_emb
+          rdim = cos.shape[-1]
+          if (_rot64_tpu is not None and q.device == _rot64_tpu.device
+              and q.shape[-1] == 64 and rdim in (48, 64)):
+            rot_m = _rot64_tpu if q_dtype == _rot64_tpu.dtype else _rot64_tpu.to(q_dtype)
+            if rdim == 64:
+              c64 = cos.to(q_dtype)
+              s64 = sin.to(q_dtype)
+            else:
+              c64 = torch.nn.functional.pad(cos.to(q_dtype), (0, 16), value=1.0).transpose(1, 2)
+              s64 = torch.nn.functional.pad(sin.to(q_dtype), (0, 16), value=0.0).transpose(1, 2)
+            q = q * c64 + (q @ rot_m) * s64
+            k = k * c64 + (k @ rot_m) * s64
+          else:
+            if rdim == 64 and cos.ndim == 4 and cos.shape[1] == 1:
+              c_b = cos[..., :48].to(q_dtype)
+              s_b = sin[..., :48].to(q_dtype)
+              rdim = 48
+            else:
+              c_b = cos.to(q_dtype).transpose(1, 2)
+              s_b = sin.to(q_dtype).transpose(1, 2)
+            qr, qp = q[..., :rdim], q[..., rdim:]
+            q1, q2 = qr.chunk(2, dim=-1)
+            q = torch.cat((qr * c_b + torch.cat((-q2, q1), dim=-1) * s_b, qp), dim=-1)
+            kr, kp = k[..., :rdim], k[..., rdim:]
+            k1, k2 = kr.chunk(2, dim=-1)
+            k = torch.cat((kr * c_b + torch.cat((-k2, k1), dim=-1) * s_b, kp), dim=-1)
+        if q.device.type == "tpu" and q.shape[-1] == 64 and q.shape[-2] >= 512:
+          _affine_free = (
+              getattr(getattr(attn, "norm_q", None), "weight", None) is None
+              and getattr(getattr(attn, "norm_k", None), "weight", None) is None
+          )
+          if _affine_free and op_vae_sm12 is not None:
+            out = op_vae_sm12(q, k, v)
+          else:
+            k = k - k.mean(dim=-2, keepdim=True)
+            out = op_vae(q, k, v)
+          out = out.transpose(1, 2).flatten(2, 3).to(q_dtype)
+        else:
+          out = original(
+              q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+              attn_mask=None, dropout_p=0.0, is_causal=False,
+          ).flatten(2, 3).to(q_dtype)
+        return attn.to_out[0](out)
+
+      h3_vae.MiniMaxH3VideoAttnProcessor.__call__ = _vae_bhsd_call
+      verbose("  [ours-vae] BHSD-first norm + 64-lane matmul RoPE enabled", flush=True)
 
   verbose("  [ours] attention routed to this repo's Pallas kernel", flush=True)
   return True

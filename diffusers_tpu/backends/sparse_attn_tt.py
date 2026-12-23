@@ -81,20 +81,32 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
 
   qk_fp8 = os.environ.get("DT_OURS_QK_FP8") == "1"
   pv_fp8 = os.environ.get("DT_OURS_PV_FP8") == "1"
+  vmem_scratch = os.environ.get("DT_SPLASH_VMEM_SCRATCH", "1") == "1"
+  cost_est = os.environ.get("DT_SPLASH_COST_ESTIMATE", "1") == "1"
+  par_q = os.environ.get("DT_SPLASH_PARALLEL_Q", "1") == "1"
+  in_vmem_t = os.environ.get("DT_SPLASH_IN_VMEM_T", "1") == "1"
+  fixed_only = os.environ.get("DT_SPLASH_FIXED_ONLY", "0").strip().lower()
   layout = STATE["layout"]
-  from diffusers_tpu.backends.ours_splash_tt import _qslab_cuts, kv_bkv
+  from diffusers_tpu.backends.ours_splash_tt import _qslab_cuts, _use_kv_last_only, kv_bkv
+  from diffusers_tpu.backends.tt_common import is_v7x_topology
+  kv_last_only = False
   if layout[0] == "tail":
-    # c834: the runtime-length sparse kernel with a 4096 kv block was
-    # pathological on ref2va 768p (21.1 s a sparse step vs 5.6), as the dense
-    # one was (c804); use the kv-length block size (`DT_OURS_KV_BKV`).
     bkv = kv_bkv(seq)
+    kv_last_only = _use_kv_last_only(seq, bkv)
+    if not kv_last_only and not is_v7x_topology():
+      r_k = seq % 4096
+      if r_k == 0 or r_k > 2560:
+        bkv = 2048
+        kv_last_only = _use_kv_last_only(seq, bkv)
   cuts = _qslab_cuts(seq)
   cuts_key = tuple(cuts) if cuts is not None else None
-  key = (seq, layout, bq, bkv, fixed_m, qk_fp8, pv_fp8, cuts_key)
+  key = (seq, layout, bq, bkv, fixed_m, qk_fp8, pv_fp8, vmem_scratch, cost_est,
+         par_q, in_vmem_t, fixed_only, kv_last_only, cuts_key)
   if key in _REGISTERED:
-    op, slab_ops = _REGISTERED[key]
-    STATE["op"], STATE["slab_ops"], STATE["op_key"], STATE["seq"] = (
-        op, slab_ops, key, seq)
+    op, slab_ops, op_sm, slab_ops_sm = _REGISTERED[key]
+    STATE["op"], STATE["slab_ops"] = op, slab_ops
+    STATE["op_sm100"], STATE["slab_ops_sm100"] = op_sm, slab_ops_sm
+    STATE["op_key"], STATE["seq"] = key, seq
     return
   table = _table(seq, layout, bq, bkv)
   kept = sum(len(r) for r in table)
@@ -103,30 +115,41 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
     # No block skipped means dense attention; use the dense kernel. This
     # happens for ref2va, where the window covers the whole sequence (same
     # as torchax). Forcing the sparse kernel here fails an assert at trace.
-    _REGISTERED[key] = (None, None)
-    STATE["op"], STATE["slab_ops"], STATE["op_key"], STATE["seq"] = (
-        None, None, key, seq)
+    _REGISTERED[key] = (None, None, None, None)
+    STATE["op"] = STATE["slab_ops"] = None
+    STATE["op_sm100"] = STATE["slab_ops_sm100"] = None
+    STATE["op_key"], STATE["seq"] = key, seq
     print(f"  [sparse] layout {layout} keeps {kept}/{full} kv blocks, "
           f"same as dense; not switching to the sparse kernel", flush=True)
     return
 
+  from diffusers_tpu.backends import ours_splash_tt as _ot_reg
+  pre_scaled = bool(getattr(_ot_reg, "_Q_PRESCALED", False))
+
   # Not functools.partial: `jax_op` infers the schema from the signature and
   # requires every parameter (even bound ones) to be annotated; this kernel's
   # `kv_table` is not.
-  def _make_op_fn(kv_tab):
+  def _make_op_fn(kv_tab, sm=None):
     if layout[0] == "tail":
       def fn(query: jax.Array, key: jax.Array, value: jax.Array,
              kv_len: jax.Array) -> jax.Array:
         return sparse_splash.attention(
             query, key, value, scale=None, block_q=bq, block_kv=bkv,
             block_kv_compute=bkv, use_fixed_m=fixed_m, qk_fp8=qk_fp8,
-            pv_fp8=pv_fp8, kv_table=kv_tab, kv_len=kv_len[0])
+            pv_fp8=pv_fp8, kv_table=kv_tab, kv_len=kv_len[0],
+            kv_mask_last_only=kv_last_only,
+            use_vmem_scratch=vmem_scratch, use_cost_estimate=cost_est,
+            pre_scaled=pre_scaled, static_m=sm,
+            transpose_out=in_vmem_t)
       return fn
     def fn(query: jax.Array, key: jax.Array, value: jax.Array) -> jax.Array:
       return sparse_splash.attention(
           query, key, value, scale=None, block_q=bq, block_kv=bkv,
           block_kv_compute=bkv, use_fixed_m=fixed_m, qk_fp8=qk_fp8,
-          pv_fp8=pv_fp8, kv_table=kv_tab)
+          pv_fp8=pv_fp8, kv_table=kv_tab,
+          use_vmem_scratch=vmem_scratch, use_cost_estimate=cost_est,
+          pre_scaled=pre_scaled, static_m=sm,
+          fixed_m_only=fixed_only, transpose_out=in_vmem_t)
     return fn
 
   if layout[0] == "tail":
@@ -138,28 +161,46 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
   name = (f"pallas::h3_sparse_q{bq}_kv{bkv}_s{seq}_v{vs}_r{rpf}_w{win}{tag}"
           + ("_fm" if fixed_m else "")
           + ("_fp8" if qk_fp8 else "")
-          + ("_pv8" if pv_fp8 else ""))
-  op = torch.tpu.pallas.jax_op(name, _make_op_fn(table))
+          + ("_pv8" if pv_fp8 else "")
+          + ("_vscr" if vmem_scratch else "")
+          + ("_cest" if cost_est else "")
+          + ("_pq" if (vmem_scratch and par_q) else "")
+          + ("_vt" if in_vmem_t else "")
+          + ("_ps" if pre_scaled else "")
+          + ("_lo" if kv_last_only else "")
+          + (f"_fo_{fixed_only}" if (fixed_m and fixed_only != "0" and layout[0] != "tail") else ""))
+  op = torch.tpu.pallas.jax_op(name, _make_op_fn(table, None))
+  want_sm = fixed_m and not pv_fp8 and pre_scaled
+  op_sm = torch.tpu.pallas.jax_op(name + "_sm100", _make_op_fn(table, 100.0)) if want_sm else None
   slab_ops = None
+  slab_ops_sm = None
   if cuts is not None and all(c % bq == 0 for c in cuts[:-1]):
     num_kv = -(-seq // min(bkv, seq))
     s_list = []
+    s_list_sm = []
     for i, (a, b) in enumerate(zip(cuts[:-1], cuts[1:])):
       sub_tab = table[a // bq : -(-b // bq)]
       kept_i = sum(len(r) for r in sub_tab)
       full_i = len(sub_tab) * num_kv
       if kept_i == full_i:
         s_list.append(None)
+        s_list_sm.append(None)
       else:
         s_list.append(
-            torch.tpu.pallas.jax_op(f"{name}_s{i}_{a}_{b}", _make_op_fn(sub_tab)))
+            torch.tpu.pallas.jax_op(f"{name}_s{i}_{a}_{b}", _make_op_fn(sub_tab, None)))
+        s_list_sm.append(
+            torch.tpu.pallas.jax_op(f"{name}_sm100_s{i}_{a}_{b}", _make_op_fn(sub_tab, 100.0))
+            if want_sm else None)
     slab_ops = tuple(s_list)
-  _REGISTERED[key] = (op, slab_ops)
-  STATE["op"], STATE["slab_ops"], STATE["op_key"], STATE["seq"] = (
-      op, slab_ops, key, seq)
+    slab_ops_sm = tuple(s_list_sm) if want_sm else None
+  _REGISTERED[key] = (op, slab_ops, op_sm, slab_ops_sm)
+  STATE["op"], STATE["slab_ops"] = op, slab_ops
+  STATE["op_sm100"], STATE["slab_ops_sm100"] = op_sm, slab_ops_sm
+  STATE["op_key"], STATE["seq"] = key, seq
   print(f"  [sparse] registered {name}: keeps {kept}/{full} kv blocks "
         f"({100 * kept / full:.0f}%)"
-        + (f" + {len(slab_ops)} Q-slab ops" if slab_ops is not None else ""),
+        + (f" + {len(slab_ops)} Q-slab ops" if slab_ops is not None else "")
+        + (" + sm100" if want_sm else ""),
         flush=True)
 
 
@@ -201,21 +242,41 @@ def install(pipe, window: int, dense_steps: int, bq: int, bkv: int,
     from diffusers_tpu.backends import ours_splash_tt as _ot
     _ot.SPARSE_OP = STATE["op"] if STATE["active"] else None
     _ot.SPARSE_SLAB_OPS = STATE["slab_ops"] if STATE["active"] else None
+    _ot.SPARSE_OP_SM100 = STATE.get("op_sm100") if STATE["active"] else None
+    _ot.SPARSE_SLAB_OPS_SM100 = STATE.get("slab_ops_sm100") if STATE["active"] else None
     _ot.SPARSE_SEQ = STATE["seq"] if STATE["active"] else 0
-    return inner(*a, **k)
+    try:
+      return inner(*a, **k)
+    finally:
+      STATE["active"] = False
 
   tr.forward = forward
+
+  _dit_dim = int(getattr(getattr(tr, "proj_in", None), "out_features", 0) or 0)
 
   def pre_trace(args, kwargs):
     if not STATE["active"]:
       return
     hs = args[0] if args else kwargs.get("hidden_states")
-    if not isinstance(hs, torch.Tensor) or hs.dim() < 2:
+    if isinstance(hs, tuple) and hs and all(isinstance(t, torch.Tensor) for t in hs):
+      if _dit_dim and hs[0].shape[-1] != _dit_dim:
+        return
+      from diffusers_tpu.backends import text_bucket_tt as _tb
+      seq = _tb.ALL_RUNS.get("seq", 0)
+      if seq <= 0:
+        return
+    elif isinstance(hs, torch.Tensor) and hs.dim() >= 2:
+      if _dit_dim and hs.shape[-1] != _dit_dim:
+        return
+      seq = hs.shape[1]
+    else:
       return       # not a DiT block (e.g. VAE); ignore
-    register(hs.shape[1], bq, bkv, fixed_m)
+    register(seq, bq, bkv, fixed_m)
     from diffusers_tpu.backends import ours_splash_tt as _ot
     _ot.SPARSE_OP = STATE["op"]
     _ot.SPARSE_SLAB_OPS = STATE["slab_ops"]
+    _ot.SPARSE_OP_SM100 = STATE.get("op_sm100")
+    _ot.SPARSE_SLAB_OPS_SM100 = STATE.get("slab_ops_sm100")
     _ot.SPARSE_SEQ = STATE["seq"]
 
   AotBlocks.PRE_TRACE.append(pre_trace)

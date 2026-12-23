@@ -205,6 +205,9 @@ def parse_args():
                       "9.70 GiB of HBM idle through the denoise, which "
                       "can make later ref2va requests OOM loading the "
                       "decode program.")
+  p.add_argument("--vae-tile-overlap-px", type=int, default=0,
+                 help="Override VAE decoder spatial tile overlap in pixels "
+                      "(0 = diffusers default 64; 32 matches jax_pipeline).")
   p.add_argument("--hbm-trace", action="store_true",
                  help="Print what each module holds on the chip at "
                       "every stage boundary, plus the compilation "
@@ -495,6 +498,11 @@ def main():
     from diffusers_tpu.backends import ours_splash_tt
 
     ours_splash_tt.install(fixed_m=not args.ours_no_fixed_m)
+    ours_splash_tt.prepare_dit_blocks(
+        transformer,
+        aot_group=args.aot_group if args.aot_dit else 1,
+        fixed_m=not args.ours_no_fixed_m,
+    )
 
   if args.splash_attn:
     from diffusers_tpu.backends import splash_attn_tt
@@ -514,7 +522,7 @@ def main():
     print(f"DiT: {len(blocks)} blocks via aot_compile, "
           f"compiled once and reused (dynamic={args.aot_dynamic})", flush=True)
     from diffusers_tpu.backends import text_bucket_tt
-    text_bucket_tt.install(transformer, args.text_bucket)
+    text_bucket_tt.install(transformer, args.text_bucket, aot_group=args.aot_group)
     _enc = getattr(getattr(pipe, "text_encoder", None), "model", None)
     if _enc is not None:
       from diffusers_tpu.backends import dit_precompile
@@ -612,6 +620,25 @@ def main():
     _chunked_decode(pipe, args.vae_clip, args.vae_clip_overlap)
     print(f"VAE decode in chunks of {args.vae_clip} latent frames, "
           f"{args.vae_clip_overlap} frames of lead-in", flush=True)
+  if args.vae_tile_overlap_px > 0 and getattr(pipe, "vae", None) is not None:
+    pipe.vae.tile_sample_min_overlap_height = args.vae_tile_overlap_px
+    pipe.vae.tile_sample_min_overlap_width = args.vae_tile_overlap_px
+    print(f"  [vae] tile overlap override -> {args.vae_tile_overlap_px} px", flush=True)
+  _vae_blocks_check = list(getattr(getattr(pipe.vae, "decoder", None),
+                                   "transformer_blocks", None) or ())
+  _vae_enc_blocks = list(getattr(getattr(pipe.vae, "encoder", None),
+                                 "transformer_blocks", None) or ())
+  if _vae_blocks_check and args.ours_attn:
+    from diffusers_tpu.backends import ours_splash_tt as _ot_vae
+    _all_vae_blks = _vae_blocks_check + _vae_enc_blocks
+    if all(
+        getattr(getattr(getattr(vb, "attn", None), "norm_q", None), "weight", None) is None
+        and getattr(getattr(getattr(vb, "attn", None), "norm_k", None), "weight", None) is None
+        for vb in _all_vae_blks
+    ):
+      _ot_vae.VAE_SAFE_STATIC_M = 12.0
+      print(f"  [ours-vae] {len(_all_vae_blks)} affine=False blocks -> Pallas 1024x1024 static_m=12.0",
+            flush=True)
   if args.aot_vae:
     # Compile one decoder layer and reuse it for all 36, as for the DiT
     # (compiling the whole stack is too slow; one layer takes 4.5 s).
@@ -622,8 +649,11 @@ def main():
     _vae_blocks = getattr(getattr(pipe.vae, "decoder", None),
                           "transformer_blocks", None)
     if _vae_blocks:
-      AotBlocks(list(_vae_blocks)).install()
-      print(f"  [aot-vae] {len(_vae_blocks)} decoder layers via AotBlocks",
+      _vae_g = max(1, int(os.environ.get("DT_VAE_AOT_GROUP", "6")))
+      if len(_vae_blocks) % _vae_g != 0:
+        _vae_g = 1
+      AotBlocks(list(_vae_blocks), group=_vae_g).install()
+      print(f"  [aot-vae] {len(_vae_blocks)} decoder layers via AotBlocks (group={_vae_g})",
             flush=True)
   if args.shard_decode:
     # Replaces --host-decode: same loop, chunks split across ranks and
@@ -633,6 +663,8 @@ def main():
   elif args.host_decode:
     _host_decode(pipe.vae)
     print("VAE decode keeps chunks on the host", flush=True)
+  if os.environ.get("DT_VAE_PARALLEL_ENCODE") == "1" and world > 1:
+    _shard_encode(pipe.vae)
   if args.decode_to_host:
     # Only `decode`'s output is a problem: the processor widens it to
     # `float32[frames, 3, h, w]`. Moving it straight to the host keeps the
@@ -1960,6 +1992,103 @@ def _hbm_snapshot(stage, pipe=None, verbose=print):
 
 
 
+def _decode_tile_rows(vae, zc, ys, yl, xs, xl, r0, r1, tile_batch=1):
+  """Decodes spatial tile rows `[r0, r1)`, optionally batching `tile_batch` tiles."""
+  import torch
+  ratio = vae.spatial_compression_ratio
+  tb = max(1, int(tile_batch))
+  num_rows = r1 - r0
+  num_cols = len(xs)
+  total = num_rows * num_cols
+  eff_tb = tb if total >= tb else total
+  can_batch = (
+      tb > 1
+      and total > 0
+      and eff_tb > 1
+      and (total % eff_tb == 0)
+      and len(set(yl)) == 1
+      and len(set(xl)) == 1
+  )
+  if not can_batch:
+    return [
+        [vae.decoder(vae.post_quant_conv(
+            zc[..., ys[r] // ratio:(ys[r] + yl[r]) // ratio,
+                    xs[c] // ratio:(xs[c] + xl[c]) // ratio]))
+         for c in range(num_cols)]
+        for r in range(r0, r1)
+    ]
+  flat_in = [
+      zc[..., ys[r] // ratio:(ys[r] + yl[r]) // ratio,
+              xs[c] // ratio:(xs[c] + xl[c]) // ratio]
+      for r in range(r0, r1)
+      for c in range(num_cols)
+  ]
+  flat_out = []
+  for start in range(0, total, eff_tb):
+    batch_in = torch.cat(flat_in[start:start + eff_tb], dim=0)
+    batch_out = vae.decoder(vae.post_quant_conv(batch_in))
+    flat_out.extend(batch_out.split(1, dim=0))
+  return [flat_out[i * num_cols:(i + 1) * num_cols] for i in range(num_rows)]
+
+
+def _shard_encode(vae, verbose=print):
+  """Bit-exact tile-parallel VAE encode over TPU ICI `all_gather`."""
+  import torch
+  import torch.distributed as dist
+  from diffusers_tpu.backends.tp_h3 import init_parallel
+
+  rank = int(os.environ.get("RANK", 0))
+  world = int(os.environ.get("WORLD_SIZE", 1))
+  dev_group = getattr(init_parallel, "device_group", None)
+  if world <= 1 or dev_group is None:
+    return
+  orig_encode_clip = vae._encode_clip
+
+  def _encode_clip(x):
+    if not vae.use_tiling or not dist.is_initialized():
+      return orig_encode_clip(x)
+    height, width = x.shape[-2], x.shape[-1]
+    ys, yl, yo = vae._split_tiles(
+        height, vae.tile_sample_min_height, vae.tile_sample_min_overlap_height)
+    xs, xl, xo = vae._split_tiles(
+        width, vae.tile_sample_min_width, vae.tile_sample_min_overlap_width)
+    num_y, num_x = len(ys), len(xs)
+    total_tiles = num_y * num_x
+    if len(set(yl)) != 1 or len(set(xl)) != 1 or total_tiles < world:
+      return orig_encode_clip(x)
+    slots_per_rank = (total_tiles + world - 1) // world
+    local_tiles = []
+    for slot_k in range(slots_per_rank):
+      flat_idx = rank + slot_k * world
+      if flat_idx < total_tiles:
+        i_idx, j_idx = divmod(flat_idx, num_x)
+        tile = x[..., ys[i_idx]:ys[i_idx] + yl[i_idx],
+                 xs[j_idx]:xs[j_idx] + xl[j_idx]]
+        local_tiles.append(vae.quant_conv(vae.encoder(tile)))
+      else:
+        local_tiles.append(torch.zeros_like(local_tiles[0]))
+    local_buf = torch.stack(local_tiles, dim=0).contiguous()
+    gathered = torch.empty(
+        (world * slots_per_rank, *local_buf.shape[1:]),
+        device=local_buf.device, dtype=local_buf.dtype)
+    dist.all_gather_into_tensor(gathered, local_buf, group=dev_group)
+    rows = []
+    for i_idx in range(num_y):
+      row = []
+      for j_idx in range(num_x):
+        flat_idx = i_idx * num_x + j_idx
+        owner = flat_idx % world
+        slot_k = flat_idx // world
+        row.append(gathered[owner * slots_per_rank + slot_k])
+      rows.append(row)
+    ratio = vae.spatial_compression_ratio
+    return vae._stitch_tiles(
+        rows, [ov // ratio for ov in yo], [ov // ratio for ov in xo])
+
+  vae._encode_clip = _encode_clip
+  verbose(f"  [shard-encode] rank {rank}/{world}, tiled VAE encode over ICI", flush=True)
+
+
 def _shard_decode(vae, verbose=print):
   """Split the VAE decode's chunks across ranks and reassemble on the host.
 
@@ -2022,6 +2151,7 @@ def _shard_decode(vae, verbose=print):
         and (world % (num_chunks % world)) == 0
     )
     got = {}
+    _u8_params = getattr(vae, "_dt_uint8_out", None)
     if _opt1:
       run_id = getattr(_decode, "_calls", 0)
       _decode._calls = run_id + 1
@@ -2032,7 +2162,19 @@ def _shard_decode(vae, verbose=print):
       for j in range(int(token_drop > 0) + 1):
         frame_start = j * chunk_num_frames
         chunk = clip[:, :, frame_start:frame_start + chunk_num_frames]
-        t = chunk[:, :, vae.frame_pre_padding:].to("cpu")
+        c = chunk[:, :, vae.frame_pre_padding:]
+        if _u8_params is not None:
+          p_mean, p_std = _u8_params
+          c = (
+              (c.float() * p_std + p_mean)
+              .clamp(0.0, 1.0)
+              .mul(255.0)
+              .round()
+              .to(torch.uint8)
+              .permute(0, 2, 3, 4, 1)
+              .contiguous()
+          )
+        t = c.to("cpu")
         if _opt1 and rank0_only and global_rank == 0:
           got[(i, j)] = t
         elif _opt1:
@@ -2047,13 +2189,25 @@ def _shard_decode(vae, verbose=print):
     rem = (num_chunks % world) if _tail_split else 0
     full_chunks = num_chunks - rem
     todo = [i for i in range(full_chunks) if i % world == rank]
+    eff_tb = max(1, int(os.environ.get("DT_VAE_TILE_BATCH", "7")))
     clips = []
     for i in todo:
       _t0 = time.perf_counter()
-      clip = vae._decode_clip(
-          z[:, :, i * tokens_chunk_size:
-            i * tokens_chunk_size + tokens_chunk_size
-            + vae.token_overlap])
+      zc_full = z[:, :, i * tokens_chunk_size:
+                  i * tokens_chunk_size + tokens_chunk_size + vae.token_overlap]
+      if eff_tb > 1 and vae.use_tiling:
+        ratio = vae.spatial_compression_ratio
+        height, width = zc_full.shape[-2] * ratio, zc_full.shape[-1] * ratio
+        ys, yl, yo = vae._split_tiles(height, vae.tile_sample_min_height,
+                                      vae.tile_sample_min_overlap_height)
+        xs, xl, xo = vae._split_tiles(width, vae.tile_sample_min_width,
+                                      vae.tile_sample_min_overlap_width)
+        rows = _decode_tile_rows(vae, zc_full, ys, yl, xs, xl, 0, len(ys),
+                                 tile_batch=eff_tb)
+        clip = vae._stitch_tiles(rows, yo, xo)
+        del rows
+      else:
+        clip = vae._decode_clip(zc_full)
       if _tm:
         _t1 = time.perf_counter()
         torch.accelerator.synchronize()
@@ -2084,14 +2238,51 @@ def _shard_decode(vae, verbose=print):
       ways = min(ways, nrows)
       r0 = (part_idx * nrows) // ways if part_idx < ways else 0
       r1 = ((part_idx + 1) * nrows) // ways if part_idx < ways else 0
-      sub_rows = [
-          [vae.decoder(vae.post_quant_conv(
-              zc[..., ys[r] // ratio:(ys[r] + yl[r]) // ratio,
-                      xs[c] // ratio:(xs[c] + xl[c]) // ratio]))
-           for c in range(len(xs))]
-          for r in range(r0, r1)
-      ]
-      if part_idx > 0:
+      sub_rows = _decode_tile_rows(
+          vae, zc, ys, yl, xs, xl, r0, r1, tile_batch=eff_tb)
+      from diffusers_tpu.backends.tp_h3 import init_parallel as _ip_tail
+      _dev_group = getattr(_ip_tail, "device_group", None)
+      can_ici_tail = (
+          os.environ.get("DT_VAE_ICI_TAIL_SPLIT", "1") == "1"
+          and _dev_group is not None
+          and global_world == world
+          and dist.is_initialized()
+          and (nrows % ways) == 0
+          and (world == rem * ways)
+          and len(set(yl)) == 1
+          and len(set(xl)) == 1
+          and bool(sub_rows)
+          and bool(sub_rows[0])
+      )
+      if can_ici_tail:
+        rows_per_part = nrows // ways
+        num_cols = len(xs)
+        tiles_per_rank = rows_per_part * num_cols
+        local_buf = torch.stack(
+            [t for row in sub_rows for t in row], dim=0).contiguous()
+        gathered = torch.empty(
+            (world * tiles_per_rank, *local_buf.shape[1:]),
+            device=local_buf.device, dtype=local_buf.dtype)
+        dist.all_gather_into_tensor(gathered, local_buf, group=_dev_group)
+        if part_idx == 0:
+          all_rows = list(sub_rows)
+          for p in range(1, ways):
+            peer_rank = p * rem + (rank % rem)
+            peer_base = peer_rank * tiles_per_rank
+            for r_off in range(rows_per_part):
+              all_rows.append([
+                  gathered[peer_base + r_off * num_cols + c_idx]
+                  for c_idx in range(num_cols)
+              ])
+          clip = vae._stitch_tiles(all_rows, yo, xo)
+          if _tm:
+            torch.accelerator.synchronize()
+            verbose(f"  [dec-time] rank {global_rank} tail-chunk {i_tail} ICI-stitched "
+                    f"(1/{ways} tiles): done {time.perf_counter() - _t0:.1f}s", flush=True)
+          _emit_clip(i_tail, clip)
+          del clip, all_rows
+        del gathered, local_buf, sub_rows
+      elif part_idx > 0:
         for r_off, row in enumerate(sub_rows):
           r_idx = r0 + r_off
           for c_idx, t_gpu in enumerate(row):
@@ -2140,6 +2331,10 @@ def _shard_decode(vae, verbose=print):
         _emit_clip(i_tail, clip)
         del clip, all_rows, sub_rows
 
+    _on_tpu_done = getattr(vae, "_dt_on_tpu_done", None)
+    if _on_tpu_done is not None:
+      _on_tpu_done()
+
     _t2 = time.perf_counter()
     if os.environ.get("DT_DECODE_TIMING") == "1":
       verbose(f"  [dec-time] rank {global_rank} to host {time.perf_counter() - _t2:.1f}s",
@@ -2174,7 +2369,7 @@ def _shard_decode(vae, verbose=print):
     # Each rank deletes its own files, so no single rank lags into the
     # next request. The directory itself is kept for reuse.
     for i, j, _ in mine:
-      for dt_cand in ("torch.bfloat16", "torch.float32", "torch.float16"):
+      for dt_cand in ("torch.bfloat16", "torch.float32", "torch.float16", "torch.uint8"):
         try:
           os.remove(f"{base}/{i}_{j}.{dt_cand}.npy")
         except FileNotFoundError:
@@ -2192,13 +2387,30 @@ def _shard_decode(vae, verbose=print):
     if not assemble:
       # Rank 0 alone assembles the clip; the others hand back zero frames
       # and wait for it at the end of the decode step (`decode_done`).
+      if _u8_params is not None:
+        return torch.zeros(1, 0, z.shape[-2] * vae.spatial_compression_ratio,
+                           z.shape[-1] * vae.spatial_compression_ratio, 3,
+                           dtype=torch.uint8, device="cpu")
       return torch.zeros(1, 3, 0, z.shape[-2] * vae.spatial_compression_ratio,
-                         z.shape[-1] * vae.spatial_compression_ratio)
+                         z.shape[-1] * vae.spatial_compression_ratio, device="cpu")
     threads = torch.get_num_threads()
     if rank0_only:
       # torchrun pins every rank to one thread; with the other ranks idle,
       # rank 0 can use the host.
       torch.set_num_threads(32)
+
+    def _blend_uint8(a, b, blend_extent):
+      be = min(a.shape[1], b.shape[1], blend_extent)
+      pos = torch.arange(be, dtype=torch.float32, device="cpu").view(1, be, 1, 1, 1)
+      wb = pos / be
+      wa = 1.0 - wb
+      blended = (
+          a[:, -be:].float() * wa + b[:, :be].float() * wb
+      ).round().clamp(0.0, 255.0).to(torch.uint8)
+      if be == b.shape[1]:
+        return blended
+      return torch.cat([blended, b[:, be:]], dim=1)
+
     # Step 3: blend and trim exactly as `_host_decode` does, in order.
     decoded_chunks = []
     overlap = None
@@ -2207,14 +2419,18 @@ def _shard_decode(vae, verbose=print):
         chunk = got[(i, j)]
         if j == 0:
           if overlap is not None:
-            chunk = vae._blend(overlap, chunk, vae.frame_overlap, dim=-3)
+            chunk = (
+                _blend_uint8(overlap, chunk, vae.frame_overlap)
+                if _u8_params is not None
+                else vae._blend(overlap, chunk, vae.frame_overlap, dim=-3)
+            )
           decoded_chunks.append(chunk)
         else:
           overlap = chunk
     if overlap is not None:
       decoded_chunks.append(overlap)
 
-    dec = torch.cat(decoded_chunks, dim=2)
+    dec = torch.cat(decoded_chunks, dim=1 if _u8_params is not None else 2)
     if pad_tokens > 0:
       intra_tail = vae.config.clip_length % temporal_ratio
       before = z.shape[2] - pad_tokens
@@ -2222,12 +2438,12 @@ def _shard_decode(vae, verbose=print):
           intra_tail if intra_tail and (before + k) % tokens_chunk_size == 0
           else temporal_ratio
           for k in range(pad_tokens))
-      dec = dec[:, :, :-pad_frames]
+      dec = dec[:, :-pad_frames] if _u8_params is not None else dec[:, :, :-pad_frames]
     if os.environ.get("DT_DECODE_TIMING") == "1":
       verbose(f"  [dec-time] rank {global_rank} blend {time.perf_counter() - _t_blend:.1f}s", flush=True)
+    torch.set_num_threads(threads)
     if host_post:
       return dec
-    torch.set_num_threads(threads)
     return dec.to(z.device)
 
   # The clip is assembled on the host; sending it back to the chip for the
@@ -2250,15 +2466,23 @@ def _shard_decode(vae, verbose=print):
   verbose(f"  [shard-decode] rank {global_rank}/{global_world} (tp {rank}/{world}), chunks split across local ranks", flush=True)
 
 
+_OVERLAPPED_AUDIO: dict = {}
+
+
 def _postprocess_where_decoded(done=lambda: None):
   """Run the video decode step's postprocessing on the decoder output's device.
 
   Same arithmetic as `MiniMaxH3VideoDecodeStep.__call__`; only the pixel
   mean/std are placed next to the decoded video instead of on the
   execution device, so a decode that returns a host tensor stays there.
+  When `DT_OVERLAP_AUDIO_DECODE=1`, dispatches Stage 3 `audio_vae.decode`
+  asynchronously on TPU right after video TPU decode finishes (bit-exact).
   """
   import torch
-  from diffusers.modular_pipelines.minimax_h3.decoders import MiniMaxH3VideoDecodeStep
+  from diffusers.modular_pipelines.minimax_h3.decoders import (
+      MiniMaxH3AudioDecodeStep,
+      MiniMaxH3VideoDecodeStep,
+  )
 
   @torch.no_grad()
   def __call__(self, components, state):
@@ -2266,12 +2490,70 @@ def _postprocess_where_decoded(done=lambda: None):
     device = components._execution_device
     if block_state.output_type not in ("pil", "np", "pt"):
       raise ValueError(f"`output_type` must be one of 'pil', 'np' or 'pt', got {block_state.output_type!r}")
-    latents_mean = torch.tensor(components.vae.config.latents_mean, device=device).view(1, -1, 1, 1, 1)
-    latents_std = torch.tensor(components.vae.config.latents_std, device=device).view(1, -1, 1, 1, 1)
-    latents = block_state.latents * latents_std + latents_mean
-    video = components.vae.decode(latents, return_dict=False)[0]
+    _vae_dtype = next(components.vae.parameters()).dtype
+    latents_mean = torch.tensor(components.vae.config.latents_mean, device=device, dtype=_vae_dtype).view(1, -1, 1, 1, 1)
+    latents_std = torch.tensor(components.vae.config.latents_std, device=device, dtype=_vae_dtype).view(1, -1, 1, 1, 1)
+    latents = (block_state.latents.to(_vae_dtype) * latents_std + latents_mean)
+    _OVERLAPPED_AUDIO.clear()
+    _audio_latents = (
+        state.get("audio_latents")
+        if os.environ.get("DT_OVERLAP_AUDIO_DECODE", "1") == "1"
+        and getattr(components, "audio_vae", None) is not None
+        and getattr(next(components.audio_vae.parameters(), None), "device", None) is not None
+        and next(components.audio_vae.parameters()).device.type == "tpu"
+        else None
+    )
+    if _audio_latents is not None:
+      def _launch_audio(_comp=components, _alat=_audio_latents, _dev=device):
+        a_mean = torch.tensor(
+            _comp.audio_vae.config.latents_mean, device=_dev).view(1, -1, 1)
+        a_std = torch.tensor(
+            _comp.audio_vae.config.latents_std, device=_dev).view(1, -1, 1)
+        a_in = _alat * a_std + a_mean
+        _dec_fn = getattr(_comp.audio_vae, "_dt_compiled_decode", None)
+        if _dec_fn is None and os.environ.get("DT_COMPILE_AUDIO_VAE", "1") == "1":
+          try:
+            _comp.audio_vae.requires_grad_(False)
+            _dec_fn = torch.compile(
+                lambda x: _comp.audio_vae.decode(x, return_dict=False)[0],
+                backend="tpu", dynamic=False,
+            )
+            _comp.audio_vae._dt_compiled_decode = _dec_fn
+          except Exception:  # noqa: BLE001
+            _dec_fn = False
+            _comp.audio_vae._dt_compiled_decode = _dec_fn
+        if callable(_dec_fn):
+          try:
+            a_out = _dec_fn(a_in)
+          except Exception:  # noqa: BLE001
+            _comp.audio_vae._dt_compiled_decode = False
+            a_out = _comp.audio_vae.decode(a_in, return_dict=False)[0]
+        else:
+          a_out = _comp.audio_vae.decode(a_in, return_dict=False)[0]
+        _OVERLAPPED_AUDIO["val"] = a_out.float().permute(1, 0, 2)
+      components.vae._dt_on_tpu_done = _launch_audio
+    _u8_on = (
+        os.environ.get("DT_VAE_TPU_UINT8", "1") == "1"
+        and block_state.output_type == "np"
+        and not getattr(getattr(components.video_processor, "config", None), "do_normalize", False)
+    )
+    if _u8_on:
+      components.vae._dt_uint8_out = (
+          torch.tensor(components.pixel_mean, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1),
+          torch.tensor(components.pixel_std, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1),
+      )
+    try:
+      video = components.vae.decode(latents, return_dict=False)[0]
+    finally:
+      components.vae._dt_on_tpu_done = None
+      components.vae._dt_uint8_out = None
     t0 = time.perf_counter()
     if (block_state.output_type == "np"
+        and video.device.type == "cpu"
+        and video.dtype == torch.uint8):
+      t1 = time.perf_counter()
+      block_state.videos = video.numpy()
+    elif (block_state.output_type == "np"
         and video.device.type == "cpu"
         and not getattr(getattr(components.video_processor, "config", None), "do_normalize", False)):
       if video.numel() == 0:
@@ -2306,6 +2588,24 @@ def _postprocess_where_decoded(done=lambda: None):
     return components, state
 
   MiniMaxH3VideoDecodeStep.__call__ = __call__
+
+  _orig_audio_call = getattr(MiniMaxH3AudioDecodeStep, "_dt_orig_call", None)
+  if _orig_audio_call is None:
+    _orig_audio_call = MiniMaxH3AudioDecodeStep.__call__
+    MiniMaxH3AudioDecodeStep._dt_orig_call = _orig_audio_call
+
+    @torch.no_grad()
+    def _audio_call(self, components, state):
+      prefetched = _OVERLAPPED_AUDIO.pop("val", None)
+      if prefetched is not None:
+        block_state = self.get_block_state(state)
+        block_state.audio = prefetched
+        block_state.sampling_rate = components.audio_sampling_rate
+        self.set_block_state(state, block_state)
+        return components, state
+      return _orig_audio_call(self, components, state)
+
+    MiniMaxH3AudioDecodeStep.__call__ = _audio_call
 
 
 def _host_decode(vae):
