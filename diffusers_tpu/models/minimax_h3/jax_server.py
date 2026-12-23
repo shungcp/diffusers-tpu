@@ -48,10 +48,10 @@ def parse_args():
   ap.add_argument("--shift", type=float, default=12.0)
   ap.add_argument("--audio-shift", type=float, default=3.0)
   ap.add_argument("--block-q", type=int, default=2048)
-  ap.add_argument("--block-kv", type=int, default=2048,
-                  help="2048 is fastest for ref2va and t2va up to 241 frames; "
-                       "4096 is 3 s faster for lossless 345-frame t2va")
-  ap.add_argument("--pad-sequence-to", type=int, default=128)
+  ap.add_argument("--block-kv", type=int, default=4096,
+                  help="4096 is fastest on v7x and 345-frame t2va (with "
+                       "kv_mask_last_only=1); pass 2048 for shorter clips.")
+  ap.add_argument("--pad-sequence-to", type=int, default=2048)
   ap.add_argument("--full-lane-rope", action=argparse.BooleanOptionalAction,
                   default=True)
   ap.add_argument("--decode-chunk-batch", type=int, default=0)  # 0 = auto
@@ -258,32 +258,69 @@ class Server:
     self._encode_one = encode_one
 
   def _sdpa_build(self):
-    jax, jnp, a, mesh = self.jax, self.jnp, self.a, self.mesh
+    jax, jnp, a, mesh, dit = self.jax, self.jnp, self.a, self.mesh, self.dit
     from diffusers_tpu.kernels import splash as csa
     local = functools.partial(csa.attention, scale=None, block_q=a.block_q,
                               block_kv=a.block_kv, block_kv_compute=a.block_kv,
                               use_fixed_m=True, qk_fp8=a.qk_fp8)
     ma = self.mesh_attention
     from jax.experimental.shard_map import shard_map
+    max_pad = (
+        max(a.text_bucket, a.text_bucket_ref + a.ref_row_bucket)
+        if a.ref_pad_buckets
+        else a.text_bucket
+    )
+    allow_lo = os.environ.get("DT_SPLASH_KV_MASK_LAST_ONLY", "1") == "1"
 
-    def sdpa(q, k, v, kv_len=None):
+    def sdpa(q, k, v, kv_len=None, *, pre_centered_k=False, k_norm_max=None,
+             q_norm_max=None, static_m=None, pre_scaled=False):
+      kw = {}
+      if pre_scaled:
+        kw["pre_scaled"] = True
+      if static_m is not None:
+        kw["static_m"] = static_m
+      elif q_norm_max is not None:
+        kw["q_norm_max"] = q_norm_max
       if kv_len is None:
-        k = k - jnp.mean(k, axis=2, keepdims=True)
+        if not pre_centered_k and static_m is None:
+          k = k - jnp.mean(k, axis=2, keepdims=True)
+        fn = functools.partial(local, **kw) if kw else local
         with jax.default_matmul_precision("default"):
-          return ma._on_mesh(local, mesh, q, k, v, True)
+          return dit.on_tp_mesh(
+              fn, mesh, q, k, v, True,
+              k_norm_max=None if static_m is not None else k_norm_max)
       # Bucketed shape: mean of k over real rows only, padded rows zeroed (so
       # the kernel's fixed-m bound is not raised); kv_len is a replicated scalar.
-      keep = (jnp.arange(k.shape[2]) < kv_len)[None, None, :, None]
-      mean = jnp.sum(jnp.where(keep, k, 0).astype(jnp.float32), axis=2,
-                     keepdims=True) / kv_len
-      k = jnp.where(keep, k - mean.astype(k.dtype), 0)
+      if not pre_centered_k and static_m is None:
+        keep = (jnp.arange(k.shape[2]) < kv_len)[None, None, :, None]
+        mean = jnp.sum(jnp.where(keep, k, 0).astype(jnp.float32), axis=2,
+                       keepdims=True) / kv_len
+        k = jnp.where(keep, k - mean.astype(k.dtype), 0)
+      seq_k = int(k.shape[2])
+      bkv_eff = min(a.block_kv, seq_k)
+      r_k = seq_k % bkv_eff
+      last_len = r_k if r_k else bkv_eff
+      if allow_lo and max_pad > 0 and seq_k >= 2048 and last_len >= max_pad:
+        kw["kv_mask_last_only"] = True
+      fn = functools.partial(local, **kw) if kw else local
       qs, kvs, out_c = ma._partition_specs(mesh, q.shape, True)
       n = jnp.reshape(kv_len, (1,)).astype(jnp.int32)
       with jax.default_matmul_precision("default"):
-        out = shard_map(lambda a, b, c, m: local(a, b, c, kv_len=m[0]),
-                        mesh=mesh, in_specs=(qs, kvs, kvs, self.P()),
-                        out_specs=qs, check_rep=False)(q, k, v, n)
+        if k_norm_max is not None and static_m is None:
+          kn_spec = self.P(dit.tp_axis_name(mesh)) if dit.tp_axis_size(mesh) > 1 else self.P()
+          out = shard_map(
+              lambda a_, b_, c_, m_, kn_: fn(a_, b_, c_, kv_len=m_[0], k_norm_max=kn_),
+              mesh=mesh, in_specs=(qs, kvs, kvs, self.P(), kn_spec),
+              out_specs=qs, check_rep=False)(q, k, v, n, k_norm_max)
+        else:
+          out = shard_map(
+              lambda a_, b_, c_, m_: fn(a_, b_, c_, kv_len=m_[0]),
+              mesh=mesh, in_specs=(qs, kvs, kvs, self.P()),
+              out_specs=qs, check_rep=False)(q, k, v, n)
       return jax.lax.with_sharding_constraint(out, out_c)
+
+    sdpa.accepts_hoisted_kv = True
+    sdpa.accepts_kv_len = True
     self.sdpa = sdpa
 
   def _sparse_sdpa(self, seq, qlen, vs, rpf, window):
@@ -302,18 +339,47 @@ class Server:
     full = len(table) * (-(-seq // bkv))
     if kept == full:
       return None, kept, full
-    local = functools.partial(sparse_splash.attention, scale=None,
+    def _make_sparse_fn(tab_use):
+      loc = functools.partial(sparse_splash.attention, scale=None,
                               block_q=a.block_q, block_kv=a.block_kv,
                               block_kv_compute=a.block_kv, use_fixed_m=True,
-                              qk_fp8=a.qk_fp8, kv_table=table)
-    ma, dense = self.mesh_attention, self.sdpa
+                              qk_fp8=a.qk_fp8, kv_table=tab_use)
+      def _call(q, k, v, *, pre_centered_k=False, k_norm_max=None,
+                q_norm_max=None, static_m=None, pre_scaled=False):
+        if k.shape[2] != seq or q.shape[2] < bq:
+          return dense(q, k, v, pre_centered_k=pre_centered_k,
+                       k_norm_max=k_norm_max, q_norm_max=q_norm_max,
+                       static_m=static_m, pre_scaled=pre_scaled)
+        if not pre_centered_k and static_m is None:
+          k = k - jnp.mean(k, axis=2, keepdims=True)
+        kw = {}
+        if pre_scaled:
+          kw["pre_scaled"] = True
+        if static_m is not None:
+          kw["static_m"] = static_m
+        elif q_norm_max is not None:
+          kw["q_norm_max"] = q_norm_max
+        fn = functools.partial(loc, **kw) if kw else loc
+        with jax.default_matmul_precision("default"):
+          return self.dit.on_tp_mesh(
+              fn, mesh, q, k, v, True,
+              k_norm_max=None if static_m is not None else k_norm_max)
+      return _call
 
-    def sdpa(q, k, v):
-      if q.shape[2] != qlen or k.shape[2] != seq:
-        return dense(q, k, v)          # short token-refiner sequence
-      k = k - jnp.mean(k, axis=2, keepdims=True)
-      with jax.default_matmul_precision("default"):
-        return ma._on_mesh(local, mesh, q, k, v, True)
+    sdpa = _make_sparse_fn(table)
+    sdpa.accepts_hoisted_kv = True
+
+    def _for_slab(s_i, e_i):
+      if s_i % bq != 0:
+        return dense
+      sub_tab = table[s_i // bq : -(-e_i // bq)]
+      kept_i = sum(len(r) for r in sub_tab)
+      full_i = len(sub_tab) * (-(-seq // bkv))
+      if kept_i == full_i:
+        return dense
+      return _make_sparse_fn(sub_tab)
+
+    sdpa.for_slab = _for_slab
     return sdpa, kept, full
 
   def _sparse_table(self, qlen, seq_real, vs, rpf, window, seq_shape):
@@ -335,7 +401,7 @@ class Server:
 
   def _call_sparse_dyn(self, qlen, W):
     """Sparse DiT call: block table, counts, and kv length are all arguments."""
-    key = ("t2va", "sparse_dyn", qlen, W)
+    key = (self.dit_kind or "t2va", "sparse_dyn", qlen, W)
     if key in self.calls:
       return self.calls[key]
     jax, jnp, nnx, a, mesh = self.jax, self.jnp, self.nnx, self.a, self.mesh
@@ -343,27 +409,75 @@ class Server:
     from jax.experimental.shard_map import shard_map
     graphdef, dense, ma, P = self.graphdef, self.sdpa, self.mesh_attention, self.P
 
+    max_pad = (
+        max(a.text_bucket, a.text_bucket_ref + a.ref_row_bucket)
+        if a.ref_pad_buckets
+        else a.text_bucket
+    )
+    allow_lo = os.environ.get("DT_SPLASH_KV_MASK_LAST_ONLY", "1") == "1"
+    bq_sp = min(a.block_q, qlen)
+
     @jax.jit
     def call(state, video, audio, text, t, row_step, token_tags, position_ids,
              video_idx, audio_idx, text_idx, seq_len, text_len, tab, cnt):
-      def attn(q, k, v, kv_len=None):
-        if q.shape[2] != qlen or kv_len is None:
-          return dense(q, k, v, kv_len=kv_len)        # token refiner
-        keep = (jnp.arange(k.shape[2]) < kv_len)[None, None, :, None]
-        mean = jnp.sum(jnp.where(keep, k, 0).astype(jnp.float32), axis=2,
-                       keepdims=True) / kv_len
-        k = jnp.where(keep, k - mean.astype(k.dtype), 0)
-        qs, kvs, out_c = ma._partition_specs(mesh, q.shape, True)
-        n = jnp.reshape(kv_len, (1,)).astype(jnp.int32)
-        local = lambda a_, b_, c_, m_, t_, c2_: sparse_splash.attention(
-            a_, b_, c_, scale=None, block_q=a.block_q, block_kv=a.block_kv,
-            block_kv_compute=a.block_kv, use_fixed_m=True, qk_fp8=a.qk_fp8,
-            kv_table_dyn=(t_, c2_), kv_len=m_[0])
-        with jax.default_matmul_precision("default"):
-          out = shard_map(local, mesh=mesh,
-                          in_specs=(qs, kvs, kvs, P(), P(), P()),
-                          out_specs=qs, check_rep=False)(q, k, v, n, tab, cnt)
-        return jax.lax.with_sharding_constraint(out, out_c)
+      def _make_dyn_attn(tab_use, cnt_use, expect_q):
+        def _fn(q, k, v, kv_len=None, *, pre_centered_k=False, k_norm_max=None,
+                q_norm_max=None, static_m=None, pre_scaled=False):
+          if q.shape[2] != expect_q or kv_len is None:
+            return dense(q, k, v, kv_len=kv_len, pre_centered_k=pre_centered_k,
+                         k_norm_max=k_norm_max, q_norm_max=q_norm_max,
+                         static_m=static_m, pre_scaled=pre_scaled)
+          if not pre_centered_k and static_m is None:
+            keep = (jnp.arange(k.shape[2]) < kv_len)[None, None, :, None]
+            mean = jnp.sum(jnp.where(keep, k, 0).astype(jnp.float32), axis=2,
+                           keepdims=True) / kv_len
+            k = jnp.where(keep, k - mean.astype(k.dtype), 0)
+          seq_k = int(k.shape[2])
+          bkv_eff = min(a.block_kv, seq_k)
+          r_k = seq_k % bkv_eff
+          last_len = r_k if r_k else bkv_eff
+          kv_lo = bool(allow_lo and max_pad > 0 and seq_k >= 2048 and last_len >= max_pad)
+          qs, kvs, out_c = ma._partition_specs(mesh, q.shape, True)
+          n = jnp.reshape(kv_len, (1,)).astype(jnp.int32)
+          kw = {"kv_mask_last_only": kv_lo}
+          if pre_scaled:
+            kw["pre_scaled"] = True
+          if static_m is not None:
+            kw["static_m"] = static_m
+          elif q_norm_max is not None:
+            kw["q_norm_max"] = q_norm_max
+          with jax.default_matmul_precision("default"):
+            if k_norm_max is not None and static_m is None:
+              kn_spec = P(self.dit.tp_axis_name(mesh)) if self.dit.tp_axis_size(mesh) > 1 else P()
+              local_kn = lambda a_, b_, c_, m_, t_, c2_, kn_: sparse_splash.attention(
+                  a_, b_, c_, scale=None, block_q=a.block_q, block_kv=a.block_kv,
+                  block_kv_compute=a.block_kv, use_fixed_m=True, qk_fp8=a.qk_fp8,
+                  kv_table_dyn=(t_, c2_), kv_len=m_[0], k_norm_max=kn_, **kw)
+              out = shard_map(local_kn, mesh=mesh,
+                              in_specs=(qs, kvs, kvs, P(), P(), P(), kn_spec),
+                              out_specs=qs, check_rep=False)(q, k, v, n, tab_use, cnt_use, k_norm_max)
+            else:
+              local = lambda a_, b_, c_, m_, t_, c2_: sparse_splash.attention(
+                  a_, b_, c_, scale=None, block_q=a.block_q, block_kv=a.block_kv,
+                  block_kv_compute=a.block_kv, use_fixed_m=True, qk_fp8=a.qk_fp8,
+                  kv_table_dyn=(t_, c2_), kv_len=m_[0], **kw)
+              out = shard_map(local, mesh=mesh,
+                              in_specs=(qs, kvs, kvs, P(), P(), P()),
+                              out_specs=qs, check_rep=False)(q, k, v, n, tab_use, cnt_use)
+          return jax.lax.with_sharding_constraint(out, out_c)
+        return _fn
+
+      attn = _make_dyn_attn(tab, cnt, qlen)
+      attn.accepts_hoisted_kv = True
+      attn.accepts_kv_len = True
+
+      def _for_slab(s_i, e_i):
+        if s_i % bq_sp != 0:
+          return dense
+        b0, b1 = s_i // bq_sp, -(-e_i // bq_sp)
+        return _make_dyn_attn(tab[:, b0:b1, :], cnt[:, b0:b1], e_i - s_i)
+
+      attn.for_slab = _for_slab
       model = nnx.merge(graphdef, state)
       return model(video, audio, text, t, row_step, token_tags, position_ids,
                    video_idx, audio_idx, text_idx, sdpa=attn, segments=None,
@@ -399,6 +513,15 @@ class Server:
     del lora
     if self.a.fp8:
       dit.quantize_transformer_fp8(self.transformer, mesh=self.mesh)
+    dit.optimize_for_inference(
+        self.transformer,
+        mesh=self.mesh,
+        fuse_qkv=os.environ.get("DT_JAX_FUSE_QKV", "0") == "1",
+        perm_rope=os.environ.get("DT_JAX_PERM_ROPE", "0") == "1",
+        fold_q_scale=os.environ.get("DT_JAX_FOLD_Q_SCALE", "1") == "1",
+        static_fixed_m=os.environ.get("DT_JAX_STATIC_FIXED_M", "1") == "1",
+        qk_fp8=self.a.qk_fp8,
+    )
     self.graphdef, self.state = nnx.split(self.transformer)
     # Copy the time_embedder weights needed by the skip criterion to host, then
     # drop the module itself: it still references the on-chip arrays, which
@@ -447,18 +570,64 @@ class Server:
             leaf = getattr(post_q, k.split(".")[-1])
             leaf.value = jnp.asarray(reader.get_tensor(k)).astype(
                 leaf.value.dtype).reshape(leaf.value.shape)
-    jvae.load_decoder(decoder, params, mesh=mesh)    # tensor parallel so it fits beside the DiT
+    _hbm = (mesh.devices.flat[0].memory_stats() or {}).get("bytes_limit", 0) / 2**30
+    _use_local_vae = (
+        self.dit.tp_axis_size(mesh) > 1
+        and (_hbm == 0 or _hbm >= 24)
+        and os.environ.get("DT_VAE_LOCAL_SHARD_MAP", "1") == "1"
+    )
+    # Replicated ViTDecoder weights are only ~0.62 GiB in BF16 (fits easily
+    # beside the ~7.5 GiB/chip resident DiT) and let each chip decode 1/8 of
+    # the spatial tiles locally inside one `shard_map` with zero ICI collectives.
+    jvae.load_decoder(decoder, params, mesh=None if _use_local_vae else mesh)
     self.dec_graph, self.dec_state = nnx.split(decoder)
     pq_graph, pq_state = nnx.split(post_q)
-    dec_graph, sdpa = self.dec_graph, self.sdpa
+    if _use_local_vae:
+      self.dec_state = jax.device_put(self.dec_state, self.NS(mesh, self.P()))
+      pq_state = jax.device_put(pq_state, self.NS(mesh, self.P()))
+    self._pq_state = pq_state
+    self._use_local_vae = _use_local_vae
+    dec_graph = self.dec_graph
     NS, P = self.NS, self.P
+    from diffusers_tpu.kernels import splash as csa
+    _vbq = int(os.environ.get("DT_VAE_BLOCK_Q", "1024"))
+    _vbkv = int(os.environ.get("DT_VAE_BLOCK_KV", "1024"))
+    _vae_local = functools.partial(
+        csa.attention, scale=None, block_q=_vbq, block_kv=_vbkv,
+        block_kv_compute=_vbkv, use_fixed_m=True, static_m=12.0)
+
+    def vae_sdpa(q, k, v):
+      with jax.default_matmul_precision("default"):
+        return self.dit.on_tp_mesh(_vae_local, mesh, q, k, v, True)
 
     @functools.partial(jax.jit, out_shardings=NS(mesh, P()))
     def decode(state, z, pq=pq_state):
       with jax.default_matmul_precision("highest"):
         z = nnx.merge(pq_graph, pq)(z)
-        return nnx.merge(dec_graph, state)(z, sdpa=sdpa)
+        return nnx.merge(dec_graph, state)(z, sdpa=vae_sdpa)
     self._decode = decode
+    self._decode_sharded_tiles = None
+    if _use_local_vae:
+      from jax.experimental.shard_map import shard_map as _shard_map
+      _tile_ax = self.dit.tp_axis_name(mesh)
+      _sdpa_local_vae = jvae.make_local_sdpa(block_q=_vbq, block_kv=_vbkv)
+
+      @functools.partial(jax.jit, out_shardings=NS(mesh, P(_tile_ax)))
+      def _decode_sharded_tiles(state, pq, stacked):
+        def _local_tiles(st, pqs, local_t):
+          n_loc, b_ch = local_t.shape[:2]
+          flat_z = local_t.reshape((n_loc * b_ch,) + local_t.shape[2:])
+          with jax.default_matmul_precision("highest"):
+            flat_z = nnx.merge(pq_graph, pqs)(flat_z)
+          out = nnx.merge(dec_graph, st)(flat_z, sdpa=_sdpa_local_vae)
+          return out.reshape((n_loc, b_ch) + out.shape[1:])
+
+        return _shard_map(
+            _local_tiles, mesh=mesh,
+            in_specs=(P(), P(), P(_tile_ax)),
+            out_specs=P(_tile_ax), check_rep=False,
+        )(state, pq, stacked)
+      self._decode_sharded_tiles = _decode_sharded_tiles
     self.lat_mean = jnp.asarray(self.vae_cfg["latents_mean"], jnp.float32).reshape(1, -1, 1, 1, 1)
     self.lat_std = jnp.asarray(self.vae_cfg["latents_std"], jnp.float32).reshape(1, -1, 1, 1, 1)
     self.audio_dec = None
@@ -1282,7 +1451,12 @@ class Server:
       return jvae.tiled_decode(
           lambda t_: decode(dec_state, t_), z, tile_px=256,
           overlap_px=a.vae_tile_overlap_px,
-          batch=28 if self.mesh.devices.size > 1 else 4)
+          batch=28 if self.mesh.devices.size > 1 else 4,
+          mesh=self.mesh if self._use_local_vae else None,
+          decode_sharded=(
+              (lambda stacked: self._decode_sharded_tiles(dec_state, self._pq_state, stacked))
+              if self._use_local_vae else None
+          ))
 
     frames_lat = latents.shape[2]
     num_tokens = frames_lat + token_drop

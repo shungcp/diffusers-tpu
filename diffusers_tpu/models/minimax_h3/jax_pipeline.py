@@ -924,6 +924,24 @@ def main():
       args.decode_chunk_batch = 4
       os.environ["DT_DECODE_CHUNK_BATCH"] = "4"
     agnes_moe.install(transformer, args.moe, os.path.join(snapshot, trunk), mesh)
+  _pv_fp8_opt = args.pv_fp8 or os.environ.get("DT_PV_FP8") == "1"
+  _qk_fp8_opt = args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1"
+  dit.optimize_for_inference(
+      transformer,
+      mesh=mesh,
+      fuse_qkv=os.environ.get("DT_JAX_FUSE_QKV", "0") == "1",
+      perm_rope=os.environ.get("DT_JAX_PERM_ROPE", "0") == "1",
+      fold_q_scale=(
+          not args.dense_attention
+          and os.environ.get("DT_JAX_FOLD_Q_SCALE", "1") == "1"
+      ),
+      static_fixed_m=(
+          not args.dense_attention
+          and not _pv_fp8_opt
+          and os.environ.get("DT_JAX_STATIC_FIXED_M", "1") == "1"
+      ),
+      qk_fp8=_qk_fp8_opt,
+  )
   if host is not None:
     _, _probe = nnx.split(transformer)
     _leaves = jax.tree.leaves(_probe)
@@ -954,14 +972,27 @@ def main():
                               qk_fp8=args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1",
                               pv_fp8=_pv_fp8)
 
-    def sdpa(q, k, v):                                    # noqa: F811
+    def sdpa(q, k, v, *, pre_centered_k=False, k_norm_max=None,
+             q_norm_max=None, static_m=None, pre_scaled=False):  # noqa: F811
       # The decode runs under `default_matmul_precision("highest")`, which
       # Mosaic rejects for the Pallas kernel ("Bad lhs type"); the kernel
       # does its own accumulation, so precision is reset for this call only.
-      k = k - jnp.mean(k, axis=2, keepdims=True)
+      if not pre_centered_k and static_m is None:
+        k = k - jnp.mean(k, axis=2, keepdims=True)
+      kw = {}
+      if pre_scaled:
+        kw["pre_scaled"] = True
+      if static_m is not None:
+        kw["static_m"] = static_m
+      elif q_norm_max is not None:
+        kw["q_norm_max"] = q_norm_max
+      fn = functools.partial(local, **kw) if kw else local
       with jax.default_matmul_precision("default"):
-        return dit.on_tp_mesh(local, mesh, q, k, v, True,
-                              keep_heads=args.attn_keep_heads)
+        return dit.on_tp_mesh(fn, mesh, q, k, v, True,
+                              keep_heads=args.attn_keep_heads,
+                              k_norm_max=None if static_m is not None else k_norm_max)
+
+    sdpa.accepts_hoisted_kv = True
 
   # -- block-sparse temporal window (lossy) ------------------------------
   # Same as torchax's `--sparse-window`: from call `--sparse-dense-steps` on,
@@ -1005,15 +1036,30 @@ def main():
           qk_fp8=args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1",
           pv_fp8=_pv_fp8, kv_table=_table)
 
-      def sdpa_sparse(q, k, v):
+      def sdpa_sparse(q, k, v, *, pre_centered_k=False, k_norm_max=None,
+                      q_norm_max=None, static_m=None, pre_scaled=False):
         # The token refiner also calls `sdpa`, over the text alone; the
         # table describes only the packed sequence, so fall back to dense.
         if q.shape[2] != _qlen or k.shape[2] != seq:
-          return sdpa(q, k, v)
-        k = k - jnp.mean(k, axis=2, keepdims=True)
+          return sdpa(q, k, v, pre_centered_k=pre_centered_k,
+                      k_norm_max=k_norm_max, q_norm_max=q_norm_max,
+                      static_m=static_m, pre_scaled=pre_scaled)
+        if not pre_centered_k and static_m is None:
+          k = k - jnp.mean(k, axis=2, keepdims=True)
+        kw = {}
+        if pre_scaled:
+          kw["pre_scaled"] = True
+        if static_m is not None:
+          kw["static_m"] = static_m
+        elif q_norm_max is not None:
+          kw["q_norm_max"] = q_norm_max
+        fn = functools.partial(_local_sp, **kw) if kw else _local_sp
         with jax.default_matmul_precision("default"):
-          return dit.on_tp_mesh(_local_sp, mesh, q, k, v, True,
-                                keep_heads=args.attn_keep_heads)
+          return dit.on_tp_mesh(fn, mesh, q, k, v, True,
+                                keep_heads=args.attn_keep_heads,
+                                k_norm_max=None if static_m is not None else k_norm_max)
+
+      sdpa_sparse.accepts_hoisted_kv = True
 
       def _for_slab(s_i: int, e_i: int):
         if s_i % _bq != 0 or e_i % _bq != 0:
@@ -1027,13 +1073,26 @@ def main():
             qk_fp8=args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1",
             pv_fp8=_pv_fp8, kv_table=sub_table)
 
-        def _call_sub(q, k, v):
+        def _call_sub(q, k, v, *, pre_centered_k=False, k_norm_max=None,
+                      q_norm_max=None, static_m=None, pre_scaled=False):
           if q.shape[2] != (e_i - s_i) or k.shape[2] != seq:
-            return sdpa(q, k, v)
-          k = k - jnp.mean(k, axis=2, keepdims=True)
+            return sdpa(q, k, v, pre_centered_k=pre_centered_k,
+                        k_norm_max=k_norm_max, q_norm_max=q_norm_max,
+                        static_m=static_m, pre_scaled=pre_scaled)
+          if not pre_centered_k and static_m is None:
+            k = k - jnp.mean(k, axis=2, keepdims=True)
+          kw = {}
+          if pre_scaled:
+            kw["pre_scaled"] = True
+          if static_m is not None:
+            kw["static_m"] = static_m
+          elif q_norm_max is not None:
+            kw["q_norm_max"] = q_norm_max
+          fn = functools.partial(_local_sub, **kw) if kw else _local_sub
           with jax.default_matmul_precision("default"):
-            return dit.on_tp_mesh(_local_sub, mesh, q, k, v, True,
-                                  keep_heads=args.attn_keep_heads)
+            return dit.on_tp_mesh(fn, mesh, q, k, v, True,
+                                  keep_heads=args.attn_keep_heads,
+                                  k_norm_max=None if static_m is not None else k_norm_max)
         return _call_sub
 
       sdpa_sparse.for_slab = _for_slab
@@ -1180,9 +1239,29 @@ def main():
   else:
     print(f"  [segments] {segments}", flush=True)
 
+  _precomp_static = (os.environ.get("DT_JAX_PRECOMPUTE_STATIC", "1") == "1"
+                     and host is None)
+
+  @functools.partial(jax.jit, static_argnums=())
+  def prep_static(state, text):
+    model = nnx.merge(graphdef, state)
+    return model.prepare_static(text, position_ids, sdpa=sdpa)
+
   def make_call(attn):
+    if _precomp_static:
+      @functools.partial(jax.jit, static_argnums=())
+      def call(state, video, audio, text, t, mods=None, pre_rope=None,
+               pre_text=None):
+        model = nnx.merge(graphdef, state)
+        return model(video, audio, text, t, row_step, token_tags, position_ids,
+                     video_idx, audio_idx, text_idx, sdpa=attn,
+                     segments=segments, adaln_mods=mods,
+                     precomputed_rope=pre_rope, precomputed_text=pre_text)
+      return call
+
     @functools.partial(jax.jit, static_argnums=())
-    def call(state, video, audio, text, t, mods=None):
+    def call(state, video, audio, text, t, mods=None, pre_rope=None,
+             pre_text=None):
       if host is not None:
         state = jax.tree.map(jax.device_put, state, state_dev)
       model = nnx.merge(graphdef, state)
@@ -1204,9 +1283,12 @@ def main():
     warm = time.perf_counter()
     tt0 = step_levels(0)
     v0, a0 = video, audio
+    w_rope, w_text = (prep_static(state, prompt_embeds)
+                      if _precomp_static else (None, None))
     for _ in range(2):
       dv, da = call(state, v0, a0, prompt_embeds, tt0,
-                    None if adaln_mods is None else adaln_mods[0])
+                    None if adaln_mods is None else adaln_mods[0],
+                    w_rope, w_text)
       v0 = video_step(v0, dv, 0)
       a0 = scheduler_step(a0, da, float(timesteps[0]), float(sigmas[0]),
                           float(sigmas[1]))
@@ -1217,9 +1299,10 @@ def main():
       # request's sparse calls see (otherwise they recompile mid-request).
       jax.block_until_ready(call_sparse(
           state, v0, a0, prompt_embeds, tt0,
-          None if adaln_mods is None else adaln_mods[0]))
+          None if adaln_mods is None else adaln_mods[0],
+          w_rope, w_text))
     print(f"  warmup {time.perf_counter() - warm:.1f}s", flush=True)
-    del v0, a0, dv, da
+    del v0, a0, dv, da, w_rope, w_text
 
   # `generate:` times the request, not the process (no weight loading or saving).
   # -- step cache (lossy) ----------------------------------------------
@@ -1266,6 +1349,8 @@ def main():
       cache = {"last_mod": None, "last_out": None, "drift": 0.0, "skipped": 0}
     began_request = time.perf_counter()
     began_denoise = time.perf_counter()
+    pre_rope, pre_text = (prep_static(state, prompt_embeds)
+                          if _precomp_static else (None, None))
     _prof = os.environ.get("H3_PROFILE_DIR") or args.profile_dir
     _prof_step = int(os.environ.get("H3_PROFILE_STEP", args.profile_step))
     for i, t in enumerate(timesteps):
@@ -1317,7 +1402,8 @@ def main():
         fn = (call_sparse if call_sparse is not None
               and i >= args.sparse_dense_steps else call)
         dv, da = fn(state, video, audio, prompt_embeds, tt,
-                    None if adaln_mods is None else adaln_mods[i])
+                    None if adaln_mods is None else adaln_mods[i],
+                    pre_rope, pre_text)
         if cache is not None:
           cache["last_out"] = (dv, da)
       video = video_step(video, dv, i)
@@ -1459,18 +1545,68 @@ def main():
         # it has no effect on a bfloat16 decode.
         with jax.default_matmul_precision("highest"):
           z = nnx.merge(pq_graph, pq)(z)
-          return nnx.merge(dec_graph, state)(z, sdpa=sdpa)
+        if dec_dtype == jnp.float32:
+          with jax.default_matmul_precision("highest"):
+            return nnx.merge(dec_graph, state)(z, sdpa=sdpa)
+        return nnx.merge(dec_graph, state)(z, sdpa=sdpa)
+
+      # When tile_shard is on, keep all 36 VAE transformer blocks strictly
+      # device-local inside one `shard_map` with a local SplashAttention kernel
+      # (eliminates ~360 cross-chip ICI all-to-alls and folds tile*chunk*heads
+      # into one pallas_call).
+      _use_local_vae = (
+          tile_shard
+          and not args.dense_attention
+          and dit.tp_axis_size(mesh) > 1
+          and os.environ.get("DT_VAE_LOCAL_SHARD_MAP", "1") == "1"
+      )
+      if _use_local_vae:
+        from jax.experimental.shard_map import shard_map as _shard_map
+        _tile_ax = dit.tp_axis_name(mesh)
+        _vae_bq = int(os.environ.get("DT_VAE_BLOCK_Q", "1024"))
+        _vae_bkv = int(os.environ.get("DT_VAE_BLOCK_KV", "1024"))
+        sdpa_vae = jvae.make_local_sdpa(block_q=_vae_bq, block_kv=_vae_bkv)
+
+        @functools.partial(
+            jax.jit, out_shardings=NamedSharding(mesh, P(_tile_ax))
+        )
+        def _decode_sharded_tiles(state, pq, stacked):
+          def _local_tiles(st, pqs, local_t):
+            n_loc, b_ch = local_t.shape[:2]
+            flat_z = local_t.reshape((n_loc * b_ch,) + local_t.shape[2:])
+            with jax.default_matmul_precision("highest"):
+              flat_z = nnx.merge(pq_graph, pqs)(flat_z)
+            if dec_dtype == jnp.float32:
+              with jax.default_matmul_precision("highest"):
+                out = nnx.merge(dec_graph, st)(flat_z, sdpa=sdpa_vae)
+            else:
+              out = nnx.merge(dec_graph, st)(flat_z, sdpa=sdpa_vae)
+            return out.reshape((n_loc, b_ch) + out.shape[1:])
+
+          return _shard_map(
+              _local_tiles,
+              mesh=mesh,
+              in_specs=(P(), P(), P(_tile_ax)),
+              out_specs=P(_tile_ax),
+              check_rep=False,
+          )(state, pq, stacked)
       # -- spatial tiling ---------------------------------------------------
       # The reference decodes each clip in 256x256 pixel tiles with a 64-pixel
       # minimum overlap and blends them; the released frames depend on this,
       # so whole-frame decoding would change the output. The geometry lives in
       # `jax_vae`. --vae-tile-batch N vmaps N tiles per call (same arithmetic).
       def decode_tiled(state, z):
-        return jvae.tiled_decode(lambda t: decode(state, t), z,
-                                 tile_px=args.vae_tile_px,
-                                 overlap_px=args.vae_tile_overlap_px,
-                                 batch=args.vae_tile_batch,
-                                 mesh=mesh if tile_shard else None)
+        return jvae.tiled_decode(
+            lambda t: decode(state, t), z,
+            tile_px=args.vae_tile_px,
+            overlap_px=args.vae_tile_overlap_px,
+            batch=args.vae_tile_batch,
+            mesh=mesh if tile_shard else None,
+            decode_sharded=(
+                (lambda stacked: _decode_sharded_tiles(state, pq_state, stacked))
+                if _use_local_vae else None
+            ),
+        )
 
       @functools.partial(
           jax.jit,
@@ -1523,6 +1659,43 @@ def main():
         res = jnp.concatenate(pieces, axis=2)
         return res[:, :, :-p_frames] if p_frames else res
 
+      _u8_out_sharding = (
+          jax.sharding.NamedSharding(
+              mesh, jax.sharding.PartitionSpec(None, _tile_ax)
+          )
+          if (tile_shard and (args.height * args.width * 3) % dit.tp_axis_size(mesh) == 0)
+          else jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+      )
+
+      @functools.partial(
+          jax.jit,
+          static_argnums=(1, 2, 3, 4, 5, 6),
+          out_shardings=_u8_out_sharding,
+      )
+      def _assemble_chunks_uint8(outs, n_chunks, t_drop, c_frames, p_pad,
+                                 f_overlap, p_frames):
+        # Fuses temporal chunk assembly with ImageNet un-normalisation + uint8
+        # cast and keeps the output height-sharded across chips (avoiding the
+        # 2.1 GB bf16 intermediate and the 1.07 GB ICI all-gather).
+        pieces = []
+        carry = None
+        for i in range(n_chunks):
+          out = outs[i:i + 1]
+          for j in range(int(t_drop > 0) + 1):
+            f = j * c_frames
+            piece = out[:, :, f:f + c_frames][:, :, p_pad:]
+            if j == 0:
+              done = piece if carry is None else blend(carry, piece, f_overlap)
+              pieces.append(done)
+            else:
+              carry = piece
+        if carry is not None:
+          pieces.append(carry)
+        res = jnp.concatenate(pieces, axis=2)
+        if p_frames:
+          res = res[:, :, :-p_frames]
+        return uint8_frames(res)
+
       # Temporal chunking bounds attention and intermediates (the decoder is a
       # 36-layer transformer over one token per latent voxel). The chunk size
       # is fixed by the VAE geometry at `tokens_chunk + token_overlap` latents;
@@ -1547,10 +1720,11 @@ def main():
             jnp.concatenate([latents[:, :, :WARM_CHUNK]] * _cb,
                             axis=0).astype(dec_dtype))
         jax.block_until_ready(_w_out)
-        # The fused path holds every decoded chunk in HBM at once: 12.5 GB at
-        # 480p/362, which a 32 GB v6e chip with the DiT still resident
-        # (`--runs 2`) cannot spare. Large-HBM chips only (v7x).
-        if not _small_hbm:
+        # The fused path holds every decoded chunk in HBM at once; on 32 GiB
+        # v6e this fits cleanly once the DiT is freed (`DT_KEEP_DIT != 1`),
+        # and is skipped only when the DiT stays resident (`--runs > 1`).
+        _small_hbm_keep = _small_hbm and os.environ.get("DT_KEEP_DIT") == "1"
+        if not _small_hbm_keep and not (mesh.devices.size == 1 and _small_hbm):
           _f_lat = latents.shape[2]
           _n_tok = _f_lat + 3
           _p_tok = (-_n_tok) % 5
@@ -1563,11 +1737,10 @@ def main():
                 _pack_chunk_group(latents, _g0, _cb, _n_chk, 5, 2, _p_tok))
           _w_outs = jnp.concatenate(
               [_w_out] * (-(-_n_chk // _cb)), axis=0)[:_n_chk]
-          _w_frames = _assemble_chunks(
-              _w_outs, _n_chk, 3, 20, 3, 5, _p_frm)
-          jax.block_until_ready(_frames_to_uint8(_w_frames))
-          del _w_outs, _w_frames
-        elif not (len(devices) == 1 and _small_hbm):
+          jax.block_until_ready(
+              _assemble_chunks_uint8(_w_outs, _n_chk, 3, 20, 3, 5, _p_frm))
+          del _w_outs
+        elif not (mesh.devices.size == 1 and _small_hbm):
           # The uint8 conversion is a program of its own (71 s to compile
           # at 768p): compile it here, outside `generate`, on input laid out
           # as the decoder leaves it (rows split across chips).
@@ -1639,7 +1812,9 @@ def main():
         cap=_cap)
     print(f"  decode: {num_chunks} chunks, {chunk_batch} per call", flush=True)
 
-    if not host_pieces and not dt_timing and not _small_hbm:
+    _small_hbm_keep = _small_hbm and os.environ.get("DT_KEEP_DIT") == "1"
+    _frames_is_u8 = False
+    if not host_pieces and not dt_timing and not _small_hbm_keep:
       out_groups = []
       for i in range(0, num_chunks, chunk_batch):
         zs_cat = _pack_chunk_group(
@@ -1652,10 +1827,11 @@ def main():
       pad_frames = sum(
           intra_tail if intra_tail and (frames_lat + k) % tokens_chunk == 0 else ratio
           for k in range(pad_tokens)) if pad_tokens else 0
-      frames = _assemble_chunks(
+      frames = _assemble_chunks_uint8(
           all_outs, num_chunks, token_drop, chunk_frames, pre_pad,
           frame_overlap, pad_frames)
       frames = jax.block_until_ready(frames)
+      _frames_is_u8 = True
       del out_groups, all_outs
     else:
       z = latents
@@ -1731,7 +1907,8 @@ def main():
               + f"  (first {per_call[0]:.2f}s, median of rest "
               + f"{sorted(per_call[1:])[len(per_call[1:]) // 2]:.2f}s)"
               if len(per_call) > 1 else "", flush=True)
-    print(f"  decode: {frames_lat} latents -> {frames.shape[2]} frames "
+    n_out_frames = frames.shape[0] if _frames_is_u8 else frames.shape[2]
+    print(f"  decode: {frames_lat} latents -> {n_out_frames} frames "
           f"({num_chunks} chunks of {tokens_chunk}+{tok_overlap} latents, "
           f"overlap {frame_overlap} frames)", flush=True)
 
@@ -1753,6 +1930,11 @@ def main():
         out_frames[_a:_a + 16] = np.round(
             np.transpose(_c, (1, 2, 3, 0)) * 255.0).astype(np.uint8)
       frames = out_frames
+    elif _frames_is_u8:
+      frames = to_host_numpy(frames).reshape(
+          (n_out_frames, args.height, args.width, 3)
+      )
+      mesh_ctx.__exit__(None, None, None)
     else:
       # uint8 on TPU, matching the torch pipeline's output (4x smaller PCIe transfer).
       _shape = (frames.shape[2], frames.shape[3], frames.shape[4], frames.shape[1])

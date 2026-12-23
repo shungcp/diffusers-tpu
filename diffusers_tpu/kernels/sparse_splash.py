@@ -35,6 +35,7 @@ The host-side derivation of the fixed-m bound lives in
 
 import functools
 import math
+import os
 from typing import Any
 
 import jax
@@ -50,6 +51,26 @@ from . import fp8_cast
 DEFAULT_MASK_VALUE = -0.7 * float(np.finfo(np.dtype("float32")).max)
 NUM_SUBLANES = 8
 NT_DIM_NUMBERS = (((1,), (1,)), ((), ()))
+
+
+def _use_vmem_scratch_default() -> bool:
+  return os.environ.get("DT_SPLASH_VMEM_SCRATCH", "1") == "1"
+
+
+def _use_cost_estimate_default() -> bool:
+  return os.environ.get("DT_SPLASH_COST_ESTIMATE", "1") == "1"
+
+
+def _use_parallel_q_default() -> bool:
+  return os.environ.get("DT_SPLASH_PARALLEL_Q", "1") == "1"
+
+
+def _use_in_vmem_transpose_default() -> bool:
+  return os.environ.get("DT_SPLASH_IN_VMEM_T", "1") == "1"
+
+
+def _fixed_only_mode_default() -> str:
+  return os.environ.get("DT_SPLASH_FIXED_ONLY", "0").strip().lower()
 
 
 @functools.cache
@@ -125,8 +146,13 @@ def _flash_attention_kernel(
     use_fixed_m: bool,
     emit_residuals: bool,
     dynamic_kv: bool = False,
+    kv_mask_last_only: bool = False,
     pv_fp8: bool = False,
     pv_recenter: float = fixed_m_bound.FIXED_M_RECENTER_E5M2,
+    use_vmem_scratch: bool = False,
+    fixed_m_only: bool = False,
+    transpose_out: bool = False,
+    static_m: float | None = None,
 ) -> None:
   """Hybrid fixed-m / online-softmax flash attention over one (h, i) tile.
 
@@ -149,11 +175,17 @@ def _flash_attention_kernel(
   recenter = pv_recenter if pv_fp8 else fixed_m_bound.FIXED_M_RECENTER
   c_online = fixed_m_bound.FIXED_M_RECENTER_E5M2 if pv_fp8 else 0.0
   v_scale_row = 3 if dynamic_kv else 2
-  # Pallas passes inputs then outputs positionally. The first three
-  # "outputs" are the cross-j (m, l, o) scratch, declared as outputs with
-  # constant index maps so they persist across the j sweep; the rest are
-  # the real outputs, whose count depends on ``emit_residuals``.
-  m_scratch_ref, l_scratch_ref, o_scratch_ref, *out_refs = refs
+  # Pallas passes inputs, then outputs, then scratch refs positionally.
+  # When `use_vmem_scratch` is True, `(m, l, o)` live in explicit `pltpu.VMEM`
+  # scratch_shapes (after `out_refs`) instead of dummy HBM outputs.
+  drop_m_scratch = fixed_m_only and use_vmem_scratch and not emit_residuals
+  if drop_m_scratch:
+    *out_refs, l_scratch_ref, o_scratch_ref = refs
+    m_scratch_ref = None
+  elif use_vmem_scratch:
+    *out_refs, m_scratch_ref, l_scratch_ref, o_scratch_ref = refs
+  else:
+    m_scratch_ref, l_scratch_ref, o_scratch_ref, *out_refs = refs
   head_dim_v_repeats, rem = divmod(head_dim_v, NUM_SUBLANES)
   if rem != 0:
     raise NotImplementedError(
@@ -173,39 +205,40 @@ def _flash_attention_kernel(
 
   # Per-head dispatch via scalar prefetch; branch at body level only
   # (per-step conditionals are far more expensive).
-  is_fixed = mk_ref[1, h] > 0.5 if use_fixed_m else False
+  is_fixed = True if fixed_m_only else (mk_ref[1, h] > 0.5 if use_fixed_m else False)
 
   @pl.when(j == 0)
   def init():
     o_scratch_ref[...] = jnp.zeros_like(o_scratch_ref)
     l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
-    if use_fixed_m:
+    if not drop_m_scratch:
+      if use_fixed_m:
 
-      @pl.when(is_fixed)
-      def init_fixed():
-        # m = the head's integral Cauchy-Schwarz bound, prefetched as a
-        # scalar. Deriving it per q-row in-kernel would expand the whole
-        # (bq, head_dim) tile to f32 and reduce it on every (head,
-        # q-block) — costly in bf16 and far worse when q_ref is e4m3.
-        # The per-head max is a valid m for every row in the tile: the
-        # eligibility gate already bounds it inside the no-flush window
-        # (see FIXED_M_SAFE_BOUND), and m is a common scale that
-        # cancels in o/l. Stored as (m - C) so the hot loop stays
-        # exp2(qk - m), or (m + c_online - recenter) for pv_fp8 so the
-        # online last-block transition aligns scales identically.
-        m_init = (
-            mk_ref[0, h] + (c_online - recenter)
-            if pv_fp8
-            else mk_ref[0, h] - fixed_m_bound.FIXED_M_RECENTER
-        )
-        m_scratch_ref[...] = jnp.full_like(m_scratch_ref, m_init)
+        @pl.when(is_fixed)
+        def init_fixed():
+          # m = the head's integral Cauchy-Schwarz bound, prefetched as a
+          # scalar. Deriving it per q-row in-kernel would expand the whole
+          # (bq, head_dim) tile to f32 and reduce it on every (head,
+          # q-block) — costly in bf16 and far worse when q_ref is e4m3.
+          # The per-head max is a valid m for every row in the tile: the
+          # eligibility gate already bounds it inside the no-flush window
+          # (see FIXED_M_SAFE_BOUND), and m is a common scale that
+          # cancels in o/l. Stored as (m - C) so the hot loop stays
+          # exp2(qk - m), or (m + c_online - recenter) for pv_fp8 so the
+          # online last-block transition aligns scales identically.
+          m_init = (
+              mk_ref[0, h] + (c_online - recenter)
+              if pv_fp8
+              else mk_ref[0, h] - fixed_m_bound.FIXED_M_RECENTER
+          )
+          m_scratch_ref[...] = jnp.full_like(m_scratch_ref, m_init)
 
-      @pl.when(jnp.logical_not(is_fixed))
-      def init_online():
+        @pl.when(jnp.logical_not(is_fixed))
+        def init_online():
+          m_scratch_ref[...] = jnp.full_like(m_scratch_ref, mask_value)
+
+      else:
         m_scratch_ref[...] = jnp.full_like(m_scratch_ref, mask_value)
-
-    else:
-      m_scratch_ref[...] = jnp.full_like(m_scratch_ref, mask_value)
 
   def _update(slice_k, fixed: bool, mask_start=None):
     """One KV sub-block update; ``fixed`` selects the softmax variant.
@@ -227,11 +260,12 @@ def _flash_attention_kernel(
       qk = jnp.where(pos < mk_ref[2, 0].astype(jnp.int32), qk, mask_value)
 
     if fixed:
-      # Fixed m is a per-head constant: no reduce_max and no alpha
-      # rescale — plain accumulate at scale 2^-m. Read it from scalar
-      # prefetch, not m_scratch: the scratch tile is (NUM_SUBLANES, bq)
-      # f32 and only row 0 carries information.
-      s_curr = _exp2(qk - (mk_ref[0, h] - recenter))
+      m_shift = (
+          float(static_m - recenter)
+          if static_m is not None
+          else (mk_ref[0, h] - recenter)
+      )
+      s_curr = _exp2(qk - m_shift)
       s_cast = s_curr.astype(jnp.float8_e5m2 if pv_fp8 else jnp.bfloat16)
       # l comes from an f32 VPU reduce, not the textbook "append a ones
       # row to V and read l out of the PV matmul": s never leaves VREGs,
@@ -311,42 +345,109 @@ def _flash_attention_kernel(
         lax.fori_loop(0, iters - 1, body, None, unroll=True)
         last_compute_body(iters - 1)
 
-  # dynamic_kv: a non-last block reaching past the runtime kv length runs
-  # the masked online body for every head (same as the splash kernel).
-  if dynamic_kv:
-    has_pad = (kv_block + 1) * bkv > mk_ref[2, 0].astype(jnp.int32)
-    clean = jnp.logical_not(has_pad)
-
-    @pl.when(live & jnp.logical_not(last_kv) & has_pad)
-    def body_masked():
-      _run_main(compute_masked)
-  else:
-    clean = True
-
-  if use_fixed_m:
+  if fixed_m_only:
     compute_fixed = _compute_body(True)
 
-    @pl.when(live & jnp.logical_not(last_kv) & clean & is_fixed)
-    def body_fixed():
-      _run_main(compute_fixed)
+    def compute_fixed_masked(kv_compute_index, _):
+      start = kv_compute_index * bkv_compute
+      _update(pl.ds(start, bkv_compute), True, mask_start=kv_block * bkv + start)
 
-    @pl.when(live & jnp.logical_not(last_kv) & clean & jnp.logical_not(is_fixed))
-    def body_online():
-      _run_main(compute_online)
+    def last_compute_fixed(kv_compute_index):
+      slice_len = kv_seq_len % bkv_compute
+      start = kv_compute_index * bkv_compute
+      _update(
+          pl.ds(start, slice_len),
+          True,
+          mask_start=(kv_block * bkv + start) if dynamic_kv else None,
+      )
 
+    def _run_last_fixed():
+      body_f = compute_fixed_masked if dynamic_kv else compute_fixed
+      if kv_seq_len % bkv == 0:
+        lax.fori_loop(0, bkv // bkv_compute, body_f, None, unroll=True)
+      else:
+        remain = kv_seq_len % bkv
+        iters = (remain + bkv_compute - 1) // bkv_compute
+        if remain % bkv_compute == 0:
+          lax.fori_loop(0, iters, body_f, None, unroll=True)
+        else:
+          lax.fori_loop(0, iters - 1, body_f, None, unroll=True)
+          last_compute_fixed(iters - 1)
+
+    if dynamic_kv and not kv_mask_last_only:
+      has_pad = (kv_block + 1) * bkv > mk_ref[2, 0].astype(jnp.int32)
+
+      @pl.when(live & jnp.logical_not(last_kv) & has_pad)
+      def body_fixed_dyn_masked():
+        _run_main(compute_fixed_masked)
+
+      @pl.when(live & jnp.logical_not(last_kv) & jnp.logical_not(has_pad))
+      def body_fixed_dyn_clean():
+        _run_main(compute_fixed)
+
+      @pl.when(live & last_kv)
+      def last_body_fixed_dyn():
+        _run_last_fixed()
+    elif dynamic_kv:
+
+      @pl.when(live & jnp.logical_not(last_kv))
+      def body_fixed_last_only():
+        _run_main(compute_fixed)
+
+      @pl.when(live & last_kv)
+      def last_body_fixed_last_only():
+        _run_last_fixed()
+    elif kv_seq_len % bkv == 0:
+
+      @pl.when(live)
+      def body_fixed_only_all():
+        _run_main(compute_fixed)
+    else:
+
+      @pl.when(live & jnp.logical_not(last_kv))
+      def body_fixed_only():
+        _run_main(compute_fixed)
+
+      @pl.when(live & last_kv)
+      def last_body_fixed_only():
+        _run_last_fixed()
   else:
+    # dynamic_kv: a non-last block reaching past the runtime kv length runs
+    # the masked online body for every head (same as the splash kernel).
+    if dynamic_kv and not kv_mask_last_only:
+      has_pad = (kv_block + 1) * bkv > mk_ref[2, 0].astype(jnp.int32)
+      clean = jnp.logical_not(has_pad)
 
-    @pl.when(live & jnp.logical_not(last_kv) & clean)
-    def body():
-      _run_main(compute_online)
+      @pl.when(live & jnp.logical_not(last_kv) & has_pad)
+      def body_masked():
+        _run_main(compute_masked)
+    else:
+      clean = True
 
-  # Last KV block runs online for EVERY head (exact: fixed heads arrive at
-  # scale 2^-m with m_scratch=m, which alpha-rescale absorbs). Must be a
-  # single body: a dual fixed+online last branch degrades the Mosaic
-  # schedule ~2.5x at most KV edge widths.
-  @pl.when(live & last_kv)
-  def last_body():
-    _run_last()
+    if use_fixed_m:
+      compute_fixed = _compute_body(True)
+
+      @pl.when(live & jnp.logical_not(last_kv) & clean & is_fixed)
+      def body_fixed():
+        _run_main(compute_fixed)
+
+      @pl.when(live & jnp.logical_not(last_kv) & clean & jnp.logical_not(is_fixed))
+      def body_online():
+        _run_main(compute_online)
+
+    else:
+
+      @pl.when(live & jnp.logical_not(last_kv) & clean)
+      def body():
+        _run_main(compute_online)
+
+    # Last KV block runs online for EVERY head (exact: fixed heads arrive at
+    # scale 2^-m with m_scratch=m, which alpha-rescale absorbs). Must be a
+    # single body: a dual fixed+online last branch degrades the Mosaic
+    # schedule ~2.5x at most KV edge widths.
+    @pl.when(live & last_kv)
+    def last_body():
+      _run_last()
 
   @pl.when(j == grid_width - 1)
   def end():
@@ -369,7 +470,8 @@ def _flash_attention_kernel(
       l = l_scratch_ref[...]
       num = mk_ref[v_scale_row, h] if pv_fp8 else 1.0
       l_inv = jnp.concatenate([num / l] * head_dim_v_repeats, axis=0)
-      o_ref[...] = (o_scratch_ref[...] * l_inv).astype(o_ref.dtype)
+      o_norm = (o_scratch_ref[...] * l_inv).astype(o_ref.dtype)
+      o_ref[...] = o_norm.T if transpose_out else o_norm
 
 
 def _splash_attention_forward(
@@ -389,6 +491,12 @@ def _splash_attention_forward(
     kv_table: np.ndarray | None = None,
     kv_table_dyn=None,
     dynamic_kv: bool = False,
+    kv_mask_last_only: bool = False,
+    use_vmem_scratch: bool = False,
+    use_cost_estimate: bool | None = None,
+    fixed_m_only: bool = False,
+    transpose_out: bool = False,
+    static_m: float | None = None,
 ):
   """Runs the fused splash kernel over ``(heads, seq, dim)`` q/k/v.
 
@@ -450,6 +558,9 @@ def _splash_attention_forward(
   def out_index_map(h, i, j, *_):
     return (h, 0, i)
 
+  def out_index_map_t(h, i, j, *_):
+    return (h, i, 0)
+
   in_specs = [
       pl.BlockSpec((None, bq, head_dim_qk), q_index_map),
       pl.BlockSpec((None, bkv, head_dim_qk), kv_index_map),
@@ -487,24 +598,53 @@ def _splash_attention_forward(
   # head); the rest are the real per-head outputs. Normalized o keeps
   # q.dtype; residual o is f32 (it is merged before any downcast).
   o_out_dtype = jnp.float32 if emit_residuals else compute_dtype
-  out_shapes = [
-      jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
-      jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
-      jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
-  ]
-  out_specs = [
-      pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
-      pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
-      pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
-  ]
-  # Index of the first REAL output, after the scratch block above.
-  first_out = len(out_shapes)
-  out_shapes.append(
-      jax.ShapeDtypeStruct(
-          (num_q_heads, head_dim_v, actual_q_seq_len), o_out_dtype
-      )
+  do_transpose_out = bool(
+      transpose_out and not emit_residuals and head_dim_v % 128 == 0
+      and bq % NUM_SUBLANES == 0
   )
-  out_specs.append(pl.BlockSpec((None, head_dim_v, bq), out_index_map))
+  drop_m_scratch = fixed_m_only and use_vmem_scratch and not emit_residuals
+  if use_vmem_scratch:
+    out_shapes = []
+    out_specs = []
+    if drop_m_scratch:
+      scratch_shapes = [
+          pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+          pltpu.VMEM((head_dim_v, bq), jnp.float32),
+      ]
+    else:
+      scratch_shapes = [
+          pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+          pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+          pltpu.VMEM((head_dim_v, bq), jnp.float32),
+      ]
+  else:
+    out_shapes = [
+        jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
+        jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
+        jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
+    ]
+    out_specs = [
+        pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
+        pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
+        pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
+    ]
+    scratch_shapes = None
+  # Index of the first REAL output, after any HBM scratch block above.
+  first_out = len(out_shapes)
+  if do_transpose_out:
+    out_shapes.append(
+        jax.ShapeDtypeStruct(
+            (num_q_heads, actual_q_seq_len, head_dim_v), o_out_dtype
+        )
+    )
+    out_specs.append(pl.BlockSpec((None, bq, head_dim_v), out_index_map_t))
+  else:
+    out_shapes.append(
+        jax.ShapeDtypeStruct(
+            (num_q_heads, head_dim_v, actual_q_seq_len), o_out_dtype
+        )
+    )
+    out_specs.append(pl.BlockSpec((None, head_dim_v, bq), out_index_map))
   if emit_residuals:
     # Extra per-head running max / sum, broadcast over the sublane axis.
     out_shapes += [
@@ -524,6 +664,51 @@ def _splash_attention_forward(
   grid_height = num_q_blocks
   grid = (num_q_heads, grid_height, grid_width)
 
+  grid_spec_kwargs: dict[str, Any] = {
+      "num_scalar_prefetch": 4,
+      "in_specs": in_specs,
+      "out_specs": out_specs,
+      "grid": grid,
+  }
+  if scratch_shapes is not None:
+    grid_spec_kwargs["scratch_shapes"] = scratch_shapes
+
+  emit_cost = (
+      _use_cost_estimate_default()
+      if use_cost_estimate is None
+      else use_cost_estimate
+  )
+  pallas_kwargs: dict[str, Any] = {}
+  if emit_cost:
+    if kv_table_dyn is None:
+      active_pairs = sum(int(counts[hc].sum()) for hc in head_class)
+      total_pairs = max(1, num_q_heads * num_q_blocks * num_kv_blocks)
+      density = min(1.0, active_pairs / total_pairs)
+    else:
+      density = min(1.0, grid_width / max(1, num_kv_blocks))
+    attn_flops = int(
+        2
+        * num_q_heads
+        * actual_q_seq_len
+        * actual_kv_seq_len
+        * (head_dim_qk + head_dim_v)
+        * density
+    )
+    attn_transcendentals = int(
+        num_q_heads * actual_q_seq_len * actual_kv_seq_len * density
+    )
+    attn_bytes = int(
+        num_q_heads * actual_q_seq_len * head_dim_qk * q.dtype.itemsize
+        + num_kv_heads * actual_kv_seq_len * head_dim_qk * k.dtype.itemsize * density
+        + num_kv_heads * actual_kv_seq_len * head_dim_v * v.dtype.itemsize * density
+        + num_q_heads * actual_q_seq_len * head_dim_v * jnp.dtype(o_out_dtype).itemsize
+    )
+    pallas_kwargs["cost_estimate"] = pl.CostEstimate(
+        flops=max(1, attn_flops),
+        transcendentals=max(1, attn_transcendentals),
+        bytes_accessed=max(1, attn_bytes),
+    )
+
   all_out = pl.pallas_call(
       functools.partial(
           _flash_attention_kernel,
@@ -536,21 +721,26 @@ def _splash_attention_forward(
           use_fixed_m=use_fixed_m,
           emit_residuals=emit_residuals,
           dynamic_kv=dynamic_kv,
+          kv_mask_last_only=kv_mask_last_only,
           pv_fp8=pv_fp8,
           pv_recenter=pv_recenter,
+          use_vmem_scratch=use_vmem_scratch,
+          fixed_m_only=fixed_m_only,
+          transpose_out=do_transpose_out,
+          static_m=static_m,
       ),
-      grid_spec=pltpu.PrefetchScalarGridSpec(
-          num_scalar_prefetch=4,
-          in_specs=in_specs,
-          out_specs=out_specs,
-          grid=grid,
-      ),
+      grid_spec=pltpu.PrefetchScalarGridSpec(**grid_spec_kwargs),
       compiler_params=pltpu.CompilerParams(
-          dimension_semantics=("parallel", "arbitrary", "arbitrary"),
+          dimension_semantics=(
+              ("parallel", "parallel", "arbitrary")
+              if (use_vmem_scratch and _use_parallel_q_default())
+              else ("parallel", "arbitrary", "arbitrary")
+          ),
           flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
           vmem_limit_bytes=_splash_vmem_limit_bytes(),
       ),
       out_shape=out_shapes,
+      **pallas_kwargs,
   )(*operands)
   if emit_residuals:
     return all_out[first_out], all_out[first_out + 1], all_out[first_out + 2]
@@ -603,6 +793,15 @@ def attention(
     kv_table=None,
     kv_table_dyn=None,
     kv_len=None,
+    kv_mask_last_only: bool = False,
+    use_vmem_scratch: bool | None = None,
+    use_cost_estimate: bool | None = None,
+    pre_scaled: bool = False,
+    k_norm_max: jax.Array | None = None,
+    q_norm_max: jax.Array | float | None = None,
+    static_m: float | None = None,
+    fixed_m_only: bool | str | None = None,
+    transpose_out: bool | None = None,
 ) -> jax.Array:
   """Device-local custom splash attention, normalized.
 
@@ -629,9 +828,10 @@ def attention(
   Returns:
     ``(B, heads, seq_q, dim)`` in ``query``'s dtype.
   """
-  scale_factor = 1.0 / math.sqrt(query.shape[-1]) if scale is None else scale
-  # Fuse scale + log2(e) for exp2-based softmax
-  query = query * scale_factor * fixed_m_bound.LOG2_E
+  if not pre_scaled:
+    scale_factor = 1.0 / math.sqrt(query.shape[-1]) if scale is None else scale
+    # Fuse scale + log2(e) for exp2-based softmax
+    query = query * scale_factor * fixed_m_bound.LOG2_E
 
   # Per-head fixed-m operands over the local shard. Computed
   # unconditionally; XLA drops it when unused. For pv_fp8, the exact CS
@@ -644,7 +844,20 @@ def attention(
       if pv_fp8
       else fixed_m_bound.FIXED_M_SAFE_BOUND
   )
-  mk_arr = fixed_m_bound.fixed_m_operands(query, key, gate=gate)
+  use_static_m = (
+      static_m is not None
+      and use_fixed_m
+      and not pv_fp8
+  )
+  if use_static_m:
+    mk_arr = jnp.broadcast_to(
+        jnp.array([[float(static_m)], [1.0]], dtype=jnp.float32),
+        (2, query.shape[1]),
+    )
+  else:
+    mk_arr = fixed_m_bound.fixed_m_operands(
+        query, key, gate=gate, k_norm_max=k_norm_max, q_norm_max=q_norm_max
+    )
   if kv_len is not None:
     # Row 2 carries the runtime kv length (see kernels/splash.attention).
     mk_arr = jnp.concatenate(
@@ -653,37 +866,92 @@ def attention(
     value, v_scale_q = fp8_cast.quantize_v_per_head(value, query.shape[1])
     mk_arr = jnp.concatenate([mk_arr, v_scale_q[None, :]], axis=0)
 
-  def _kernel_3d(q_3d, k_3d, v_3d):
-    # vmap strips the batch axis: q_3d is (heads, seq, dim), shape[1]=seq.
-    q_orig_len = q_3d.shape[1]
-    kv_orig_len = k_3d.shape[1]
-    bsizes = _local_blocks(
-        q_orig_len, kv_orig_len, block_q, block_kv, block_kv_compute
-    )
-    # Q cast back to bf16 for the 2x MXU path (K/V already bf16 or e4m3;
-    # kernel accumulates f32). mk_arr is closed over, so it stays unmapped
-    # under the vmap — matching the kernel's prefetch operand.
-    out = _splash_attention_forward(
-        q_3d.astype(jnp.bfloat16),
-        k_3d,
-        v_3d,
-        mk_arr,
-        bsizes,
-        q_seq_len=q_orig_len,
-        kv_seq_len=kv_orig_len,
-        use_fixed_m=use_fixed_m,
-        qk_fp8=qk_fp8,
-        pv_fp8=pv_fp8,
-        pv_recenter=pv_recenter,
-        kv_table=kv_table,
-        kv_table_dyn=kv_table_dyn,
-        dynamic_kv=kv_len is not None,
-    )
-    # Output is (heads, dim, seq) — transpose back to (heads, seq, dim)
-    out = jnp.swapaxes(out, 1, 2)
-    return out[:, :q_orig_len, ...]
+  eff_vmem_scratch = (
+      _use_vmem_scratch_default()
+      if use_vmem_scratch is None
+      else use_vmem_scratch
+  )
+  eff_transpose_out = (
+      _use_in_vmem_transpose_default()
+      if transpose_out is None
+      else transpose_out
+  )
+  from .splash import _static_m_fixed_only_default
+  use_static_fo = (
+      use_static_m
+      and _static_m_fixed_only_default(qk_fp8, int(query.shape[-1]))
+  )
+  if use_static_fo:
+    fo_mode = "force"
+  elif use_static_m:
+    fo_mode = "0"
+  elif fixed_m_only is None:
+    fo_mode = _fixed_only_mode_default()
+  elif isinstance(fixed_m_only, bool):
+    fo_mode = "force" if fixed_m_only else "0"
+  else:
+    fo_mode = str(fixed_m_only).strip().lower()
+  can_fixed_only = use_fixed_m and (use_static_fo or kv_len is None)
+  kernel_static_m = float(static_m) if use_static_fo else None
 
-  return jax.vmap(_kernel_3d, in_axes=(0, 0, 0), out_axes=0)(query, key, value)
+  def _run_vmap(q_in, k_in, v_in, mk_in, f_only: bool):
+    def _kernel_3d(q_3d, k_3d, v_3d):
+      # vmap strips the batch axis: q_3d is (heads, seq, dim), shape[1]=seq.
+      q_orig_len = q_3d.shape[1]
+      kv_orig_len = k_3d.shape[1]
+      bsizes = _local_blocks(
+          q_orig_len, kv_orig_len, block_q, block_kv, block_kv_compute
+      )
+      do_t = bool(
+          eff_transpose_out
+          and v_3d.shape[-1] % 128 == 0
+          and bsizes.block_q % NUM_SUBLANES == 0
+      )
+      # Q cast back to bf16 for the 2x MXU path (K/V already bf16 or e4m3;
+      # kernel accumulates f32). mk_in is closed over, so it stays unmapped
+      # under the vmap — matching the kernel's prefetch operand.
+      out = _splash_attention_forward(
+          q_3d.astype(jnp.bfloat16),
+          k_3d,
+          v_3d,
+          mk_in,
+          bsizes,
+          q_seq_len=q_orig_len,
+          kv_seq_len=kv_orig_len,
+          use_fixed_m=use_fixed_m,
+          qk_fp8=qk_fp8,
+          pv_fp8=pv_fp8,
+          pv_recenter=pv_recenter,
+          kv_table=kv_table,
+          kv_table_dyn=kv_table_dyn,
+          dynamic_kv=kv_len is not None,
+          kv_mask_last_only=kv_mask_last_only,
+          use_vmem_scratch=eff_vmem_scratch,
+          use_cost_estimate=use_cost_estimate,
+          fixed_m_only=f_only,
+          transpose_out=do_t,
+          static_m=kernel_static_m,
+      )
+      if not do_t:
+        # Output is (heads, dim, seq) — transpose back to (heads, seq, dim)
+        out = jnp.swapaxes(out, 1, 2)
+      return out[:, :q_orig_len, ...]
+
+    return jax.vmap(_kernel_3d, in_axes=(0, 0, 0), out_axes=0)(q_in, k_in, v_in)
+
+  if can_fixed_only and fo_mode == "force":
+    return _run_vmap(query, key, value, mk_arr, True)
+  if can_fixed_only and fo_mode in ("cond", "1", "true"):
+    return jax.lax.cond(
+        jnp.all(mk_arr[1] > 0.5),
+        lambda q_, k_, v_, mk_: _run_vmap(q_, k_, v_, mk_, True),
+        lambda q_, k_, v_, mk_: _run_vmap(q_, k_, v_, mk_, False),
+        query,
+        key,
+        value,
+        mk_arr,
+    )
+  return _run_vmap(query, key, value, mk_arr, False)
 
 
 # ---------------------------------------------------------------------------
@@ -713,6 +981,8 @@ def residual_attention(
     mk: jax.Array | None = None,
     kv_table=None,
     kv_table_dyn=None,
+    use_vmem_scratch: bool | None = None,
+    use_cost_estimate: bool | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   """Device-local residual attention over one KV shard for ring merge or sink.
 
@@ -768,6 +1038,11 @@ def residual_attention(
         q_orig_len, kv_orig_len, block_q, block_kv, block_kv_compute
     )
     q_scaled = q_3d * scale_factor * fixed_m_bound.LOG2_E
+    eff_vmem_scratch = (
+        _use_vmem_scratch_default()
+        if use_vmem_scratch is None
+        else use_vmem_scratch
+    )
     o_un, m, l = _splash_attention_forward(
         q_scaled.astype(jnp.bfloat16),
         k_3d,
@@ -782,6 +1057,8 @@ def residual_attention(
         pv_fp8=pv_fp8,
         kv_table=kv_table,
         kv_table_dyn=kv_table_dyn,
+        use_vmem_scratch=eff_vmem_scratch,
+        use_cost_estimate=use_cost_estimate,
     )
     # o_un (h, dim, seq) -> (h, seq, dim); m, l (h, NUM_SUBLANES, seq) -> row 0.
     o_un = jnp.swapaxes(o_un, 1, 2)[:, :q_orig_len, :]

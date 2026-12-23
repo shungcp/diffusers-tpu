@@ -94,9 +94,25 @@ def rope_angles(position_ids, dim, theta=100.0, num_axes=3):
   return jnp.cos(angles), jnp.sin(angles)
 
 
+@functools.lru_cache(maxsize=8)
+def _rotate_half_matrix(width: int, head_dim: int):
+  """Signed permutation matrix `R` with `x @ R == cat(-x2, x1, 0)`."""
+  half = width // 2
+  idx = np.arange(half)
+  r = np.zeros((head_dim, head_dim), np.float32)
+  r[idx + half, idx] = -1.0
+  r[idx, idx + half] = 1.0
+  return r
+
+
 def apply_rope(x, cos, sin):
   """Rotate the leading `cos.shape[-1]` channels of each head."""
   width = cos.shape[-1]
+  head_dim = x.shape[-1]
+  if width == head_dim:
+    # Pre-padded full-head matrix RoPE (avoids unaligned 24/24/16 split-concat).
+    r = jnp.asarray(_rotate_half_matrix(int(head_dim * 3 // 4), head_dim), x.dtype)
+    return x * cos.astype(x.dtype) + (x @ r) * sin.astype(x.dtype)
   turn, keep = x[..., :width], x[..., width:]
   first, second = jnp.split(turn, 2, axis=-1)
   rotated = jnp.concatenate([-second, first], axis=-1)
@@ -275,14 +291,18 @@ class ViTDecoder(nnx.Module):
 
     grids = [2.0 * (jnp.arange(0.5, size, dtype=jnp.float32) / size) - 1.0
              for size in (frames, height, width)]
-    coords = jnp.stack(jnp.meshgrid(*grids, indexing="ij"), -1).reshape(-1, 3)
-    coords = jnp.broadcast_to(coords, (batch,) + coords.shape)
+    coords = jnp.stack(jnp.meshgrid(*grids, indexing="ij"), -1).reshape(1, -1, 3)
     coords = jnp.concatenate([
         coords,
-        jnp.zeros((batch, self.num_register_tokens + 1, 3), coords.dtype),
+        jnp.zeros((1, self.num_register_tokens + 1, 3), coords.dtype),
     ], axis=1)
     cos, sin = rope_angles(coords, self.rope_dim, self.rope_theta)
-    rope = (cos.astype(x.dtype), sin.astype(x.dtype))
+    if self.rope_dim == 48 and self.transformer_blocks and self.transformer_blocks[0].attn.head_dim == 64:
+      cos = jnp.pad(cos.astype(x.dtype), ((0, 0), (0, 0), (0, 0), (0, 16)), constant_values=1.0)
+      sin = jnp.pad(sin.astype(x.dtype), ((0, 0), (0, 0), (0, 0), (0, 16)), constant_values=0.0)
+      rope = (cos, sin)
+    else:
+      rope = (cos.astype(x.dtype), sin.astype(x.dtype))
 
     for block in self.transformer_blocks:
       x = block(x, rope, sdpa)
@@ -786,13 +806,54 @@ def _blend_tiles(flat, yo, xo, shard_axis=None, ndev=1):
   return res
 
 
+def make_local_sdpa(block_q=1024, block_kv=1024, static_m=12.0):
+  """Device-local Pallas splash attention for tile-sharded VAE decoding.
+
+  Folds `(batch, heads)` into the kernel's parallel head axis so all local
+  tiles and temporal chunks run in one pallas_call with zero nested vmaps
+  and zero cross-chip collectives.
+
+  VAE `norm_q`/`norm_k` have `affine=False` (`head_dim=64`), giving a proven
+  universal logit bound `1.03 * sqrt(64) * log2(e) = 11.89 <= 12.0` for all
+  36 blocks, so `static_m=12.0` skips K-centering, runtime norm reductions,
+  and online softmax fallback with zero flush risk.
+  """
+  from ...kernels import splash as csa
+
+  local = functools.partial(
+      csa.attention, scale=None,
+      block_q=block_q, block_kv=block_kv, block_kv_compute=block_kv,
+      use_fixed_m=True, qk_fp8=False, pv_fp8=False,
+      static_m=static_m)
+
+  def sdpa_local(q, k, v):
+    b, h, sq, d = q.shape
+    skv = k.shape[2]
+    if static_m is None:
+      k = k - jnp.mean(k, axis=2, keepdims=True)
+    q_f = q.reshape(1, b * h, sq, d)
+    k_f = k.reshape(1, b * h, skv, d)
+    v_f = v.reshape(1, b * h, skv, d)
+    pad_q = (-sq) % block_q if block_q < sq else 0
+    if pad_q:
+      q_f = jnp.pad(q_f, ((0, 0), (0, 0), (0, pad_q), (0, 0)))
+    with jax.default_matmul_precision("default"):
+      out = local(q_f, k_f, v_f)
+    if pad_q:
+      out = out[:, :, :sq, :]
+    return out.reshape(b, h, sq, d)
+
+  return sdpa_local
+
+
 def _tile_axis_and_size(mesh):
   ax = "tp" if "tp" in mesh.axis_names else mesh.axis_names[-1]
   return ax, int(dict(mesh.shape)[ax])
 
 
 def tiled_decode(decode_one, z, tile_px=256, overlap_px=64,
-                 ratio=SPATIAL_RATIO, batch=0, mesh=None):
+                 ratio=SPATIAL_RATIO, batch=0, mesh=None,
+                 decode_sharded=None):
   """`_decode_clip` with tiling on: decode each tile, blend, stitch.
 
   `decode_one` takes a latent tile and returns its pixels.
@@ -822,7 +883,8 @@ def tiled_decode(decode_one, z, tile_px=256, overlap_px=64,
     n = len(cuts)
     ax, ndev = _tile_axis_and_size(mesh)
     stacked = _extract_tiles(z, cuts, ratio, (-n) % ndev, ax)
-    flat = jax.vmap(decode_one)(stacked)
+    flat = (decode_sharded(stacked) if decode_sharded is not None
+            else jax.vmap(decode_one)(stacked))
     return _blend_tiles(flat, tuple(yo), tuple(xo), ax, ndev)
   elif batch:
     stacked = _extract_tiles(z, cuts, ratio, 0, None)

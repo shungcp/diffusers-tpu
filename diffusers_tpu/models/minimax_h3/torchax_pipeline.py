@@ -170,6 +170,16 @@ class TorchaxTransformer(torch.nn.Module):
         jax.local_devices()[0], memory_kind="pinned_host") if self.offload else None)
     dit.load_transformer_from(model, self._params, mesh=self._mesh,
                               place=host)
+    dit.FULL_LANE_ROPE = True
+    if not self.offload:
+      dit.optimize_for_inference(
+          model,
+          mesh=self._mesh,
+          fuse_qkv=os.environ.get("DT_JAX_FUSE_QKV", "0") == "1",
+          perm_rope=os.environ.get("DT_JAX_PERM_ROPE", "0") == "1",
+          fold_q_scale=os.environ.get("DT_JAX_FOLD_Q_SCALE", "1") == "1",
+          static_fixed_m=os.environ.get("DT_JAX_STATIC_FIXED_M", "1") == "1",
+      )
     # `nnx.split` makes the weights a jit argument; closing over the
     # module would bake ~60 GB of constants into the HLO.
     # An explicit splash `sdpa` is required: the module's dense fallback
@@ -182,10 +192,23 @@ class TorchaxTransformer(torch.nn.Module):
                               block_kv=block_kv, block_kv_compute=block_kv,
                               use_fixed_m=True)
 
-    def sdpa(q, k, v):
-      k = k - jnp.mean(k, axis=2, keepdims=True)
-      return dit.on_tp_mesh(local, self._mesh, q, k, v, True)
+    def sdpa(q, k, v, *, pre_centered_k=False, k_norm_max=None,
+             q_norm_max=None, static_m=None, pre_scaled=False):
+      if not pre_centered_k and static_m is None:
+        k = k - jnp.mean(k, axis=2, keepdims=True)
+      kw = {}
+      if pre_scaled:
+        kw["pre_scaled"] = True
+      if static_m is not None:
+        kw["static_m"] = static_m
+      elif q_norm_max is not None:
+        kw["q_norm_max"] = q_norm_max
+      fn = functools.partial(local, **kw) if kw else local
+      with jax.default_matmul_precision("default"):
+        return dit.on_tp_mesh(fn, self._mesh, q, k, v, True,
+                              k_norm_max=None if static_m is not None else k_norm_max)
 
+    sdpa.accepts_hoisted_kv = True
     self._native_sdpa = sdpa
     self._native = nnx.split(model)
     print(f"  [native] native JAX DiT loaded, {len(self._params)} tensors,"
@@ -357,7 +380,8 @@ class TorchaxTransformer(torch.nn.Module):
             # than transfer. The copy has to be asked for.
             state = jax.tree.map(
                 lambda v: jax.device_put(v, native_device), state)
-          return _native_call(native_graph, state, inputs, native_sdpa)
+          return _native_call(native_graph, state, inputs, native_sdpa,
+                              segments=self._runs)
         with self._env:
           out = torch.func.functional_call(
               self._model,
@@ -637,7 +661,7 @@ def install_sparse_attention() -> None:
 TRUE_SEQ_LEN = 0
 
 
-def _native_call(graphdef, state, inputs, sdpa):
+def _native_call(graphdef, state, inputs, sdpa, segments=None):
   """One transformer call through the native JAX module.
 
   The state arrives as a jit argument and the module is rebuilt from it
@@ -659,6 +683,7 @@ def _native_call(graphdef, state, inputs, sdpa):
       inputs["audio_indices"],
       inputs["text_indices"],
       sdpa=sdpa,
+      segments=segments,
   )
   return tuple(out)
 

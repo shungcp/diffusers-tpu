@@ -494,6 +494,23 @@ def main():
     with jax.set_mesh(mesh):
       dit.interleave_swiglu_weights(transformer, mesh=mesh)
     print("  [swiglu] ff.proj rows interleaved per chip", flush=True)
+  with jax.set_mesh(mesh):
+    dit.optimize_for_inference(
+        transformer,
+        mesh=mesh,
+        fuse_qkv=os.environ.get("DT_JAX_FUSE_QKV", "0") == "1",
+        perm_rope=os.environ.get("DT_JAX_PERM_ROPE", "0") == "1",
+        fold_q_scale=(
+            not args.dense_attention
+            and os.environ.get("DT_JAX_FOLD_Q_SCALE", "1") == "1"
+        ),
+        static_fixed_m=(
+            not args.dense_attention
+            and not (bool(args.scan_layers) and bool(args.requests) and mesh.devices.size >= 8)
+            and os.environ.get("DT_JAX_STATIC_FIXED_M", "1") == "1"
+        ),
+        qk_fp8=args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1",
+    )
   adaln_mods = None
   if adaln_mods_host is not None:
     # Put precomputed (6, 50, levels, 6*5376*3) modulations in HBM replicated
@@ -594,21 +611,51 @@ def main():
         "DT_ATTN_KEEP_HEADS", "1") == "1"
     tp_size = dit.tp_axis_size(mesh)
 
-    def sdpa(q, k, v, kv_len=None):
-      k = k - jnp.mean(k, axis=2, keepdims=True)
+    def sdpa(q, k, v, kv_len=None, *, pre_centered_k=False, k_norm_max=None,
+             q_norm_max=None, static_m=None, pre_scaled=False):
+      if not pre_centered_k and static_m is None:
+        if kv_len is not None:
+          keep = (jnp.arange(k.shape[2]) < kv_len)[None, None, :, None]
+          mean = jnp.sum(jnp.where(keep, k, 0).astype(jnp.float32), axis=2,
+                         keepdims=True) / kv_len
+          k = jnp.where(keep, k - mean.astype(k.dtype), 0)
+        else:
+          k = k - jnp.mean(k, axis=2, keepdims=True)
+      kw = {}
+      if pre_scaled:
+        kw["pre_scaled"] = True
+      if static_m is not None:
+        kw["static_m"] = static_m
+      elif q_norm_max is not None:
+        kw["q_norm_max"] = q_norm_max
+      fn = functools.partial(local_attn, **kw) if kw else local_attn
       with jax.default_matmul_precision("default"):
         if keep_heads and q.shape[1] % tp_size == 0:
           qs, kvs, _ = dit.tp_attn_specs(mesh, q.shape, True)
           if kv_len is not None:
             # Bucketed prompts (`--requests`): keys past the true length masked.
-            return jax.shard_map(lambda a, b, c, n: local_attn(a, b, c, kv_len=n), mesh=mesh,
+            if k_norm_max is not None and static_m is None:
+              kn_spec = P(kvs[1]) if len(kvs) > 1 and kvs[1] is not None else P()
+              return jax.shard_map(
+                  lambda a, b, c, n, kn: fn(a, b, c, kv_len=n, k_norm_max=kn),
+                  mesh=mesh, in_specs=(qs, kvs, kvs, P(), kn_spec),
+                  out_specs=qs, check_vma=False)(q, k, v, kv_len, k_norm_max)
+            return jax.shard_map(lambda a, b, c, n: fn(a, b, c, kv_len=n), mesh=mesh,
                                  in_specs=(qs, kvs, kvs, P()), out_specs=qs,
                                  check_vma=False)(q, k, v, kv_len)
-          return jax.shard_map(local_attn, mesh=mesh, in_specs=(qs, kvs, kvs),
+          if k_norm_max is not None and static_m is None:
+            kn_spec = P(kvs[1]) if len(kvs) > 1 and kvs[1] is not None else P()
+            return jax.shard_map(lambda a, b, c, kn: fn(a, b, c, k_norm_max=kn),
+                                 mesh=mesh, in_specs=(qs, kvs, kvs, kn_spec),
+                                 out_specs=qs, check_vma=False)(q, k, v, k_norm_max)
+          return jax.shard_map(fn, mesh=mesh, in_specs=(qs, kvs, kvs),
                                out_specs=qs, check_vma=False)(q, k, v)
         if kv_len is not None:
           raise NotImplementedError("--requests needs DT_STREAM_SHARD=whole (keep-heads attention)")
-        return dit.on_tp_mesh(local_attn, mesh, q, k, v, True)
+        return dit.on_tp_mesh(fn, mesh, q, k, v, True,
+                              k_norm_max=None if static_m is not None else k_norm_max)
+
+    sdpa.accepts_hoisted_kv = True
 
   out_w, out_h, gen_w, gen_h, latent_h, latent_w = prepare_canvas(
       args.width, args.height, args.min_generation_area

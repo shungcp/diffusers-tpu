@@ -21,7 +21,7 @@ class VideoDecoder:
   """Normalized video latents `(1, C, F, h, w)` -> uint8 frames `(F, H, W, 3)`."""
 
   def __init__(self, snapshot, mesh, overlap_px=32, chunk_cap=0,
-               block_q=2048, block_kv=4096):
+               block_q=1024, block_kv=1024):
     import jax
     import jax.numpy as jnp
     from flax import nnx
@@ -36,7 +36,8 @@ class VideoDecoder:
     self.jvae = jvae
     self._to_host_numpy = to_host_numpy
     dtype = jnp.bfloat16
-    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    P = jax.sharding.PartitionSpec
+    replicated = jax.sharding.NamedSharding(mesh, P())
     with open(os.path.join(snapshot, "vae", "config.json")) as f:
       cfg = json.load(f)
     self.lat_mean = make_global_array(
@@ -44,12 +45,24 @@ class VideoDecoder:
     self.lat_std = make_global_array(
         np.asarray(cfg["latents_std"], np.float32).reshape(1, -1, 1, 1, 1), replicated)
 
-    local = functools.partial(csa.attention, scale=None, block_q=block_q,
-                              block_kv=block_kv, block_kv_compute=block_kv,
-                              use_fixed_m=True)
+    _hbm = (mesh.devices.flat[0].memory_stats() or {}).get("bytes_limit", 0) / 2**30
+    _tp_sz = jdit.tp_axis_size(mesh)
+    # Replicated ViTDecoder weights are only ~0.62 GiB, fitting comfortably on
+    # 32 GiB v6e-8 as well as 192 GiB v7x-8 and eliminating all TP collectives.
+    _default_ts = "1" if (_tp_sz > 1 and _hbm >= 24) else "0"
+    self._tile_shard = (
+        _tp_sz > 1
+        and os.environ.get("DT_DECODE_TILE_SHARD", _default_ts) == "1"
+        and os.environ.get("DT_VAE_LOCAL_SHARD_MAP", "1") == "1"
+    )
+    _vae_bq = int(os.environ.get("DT_VAE_BLOCK_Q", str(block_q)))
+    _vae_bkv = int(os.environ.get("DT_VAE_BLOCK_KV", str(block_kv)))
+
+    local = functools.partial(csa.attention, scale=None, block_q=_vae_bq,
+                              block_kv=_vae_bkv, block_kv_compute=_vae_bkv,
+                              use_fixed_m=True, static_m=12.0)
 
     def sdpa(q, k, v, kv_len=None):
-      k = k - jnp.mean(k, axis=2, keepdims=True)
       with jax.default_matmul_precision("default"):
         return jdit.on_tp_mesh(local, mesh, q, k, v, True)
 
@@ -67,16 +80,48 @@ class VideoDecoder:
             leaf = getattr(post_q, k.split(".")[-1])
             arr = np.asarray(reader.get_tensor(k), dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape)
             leaf.value = make_global_array(arr, replicated)
-    jvae.load_decoder(decoder, params, mesh=mesh)
+    jvae.load_decoder(
+        decoder, params, mesh=mesh,
+        spec_for=(lambda _n, _d: P()) if self._tile_shard else None,
+    )
     dec_graph, self.dec_state = nnx.split(decoder)
     pq_graph, pq_state = nnx.split(post_q)
+    self._pq_state = pq_state
 
     @functools.partial(jax.jit, out_shardings=replicated)
     def decode(state, z, pq=pq_state):
       with jax.default_matmul_precision("highest"):
         z = nnx.merge(pq_graph, pq)(z)
-        return nnx.merge(dec_graph, state)(z, sdpa=sdpa)
+      return nnx.merge(dec_graph, state)(z, sdpa=sdpa)
     self._decode = decode
+
+    self._decode_sharded = None
+    if self._tile_shard:
+      from jax.experimental.shard_map import shard_map as _shard_map
+      _tile_ax = jdit.tp_axis_name(mesh)
+      sdpa_vae = jvae.make_local_sdpa(block_q=_vae_bq, block_kv=_vae_bkv)
+
+      @functools.partial(
+          jax.jit, out_shardings=jax.sharding.NamedSharding(mesh, P(_tile_ax))
+      )
+      def _decode_sharded_tiles(state, pq, stacked):
+        def _local_tiles(st, pqs, local_t):
+          n_loc, b_ch = local_t.shape[:2]
+          flat_z = local_t.reshape((n_loc * b_ch,) + local_t.shape[2:])
+          with jax.default_matmul_precision("highest"):
+            flat_z = nnx.merge(pq_graph, pqs)(flat_z)
+          out = nnx.merge(dec_graph, st)(flat_z, sdpa=sdpa_vae)
+          return out.reshape((n_loc, b_ch) + out.shape[1:])
+
+        return _shard_map(
+            _local_tiles,
+            mesh=mesh,
+            in_specs=(P(), P(), P(_tile_ax)),
+            out_specs=P(_tile_ax),
+            check_rep=False,
+        )(state, pq, stacked)
+
+      self._decode_sharded = _decode_sharded_tiles
 
     @functools.partial(jax.jit, static_argnums=(2,))
     def blend(x, y, extent):
@@ -114,6 +159,12 @@ class VideoDecoder:
     n_dev = jdit.tp_axis_size(self.mesh)
 
     def decode_tiled(z):
+      if self._decode_sharded is not None:
+        return jvae.tiled_decode(
+            lambda t_: decode(dec_state, t_), z, tile_px=256,
+            overlap_px=self.overlap_px, mesh=self.mesh,
+            decode_sharded=lambda st: self._decode_sharded(dec_state, self._pq_state, st),
+        )
       return jvae.tiled_decode(lambda t_: decode(dec_state, t_), z, tile_px=256,
                                overlap_px=self.overlap_px,
                                batch=28 if n_dev > 1 else 4)

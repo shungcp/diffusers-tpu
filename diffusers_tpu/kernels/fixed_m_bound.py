@@ -102,7 +102,13 @@ def fixed_m_query_norms(
 
 
 def fixed_m_operands(
-    query_scaled: jax.Array, key: jax.Array, *, gate: float, seq_axis: int = 2
+    query_scaled: jax.Array,
+    key: jax.Array,
+    *,
+    gate: float,
+    seq_axis: int = 2,
+    k_norm_max: jax.Array | None = None,
+    q_norm_max: jax.Array | float | None = None,
 ) -> jax.Array:
   """Builds the ``(2, heads)`` fixed-m scalar-prefetch operand.
 
@@ -112,13 +118,26 @@ def fixed_m_operands(
       gate: eligibility bound; heads above it fall back to online
           softmax in-kernel.
       seq_axis: sequence axis, per ``max_row_norm_per_head``.
+      k_norm_max: optional precomputed ``(kv_heads,)`` f32 max L2 row norms
+          of ``key``; skips re-scanning ``key`` across Q-slabs.
+      q_norm_max: optional static scalar or ``(q_heads,)`` f32 upper bound
+          on scaled query row norms; skips scanning ``query_scaled``.
 
   Returns:
       Row 0 = integral CS bound (the kernel's m), row 1 = flag.
   """
-  qn_max = max_row_norm_per_head(query_scaled, seq_axis=seq_axis)
-  mk_h = max_row_norm_per_head(key, seq_axis=seq_axis)
   q_heads = query_scaled.shape[1 if seq_axis == 2 else 2]
+  if q_norm_max is None:
+    qn_max = max_row_norm_per_head(query_scaled, seq_axis=seq_axis)
+  elif isinstance(q_norm_max, (int, float)):
+    qn_max = jnp.full((q_heads,), float(q_norm_max), jnp.float32)
+  else:
+    qn_max = q_norm_max
+  mk_h = (
+      max_row_norm_per_head(key, seq_axis=seq_axis)
+      if k_norm_max is None
+      else k_norm_max
+  )
   kv_heads = key.shape[1 if seq_axis == 2 else 2]
   if q_heads != kv_heads:
     mk_h = jnp.repeat(mk_h, q_heads // kv_heads)
