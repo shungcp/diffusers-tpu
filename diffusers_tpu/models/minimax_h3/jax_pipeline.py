@@ -189,6 +189,9 @@ def parse_args():
                   help="float8_e4m3fn weights and activations for DiT linears (native fp8 MXU "
                        "on v7x). Do not use on v6e (no fp8 MXU): lossless t2va 112.4 -> 120.7 s, "
                        "DINO 0.9709 -> 0.9377")
+  ap.add_argument("--int8", action="store_true",
+                  help="W8A8 int8 weights and activations for the 6 big DiT linears per block "
+                       "(native int8 MXU on v6e/v5e; keeps text encoder and adaln_proj in bf16).")
   ap.add_argument("--qk-fp8", action="store_true",
                   help="Cast Q and K to float8_e4m3fn inside Pallas splash attention.")
   ap.add_argument("--pv-fp8", action="store_true",
@@ -440,13 +443,21 @@ def main():
   # tuned on v7x regress on v6e).
   _hbm = local_hbm_gib()
   _small_hbm = _hbm < 48
-  if (args.runs > 1 and (_small_hbm or args.chips == 1)
+  _n_dev = len(jax.devices()[:args.chips] if args.chips else jax.devices())
+  # On 32 GiB v6e-8 with --adaln-host (non-MoE), the replicated tile-sharded VAE
+  # fits beside the resident DiT (~6.5 GiB/chip BF16, ~4.3 GiB/chip INT8) and
+  # cuts warm decode from 4.1 -> 1.8 s. Keep TP decode on 16 GiB v5e, <8 chips,
+  # single-chip hosts, or without --adaln-host / with --moe.
+  _v6e8_fits_ts = (
+      _hbm >= 24 and _n_dev >= 8 and args.adaln_host and not args.moe
+  )
+  if (args.runs > 1 and (_n_dev == 1 or (_small_hbm and not _v6e8_fits_ts))
       and "DT_DECODE_TILE_SHARD" not in os.environ):
-    args.decode_tile_shard = False      # replicated decoder does not fit beside a resident DiT on 32 GiB HBM
-    if not args.vae_tile_batch and args.chips != 1:
+    args.decode_tile_shard = False
+    if not args.vae_tile_batch and _n_dev != 1:
       # The tensor-parallel decoder otherwise decodes one tile at a time:
-      # batching 8 takes a resident decode from 3.4 to 2.1 s.
-      args.vae_tile_batch = 8
+      # batching 4 fits safely in 16-32 GiB HBM beside a resident DiT (8 OOMs).
+      args.vae_tile_batch = 4
   if not args.block_kv:
     # On v6e ref2va at 768p is 6 s faster with 2048 than 4096, at 480p 4096
     # is faster; on v7x 4096 is faster.
@@ -913,8 +924,14 @@ def main():
       adaln_mods = _LazyPut(list(_mods_host), replicated)
     else:
       adaln_mods = [make_global_array(m, replicated) for m in _mods_host]
+  if args.fp8 and args.int8:
+    raise ValueError("--fp8 and --int8 are mutually exclusive")
   if args.fp8:
     dit.quantize_transformer_fp8(transformer, mesh=mesh)
+  elif args.int8:
+    dit.INT8_ACT = True
+    if not args.int8_weights:
+      dit.quantize_transformer_int8(transformer, mesh=mesh)
   if (args.pallas_ffn or os.environ.get("DT_PALLAS_FFN") == "1"
       or os.environ.get("DT_SWIGLU_INTERLEAVE") == "1"):
     dit.interleave_swiglu_weights(transformer, mesh=mesh)

@@ -266,20 +266,76 @@ def finalize_tpu_dist() -> None:
 
 def quantize_linear_fp8_t(
     weight_oi: torch.Tensor,
+    *,
+    row_amax: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Quantize ``(out, in)`` weight to pre-transposed ``(in, out)`` E4M3 + ``(out,)`` f32 scale."""
   w32 = weight_oi.detach().float()
-  scale = w32.abs().amax(dim=1).clamp(min=1e-12) / 448.0  # (out,)
+  amax = w32.abs().amax(dim=1) if row_amax is None else row_amax.detach().float()
+  scale = amax.clamp(min=1e-12) / 448.0  # (out,)
   qw = (w32 / scale.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
   return qw.transpose(0, 1).contiguous(), scale.contiguous()
 
 
-class TpuFastLinear(torch.nn.Module):
-  """TPU-optimized linear supporting pre-transposed BF16 and W8A8/W8A16 FP8.
+def quantize_linear_fp8_oi(
+    weight_oi: torch.Tensor,
+    *,
+    row_amax: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Quantize ``(out, in)`` weight to ``(out, in)`` E4M3 + ``(out,)`` f32 scale."""
+  w32 = weight_oi.detach().float()
+  amax = w32.abs().amax(dim=1) if row_amax is None else row_amax.detach().float()
+  scale = amax.clamp(min=1e-12) / 448.0  # (out,)
+  qw = (w32 / scale.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+  return qw.contiguous(), scale.contiguous()
 
-  Exposes :meth:`forward_local` (matmul + bias without TP collective) so
-  ``segmented_mod_tt``'s 2-Slab ``DT_POST_ATTN_PIPE=1`` pipeline composes
-  seamlessly with both BF16 pre-transposed and FP8 weights.
+
+def quantize_linear_int8_t(
+    weight_oi: torch.Tensor,
+    *,
+    row_amax: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Quantize ``(out, in)`` weight to pre-transposed ``(in, out)`` int8 + ``(out,)`` f32 scale."""
+  w32 = weight_oi.detach().float()
+  amax = w32.abs().amax(dim=1) if row_amax is None else row_amax.detach().float()
+  scale = amax.clamp(min=1e-12) / 127.0  # (out,)
+  qw = (w32 / scale.unsqueeze(1)).round().clamp(-127.0, 127.0).to(torch.int8)
+  return qw.transpose(0, 1).contiguous(), scale.contiguous()
+
+
+def quantize_linear_int8_oi(
+    weight_oi: torch.Tensor,
+    *,
+    row_amax: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Quantize ``(out, in)`` weight to ``(out, in)`` int8 + ``(out,)`` f32 scale."""
+  w32 = weight_oi.detach().float()
+  amax = w32.abs().amax(dim=1) if row_amax is None else row_amax.detach().float()
+  scale = amax.clamp(min=1e-12) / 127.0  # (out,)
+  qw = (w32 / scale.unsqueeze(1)).round().clamp(-127.0, 127.0).to(torch.int8)
+  return qw.contiguous(), scale.contiguous()
+
+
+_INT8_LINEAR_OPS: tuple | None = None
+
+
+def set_int8_linear_ops(ops: tuple) -> None:
+  """Register module-level W8A8 INT8 jax_ops (kept off nn.Module so AOT pickling succeeds)."""
+  global _INT8_LINEAR_OPS
+  _INT8_LINEAR_OPS = ops
+
+
+def get_int8_linear_ops() -> tuple | None:
+  return _INT8_LINEAR_OPS
+
+
+class TpuFastLinear(torch.nn.Module):
+  """TPU-optimized linear supporting pre-transposed BF16, W8A8/W8A16 FP8, and W8A8 INT8.
+
+  Exposes :meth:`forward_local` (matmul + bias without TP collective) and
+  :meth:`forward_preq` (pre-quantized activation matmul for 1-byte h1 AGs) so
+  ``text_bucket_tt``'s ``DT_TT_FSDP=1`` and ``DT_POST_ATTN_PIPE=1`` pipelines
+  compose seamlessly with BF16, FP8 (v7x), and INT8 (v6e).
   """
 
   def __init__(
@@ -287,63 +343,118 @@ class TpuFastLinear(torch.nn.Module):
       linear: torch.nn.Linear,
       *,
       fp8: bool = False,
+      int8: bool = False,
       fp8_op=None,
+      int8_op=None,
+      int8_preq_op=None,
       fp8_mode: str = "w8a8",
+      keep_oi: bool = False,
+      row_amax: torch.Tensor | None = None,
       post_fn=None,
   ) -> None:
     super().__init__()
-    del fp8_op  # native torch._scaled_mm / cast needs no opaque jax_op
+    del fp8_op, int8_op, int8_preq_op  # ops live at module scope so Dynamo/AOT guards stay picklable
+    if fp8 and int8:
+      raise ValueError("TpuFastLinear cannot enable both fp8 and int8")
     self.in_features = int(linear.in_features)
     self.out_features = int(linear.out_features)
     self._fp8 = bool(fp8)
+    self._int8 = bool(int8)
     self._fp8_mode = fp8_mode
+    self._keep_oi = bool(keep_oi)
     self._post_fn = post_fn
-    if fp8:
-      qw_t, w_scale = quantize_linear_fp8_t(linear.weight)
-      self.weight_q_t = torch.nn.Parameter(qw_t, requires_grad=False)
-      # Keep (1, out) so torch._scaled_mm takes scale_b directly with zero reshape.
-      self.weight_scale = torch.nn.Parameter(
-          w_scale.reshape(1, -1).contiguous(), requires_grad=False
-      )
+    if fp8 or int8:
+      if keep_oi:
+        qw_oi, w_scale = (
+            quantize_linear_int8_oi(linear.weight, row_amax=row_amax) if int8
+            else quantize_linear_fp8_oi(linear.weight, row_amax=row_amax)
+        )
+        self.weight_q_oi = torch.nn.Parameter(qw_oi, requires_grad=False)
+        self.weight_scale = torch.nn.Parameter(w_scale.contiguous(), requires_grad=False)
+        self.register_parameter("weight_q_t", None)
+      else:
+        qw_t, w_scale = (
+            quantize_linear_int8_t(linear.weight, row_amax=row_amax) if int8
+            else quantize_linear_fp8_t(linear.weight, row_amax=row_amax)
+        )
+        self.weight_q_t = torch.nn.Parameter(qw_t, requires_grad=False)
+        # Keep (1, out) so torch._scaled_mm / jax_op takes scale_b directly with zero reshape.
+        self.weight_scale = torch.nn.Parameter(
+            w_scale.reshape(1, -1).contiguous(), requires_grad=False
+        )
+        self.register_parameter("weight_q_oi", None)
       self.register_parameter("weight_t", None)
     else:
       wt = linear.weight.detach().transpose(0, 1).contiguous()
       self.weight_t = torch.nn.Parameter(wt, requires_grad=False)
       self.register_parameter("weight_q_t", None)
+      self.register_parameter("weight_q_oi", None)
       self.register_parameter("weight_scale", None)
     if linear.bias is not None:
       self.bias = torch.nn.Parameter(linear.bias.detach().clone(), requires_grad=False)
     else:
       self.register_parameter("bias", None)
 
+  def forward_preq(
+      self, qx: torch.Tensor, x_scale: torch.Tensor, *, out_dtype: torch.dtype
+  ) -> torch.Tensor:
+    """Matmul from pre-quantized ``(qx, x_scale)`` (1-byte activation AG path)."""
+    w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
+    w_sc = self.weight_scale if self.weight_scale.ndim == 2 else self.weight_scale.unsqueeze(0)
+    if self._int8:
+      _ops = _INT8_LINEAR_OPS
+      assert _ops is not None, "W8A8 INT8 ops not registered; call get_h3_int8_linear_ops() first"
+      y = _ops[1](qx, x_scale, w_q_t, w_sc)
+      if out_dtype != torch.bfloat16:
+        y = y.to(out_dtype)
+    else:
+      orig_shape = qx.shape
+      y2 = torch._scaled_mm(
+          qx.reshape(-1, self.in_features),
+          w_q_t,
+          scale_a=x_scale.reshape(-1, 1),
+          scale_b=w_sc,
+          out_dtype=out_dtype,
+      )
+      y = y2.reshape(*orig_shape[:-1], self.out_features)
+    return y + self.bias if self.bias is not None else y
+
   def forward_local(self, x: torch.Tensor) -> torch.Tensor:
-    if self.weight_q_t is not None:
+    if self._int8:
+      w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
+      w_sc = self.weight_scale if self.weight_scale.ndim == 2 else self.weight_scale.unsqueeze(0)
+      _ops = _INT8_LINEAR_OPS
+      if x.device.type != "cpu" and _ops is not None:
+        y = _ops[0](x, w_q_t, w_sc)
+      else:
+        x32 = x.float()
+        row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+        x_scale = row_max / 127.0
+        qx = (x32 * (127.0 / row_max)).round().clamp(-127.0, 127.0).to(torch.int8).float()
+        acc = torch.matmul(qx, w_q_t.float())
+        y = (acc * x_scale * w_sc).to(x.dtype)
+    elif self._fp8:
+      w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
+      w_sc = self.weight_scale if self.weight_scale.ndim == 2 else self.weight_scale.unsqueeze(0)
       orig_shape = x.shape
       if self._fp8_mode == "w8a16":
         if x.device.type != "cpu":
-          y = (
-              torch.matmul(x, self.weight_q_t.to(x.dtype)).float()
-              * self.weight_scale
-          ).to(x.dtype)
+          y = (torch.matmul(x, w_q_t.to(x.dtype)).float() * w_sc).to(x.dtype)
         else:
-          acc = torch.matmul(x.float(), self.weight_q_t.float())
-          y = (acc * self.weight_scale).to(x.dtype)
+          acc = torch.matmul(x.float(), w_q_t.float())
+          y = (acc * w_sc).to(x.dtype)
       else:
         if x.device.type != "cpu":
-          # Native PyTorch/XLA E4M3 W8A8 MXU matmul via torch._scaled_mm:
-          # unlike an opaque jax_op custom_call, XLA fuses norm/SwiGLU with
-          # activation quantization and overlaps DT_POST_ATTN_PIPE all-reduce
-          # with the FP8 MXU matmul via Latency Hiding Scheduler!
           x2 = x.reshape(-1, self.in_features)
           x32 = x2.float()
           row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
           x_scale = row_max / 448.0
-          qx = (x32 / x_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+          qx = (x32 * (448.0 / row_max)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
           y2 = torch._scaled_mm(
               qx,
-              self.weight_q_t,
+              w_q_t,
               scale_a=x_scale,
-              scale_b=self.weight_scale,
+              scale_b=w_sc,
               out_dtype=x.dtype,
           )
           y = y2.reshape(*orig_shape[:-1], self.out_features)
@@ -351,9 +462,9 @@ class TpuFastLinear(torch.nn.Module):
           x32 = x.float()
           row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
           x_scale = row_max / 448.0
-          qx = (x32 / x_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
-          acc = torch.matmul(qx, self.weight_q_t.float())
-          y = (acc * x_scale * self.weight_scale).to(x.dtype)
+          qx = (x32 * (448.0 / row_max)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+          acc = torch.matmul(qx, w_q_t.float())
+          y = (acc * x_scale * w_sc).to(x.dtype)
     else:
       y = torch.matmul(x, self.weight_t)
     return y + self.bias if self.bias is not None else y

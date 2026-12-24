@@ -849,12 +849,22 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
         for s_t in slabs:
           if isinstance(s_t, tuple) and s_t[0] == "ag_req":
             cuts.append(cuts[-1] + s_t[2])
+          elif isinstance(s_t, tuple) and s_t[0] == "ag_req_q":
+            cuts.append(cuts[-1] + s_t[3])
           else:
             cuts.append(cuts[-1] + s_t.shape[1])
         S_tot = cuts[-1]
-        first_t = slabs[0][1] if (isinstance(slabs[0], tuple) and slabs[0][0] == "ag_req") else slabs[0]
-        dev = first_t.device
-        q_dtype = first_t.dtype
+        if isinstance(slabs[0], tuple) and slabs[0][0] == "ag_req":
+          first_t = slabs[0][1]
+          dev = first_t.device
+          q_dtype = first_t.dtype
+        elif isinstance(slabs[0], tuple) and slabs[0][0] == "ag_req_q":
+          dev = slabs[0][1].device
+          q_dtype = slabs[0][4]
+        else:
+          first_t = slabs[0]
+          dev = first_t.device
+          q_dtype = first_t.dtype
         cos128 = sin128 = cos_b = sin_b = None
         use_full_rope = False
         rotary_dim = 0
@@ -875,13 +885,53 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
         qs, ks, vs = [], [], []
         _wait_t = torch.ops._c10d_functional.wait_tensor
         for idx, xi in enumerate(slabs):
+          _preq = None
           if isinstance(xi, tuple) and xi[0] == "ag_req":
             _req, _li = xi[1], xi[2]
             xi = _wait_t(_req).unsqueeze(0)
             if xi.shape[1] != _li:
               xi = xi[:, :_li]
+          elif isinstance(xi, tuple) and xi[0] == "ag_req_q":
+            _qreq, _sreq, _li, _odt, _qdt = xi[1], xi[2], xi[3], xi[4], xi[5]
+            _qx = _wait_t(_qreq).view(_qdt).unsqueeze(0)
+            _sx_raw = _wait_t(_sreq)
+            if len(xi) >= 8 and (xi[6] & 255) != 0:
+              _sx = _sx_raw.view(xi[7], -1)[:, :xi[6]].reshape(1, -1, 1)
+            else:
+              _sx = _sx_raw.view(1, -1, 1)
+            if _qx.shape[1] != _li:
+              _qx = _qx[:, :_li]
+              _sx = _sx[:, :_li]
+            _preq = (_qx, _sx, _odt)
           a, b = cuts[idx], cuts[idx + 1]
-          if attn.fused_projections:
+          if _preq is not None:
+            _qx, _sx, _odt = _preq
+            if (getattr(attn.to_q, "_int8", False)
+                and getattr(attn.to_k, "_int8", False)
+                and attn.to_q.bias is None and attn.to_k.bias is None
+                and _odt == torch.bfloat16
+                and getattr(attn.norm_q, "bias", None) is None
+                and getattr(attn.norm_k, "bias", None) is None):
+              from diffusers_tpu.backends.tt_common import get_int8_linear_ops
+              _i8_ops = get_int8_linear_ops()
+              if _i8_ops is not None and len(_i8_ops) >= 4:
+                _ns_op = _i8_ops[3]
+                _wq_t = attn.to_q.weight_q_t if attn.to_q.weight_q_t is not None else attn.to_q.weight_q_oi.t()
+                _wk_t = attn.to_k.weight_q_t if attn.to_k.weight_q_t is not None else attn.to_k.weight_q_oi.t()
+                _wsq = attn.to_q.weight_scale if attn.to_q.weight_scale.ndim == 2 else attn.to_q.weight_scale.unsqueeze(0)
+                _wsk = attn.to_k.weight_scale if attn.to_k.weight_scale.ndim == 2 else attn.to_k.weight_scale.unsqueeze(0)
+                qi = _ns_op(_qx, _wq_t, _wsq)
+                ki = _ns_op(_qx, _wk_t, _wsk)
+                vi = attn.to_v.forward_preq(_qx, _sx, out_dtype=_odt)
+              else:
+                qi = attn.to_q.forward_preq(_qx, _sx, out_dtype=_odt)
+                ki = attn.to_k.forward_preq(_qx, _sx, out_dtype=_odt)
+                vi = attn.to_v.forward_preq(_qx, _sx, out_dtype=_odt)
+            else:
+              qi = attn.to_q.forward_preq(_qx, _sx, out_dtype=_odt)
+              ki = attn.to_k.forward_preq(_qx, _sx, out_dtype=_odt)
+              vi = attn.to_v.forward_preq(_qx, _sx, out_dtype=_odt)
+          elif attn.fused_projections:
             qi, ki, vi = attn.to_qkv(xi).chunk(3, dim=-1)
           else:
             qi = attn.to_q(xi)

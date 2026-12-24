@@ -359,6 +359,9 @@ def parse_args():
   p.add_argument("--fp8", action="store_true",
                  help="Quantize the 6 big DiT block linears to W8A8 float8_e4m3fn "
                       "(matches JAX --fp8; native fp8 MXU on v7x; leaves adaln_proj in bf16)")
+  p.add_argument("--int8", action="store_true",
+                 help="Quantize the 6 big DiT block linears to W8A8 int8 "
+                      "(matches JAX --int8; native int8 MXU on v6e/v5e; leaves adaln_proj in bf16)")
   p.add_argument("--fp8-mode", default="w8a8", choices=("w8a8", "w8a16"),
                  help="FP8 linear mode when --fp8 is set (default: w8a8)")
   p.add_argument("--pretranspose", action=argparse.BooleanOptionalAction,
@@ -403,7 +406,10 @@ def main():
   # The flags win over anything inherited from the environment (also hashed by DT_AOT_PERSIST).
   os.environ["DT_POST_ATTN_PIPE"] = "1" if args.post_attn_pipe else "0"
   os.environ["DT_H3_PRETRANSPOSE"] = "1" if args.pretranspose else "0"
+  if args.fp8 and args.int8:
+    raise ValueError("--fp8 and --int8 are mutually exclusive")
   os.environ["DT_H3_FP8"] = "1" if args.fp8 else "0"
+  os.environ["DT_H3_INT8"] = "1" if args.int8 else "0"
   os.environ["DT_H3_FP8_MODE"] = args.fp8_mode
   os.environ["DT_VAE_ENC_NO_TILE"] = "0" if args.vae_enc_tile else "1"
   print(args, flush=True)
@@ -546,16 +552,19 @@ def main():
   from diffusers_tpu.backends.tp_h3 import convert_transformer_linears
   _ar_for_lin = all_reduce if tp_size > 1 else None
   _ag_for_lin = all_gather if (tp_size > 1 and args.shard_adaln) else None
+  _sync_ag_for_lin = all_gather if tp_size > 1 else None
 
   manager = None
   if not args.no_offload:
-    if args.fp8 or args.pretranspose:
+    if args.fp8 or args.int8 or args.pretranspose:
       convert_transformer_linears(
           transformer,
           fp8=args.fp8,
+          int8=args.int8,
           pretranspose=args.pretranspose,
           all_reduce=_ar_for_lin,
           all_gather=_ag_for_lin,
+          sync_all_gather=_sync_ag_for_lin,
           device=None,
           fp8_mode=args.fp8_mode,
       )
@@ -589,9 +598,11 @@ def main():
     convert_transformer_linears(
         transformer,
         fp8=args.fp8,
+        int8=args.int8,
         pretranspose=args.pretranspose,
         all_reduce=_ar_for_lin,
         all_gather=_ag_for_lin,
+        sync_all_gather=_sync_ag_for_lin,
         device=dev,
         fp8_mode=args.fp8_mode,
     )

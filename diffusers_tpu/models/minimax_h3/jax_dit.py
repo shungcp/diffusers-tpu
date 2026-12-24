@@ -356,19 +356,48 @@ def _build_modules():
       self.bias = nnx.Param(jnp.zeros((out_f,), dtype)) if bias else None
       self.weight_scale = nnx.data(None)
       self.precision = precision
+      self.row_tp_w8a8 = False
 
     def __call__(self, x):
       w = self.weight[...]
-      if w.dtype == jnp.int8 and self.weight_scale is not None and INT8_ACT:
-        # W8A8 (DT_INT8_ACT=1): per-row int8 activations into the int8 MXU
-        # path (v5e: twice the bf16 rate), int32 accumulation.
-        x32 = x.astype(jnp.float32)
-        xs = jnp.maximum(jnp.max(jnp.abs(x32), axis=-1, keepdims=True),
-                         jnp.float32(1e-12)) / 127.0
-        xq = jnp.clip(jnp.round(x32 / xs), -127, 127).astype(jnp.int8)
-        acc = jax.lax.dot_general(xq, w, (((x.ndim - 1,), (1,)), ((), ())),
-                                  preferred_element_type=jnp.int32)
-        y = (acc.astype(jnp.float32) * xs * self.weight_scale[...]).astype(x.dtype)
+      is_i8 = w.dtype == jnp.int8 and self.weight_scale is not None and INT8_ACT
+      is_f8 = w.dtype == jnp.float8_e4m3fn and self.weight_scale is not None
+      if is_i8 or is_f8:
+        q_max = jnp.float32(127.0 if is_i8 else 448.0)
+        def _w8a8_local(xl, wl, wsl):
+          x32 = xl.astype(jnp.float32)
+          rmax = jnp.maximum(
+              jnp.max(jnp.abs(x32), axis=-1, keepdims=True), jnp.float32(1e-12))
+          xs = rmax / q_max
+          scaled = x32 * (q_max / rmax)
+          if is_i8:
+            xq = jnp.clip(jnp.round(scaled), -q_max, q_max).astype(jnp.int8)
+            acc = jax.lax.dot_general(
+                xq, wl, (((xl.ndim - 1,), (1,)), ((), ())),
+                preferred_element_type=jnp.int32).astype(jnp.float32)
+          else:
+            xq = jnp.clip(scaled, -q_max, q_max).astype(jnp.float8_e4m3fn)
+            acc = jax.lax.dot_general(
+                xq, wl, (((xl.ndim - 1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32)
+          return (acc * (xs * wsl)).astype(xl.dtype)
+        tp = _tp_size()
+        if (getattr(self, "row_tp_w8a8", False) and _STREAM == "whole"
+            and tp > 1 and x.ndim == 3 and x.shape[-1] % tp == 0
+            and hasattr(jax, "shard_map")):
+          # Row-parallel (to_out, ff.out) on a replicated stream (e.g. H3-Image):
+          # quantize per-rank locally and dequantize to x.dtype before psum,
+          # avoiding GSPMD's 128-lane-padded (B,L,1) all-reduce-max and 4-byte
+          # int32/f32 all-reduce-sum (halves ICI bytes, tighter local scale).
+          from jax.sharding import PartitionSpec as P
+          y = jax.shard_map(
+              lambda xl, wl, wsl: jax.lax.psum(_w8a8_local(xl, wl, wsl), "tp"),
+              in_specs=(P(None, None, "tp"), P(None, "tp"), P()),
+              out_specs=P(None, None, None),
+              check_vma=False,
+          )(x, w, self.weight_scale[...])
+        else:
+          y = _w8a8_local(x, w, self.weight_scale[...])
         return y + self.bias[...] if self.bias is not None else y
       if w.dtype == jnp.int8 and self.weight_scale is not None:
         # Weight-only int8 (`load_transformer(int8=True)`): half the bytes
@@ -376,19 +405,6 @@ def _build_modules():
         y = jax.lax.dot_general(x, w.astype(x.dtype),
                                 (((x.ndim - 1,), (1,)), ((), ())))
         y = (y.astype(jnp.float32) * self.weight_scale[...]).astype(x.dtype)
-        return y + self.bias[...] if self.bias is not None else y
-      if w.dtype == jnp.float8_e4m3fn and self.weight_scale is not None:
-        f8_max = jnp.float32(448.0)
-        x32 = x.astype(jnp.float32)
-        row_max = jnp.maximum(
-            jnp.max(jnp.abs(x32), axis=-1, keepdims=True), jnp.float32(1e-12))
-        x_scale = row_max / f8_max
-        q_x = jnp.clip(x32 / x_scale, -f8_max, f8_max).astype(
-            jnp.float8_e4m3fn)
-        acc = jax.lax.dot_general(
-            q_x, w, (((x.ndim - 1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32)
-        y = (acc * x_scale * self.weight_scale[...]).astype(x.dtype)
         return y + self.bias[...] if self.bias is not None else y
       y = jax.lax.dot_general(x, w,
                               (((x.ndim - 1,), (1,)), ((), ())),
@@ -696,6 +712,7 @@ def _build_modules():
           os.environ.get("DT_PALLAS_FFN") == "1"
           and getattr(self, "swiglu_tp", 1) == _tp_size()
           and x.shape[1] >= 1024
+          and self.proj.weight[...].dtype != jnp.int8
       ):
         from ...kernels import pallas_ffn
         ws_proj = (
@@ -883,16 +900,24 @@ def _build_modules():
       def _dot_nt(a, w):
         return jax.lax.dot_general(a, w, (((a.ndim - 1,), (1,)), ((), ())))
 
-      def _dot_nt_fp8(a, w_f8, w_scale):
-        f8_max = jnp.float32(448.0)
+      def _dot_nt_q(a, w_q, w_scale):
+        is_i8 = (w_q.dtype == jnp.int8)
+        q_max = jnp.float32(127.0) if is_i8 else jnp.float32(448.0)
         a32 = a.astype(jnp.float32)
         row_max = jnp.maximum(
             jnp.max(jnp.abs(a32), axis=-1, keepdims=True), jnp.float32(1e-12))
-        a_scale = row_max / f8_max
-        q_a = jnp.clip(a32 / a_scale, -f8_max, f8_max).astype(jnp.float8_e4m3fn)
-        acc = jax.lax.dot_general(
-            q_a, w_f8, (((a.ndim - 1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32)
+        a_scale = row_max / q_max
+        inv_scale = q_max / row_max
+        if is_i8:
+          q_a = jnp.clip(jnp.round(a32 * inv_scale), -q_max, q_max).astype(jnp.int8)
+          acc = jax.lax.dot_general(
+              q_a, w_q, (((a.ndim - 1,), (1,)), ((), ())),
+              preferred_element_type=jnp.int32).astype(jnp.float32)
+        else:
+          q_a = jnp.clip(a32 * inv_scale, -q_max, q_max).astype(jnp.float8_e4m3fn)
+          acc = jax.lax.dot_general(
+              q_a, w_q, (((a.ndim - 1,), (1,)), ((), ())),
+              preferred_element_type=jnp.float32)
         return (acc * a_scale * w_scale).astype(a.dtype)
 
       def _is_plain_linear(lin):
@@ -901,27 +926,30 @@ def _build_modules():
         ws = lin.weight_scale[...] if lin.weight_scale is not None else None
         return ws is None and lin.bias is None
 
-      def _is_fp8_linear(lin):
+      def _is_q_linear(lin):
         if lin is None or lin.bias is not None:
           return False
         ws = lin.weight_scale[...] if lin.weight_scale is not None else None
-        return ws is not None and lin.weight[...].dtype == jnp.float8_e4m3fn
+        if ws is None:
+          return False
+        dt = lin.weight[...].dtype
+        return dt == jnp.float8_e4m3fn or (dt == jnp.int8 and INT8_ACT)
 
-      # Pre-gather plain BF16/FP32 or FP8 FSDP weights once per block so GSPMD
-      # shares one SparseCore-offloaded weight all-gather across all k slabs.
-      use_fsdp_out_fp8 = (not whole_stream) and _is_fp8_linear(self.attn.to_out)
-      use_fsdp_out = (not whole_stream) and (_is_plain_linear(self.attn.to_out) or use_fsdp_out_fp8)
+      # Pre-gather plain BF16/FP32 or W8A8 (FP8/INT8) FSDP weights once per block
+      # so GSPMD shares one SparseCore-offloaded weight all-gather across all k slabs.
+      use_fsdp_out_q = (not whole_stream) and _is_q_linear(self.attn.to_out)
+      use_fsdp_out = (not whole_stream) and (_is_plain_linear(self.attn.to_out) or use_fsdp_out_q)
       _ff_uninterleaved = getattr(self.ff, "swiglu_tp", 1) == 1
-      use_fsdp_ffn_fp8 = (
+      use_fsdp_ffn_q = (
           not whole_stream and not ffn_tp and _ff_uninterleaved
-          and _is_fp8_linear(getattr(self.ff, "proj", None))
-          and _is_fp8_linear(getattr(self.ff, "out", None))
+          and _is_q_linear(getattr(self.ff, "proj", None))
+          and _is_q_linear(getattr(self.ff, "out", None))
       )
       use_fsdp_ffn = (
           not whole_stream and not ffn_tp and _ff_uninterleaved
           and ((_is_plain_linear(getattr(self.ff, "proj", None))
                 and _is_plain_linear(getattr(self.ff, "out", None)))
-               or use_fsdp_ffn_fp8)
+               or use_fsdp_ffn_q)
       )
       use_fsdp_qkv = (not whole_stream and qkv_mode == "fsdp"
                       and self.attn.w_qkv is None
@@ -929,18 +957,23 @@ def _build_modules():
                       and _is_plain_linear(self.attn.to_k)
                       and _is_plain_linear(self.attn.to_v))
       use_fused_qkv = (not use_fsdp_qkv) and (self.attn.w_qkv is not None)
-      use_fp8_qkv = (
+      use_q_qkv = (
           not use_fsdp_qkv and not use_fused_qkv
-          and _is_fp8_linear(self.attn.to_q)
-          and _is_fp8_linear(self.attn.to_k)
-          and _is_fp8_linear(self.attn.to_v)
+          and _is_q_linear(self.attn.to_q)
+          and _is_q_linear(self.attn.to_k)
+          and _is_q_linear(self.attn.to_v)
+          and (self.attn.to_q.weight[...].dtype
+               == self.attn.to_k.weight[...].dtype
+               == self.attn.to_v.weight[...].dtype)
       )
       w_out = _wsc(self.attn.to_out.weight[...], None, None) if use_fsdp_out else None
-      ws_out = _wsc(self.attn.to_out.weight_scale[...], None) if use_fsdp_out_fp8 else None
+      ws_out = _wsc(self.attn.to_out.weight_scale[...], None) if use_fsdp_out_q else None
       w_ff_proj = _wsc(self.ff.proj.weight[...], None, None) if use_fsdp_ffn else None
-      ws_ff_proj = _wsc(self.ff.proj.weight_scale[...], None) if use_fsdp_ffn_fp8 else None
+      ws_ff_proj = self.ff.proj.weight_scale[...] if use_fsdp_ffn_q else None
+      if use_fsdp_ffn_q:
+        ws_ff_proj = _wsc(ws_ff_proj, None)
       w_ff_out = _wsc(self.ff.out.weight[...], None, None) if use_fsdp_ffn else None
-      ws_ff_out = _wsc(self.ff.out.weight_scale[...], None) if use_fsdp_ffn_fp8 else None
+      ws_ff_out = _wsc(self.ff.out.weight_scale[...], None) if use_fsdp_ffn_q else None
       if use_fsdp_qkv:
         w_k = _wsc(self.attn.to_k.weight[...], None, None)
         w_v = _wsc(self.attn.to_v.weight[...], None, None)
@@ -999,44 +1032,77 @@ def _build_modules():
           q_n = self.attn.norm_q(q_h)
           q_i = apply_rope_bhsd(q_n, *rope_i, permuted=perm_rope) if rope_i is not None else q_n
         else:
-          if use_fp8_qkv:
+          if use_q_qkv:
             # Quantize h1 ONCE on each chip's 1/8 shard BEFORE all-gathering:
             # exact W8A8 math, 50% smaller h1 AG payload, 24x less quant work.
-            f8_max = jnp.float32(448.0)
+            _qkv_i8 = (self.attn.to_q.weight[...].dtype == jnp.int8)
+            q_max = jnp.float32(127.0) if _qkv_i8 else jnp.float32(448.0)
+            h1_f32 = h1_i.astype(jnp.float32)
+            row_max = jnp.maximum(
+                jnp.max(jnp.abs(h1_f32), axis=-1, keepdims=True), jnp.float32(1e-12))
+            h1_sc = row_max / q_max
+            inv_sc = q_max / row_max
+            if _qkv_i8:
+              q_h1_loc = jnp.clip(jnp.round(h1_f32 * inv_sc), -q_max, q_max).astype(jnp.int8)
+            else:
+              q_h1_loc = jnp.clip(h1_f32 * inv_sc, -q_max, q_max).astype(jnp.float8_e4m3fn)
             if whole_stream or prefetched_h1 is not None:
-              h1_f32 = h1_i.astype(jnp.float32)
-              h1_sc = jnp.maximum(
-                  jnp.max(jnp.abs(h1_f32), axis=-1, keepdims=True), jnp.float32(1e-12)
-              ) / f8_max
-              q_h1_rep = jnp.clip(h1_f32 / h1_sc, -f8_max, f8_max).astype(jnp.float8_e4m3fn)
+              q_h1_rep = q_h1_loc
               s_h1_rep = h1_sc
             else:
-              h1_f32 = h1_i.astype(jnp.float32)
-              h1_sc = jnp.maximum(
-                  jnp.max(jnp.abs(h1_f32), axis=-1, keepdims=True), jnp.float32(1e-12)
-              ) / f8_max
-              q_h1_loc = jnp.clip(h1_f32 / h1_sc, -f8_max, f8_max).astype(jnp.float8_e4m3fn)
-              q_h1_rep = _wsc(q_h1_loc, None, None, None)
-              s_h1_rep = _wsc(h1_sc, None, None, None)
-            def _qkv_fp8(lin):
-              acc = jax.lax.dot_general(
-                  q_h1_rep, lin.weight[...], (((q_h1_rep.ndim - 1,), (1,)), ((), ())),
-                  preferred_element_type=jnp.float32)
-              return _wsc((acc * s_h1_rep * lin.weight_scale[...]).astype(h1_i.dtype),
-                          None, None, "tp")
-            kx = _qkv_fp8(self.attn.to_k)
-            vx = _qkv_fp8(self.attn.to_v)
-            qx = _qkv_fp8(self.attn.to_q)
+              # Barrier prevents GSPMD from hoisting all-gather above f32->s8/fp8.
+              # Squeeze trailing dim=1 before AG so TPU does NOT pad (B,L,1) to
+              # 128 lanes (which otherwise all-gathers 128x padded zeros!).
+              q_h1_loc = _wsc(q_h1_loc, None, "tp", None)
+              if h1_sc.shape[0] == 1:
+                h1_sc_s = _wsc(h1_sc.reshape(-1), "tp")
+                q_h1_loc, h1_sc_s = jax.lax.optimization_barrier((q_h1_loc, h1_sc_s))
+                q_h1_rep = _wsc(q_h1_loc, None, None, None)
+                s_h1_rep = _wsc(h1_sc_s, None)[None, :, None]
+              else:
+                h1_sc_s = _wsc(h1_sc[..., 0], None, "tp")
+                q_h1_loc, h1_sc_s = jax.lax.optimization_barrier((q_h1_loc, h1_sc_s))
+                q_h1_rep = _wsc(q_h1_loc, None, None, None)
+                s_h1_rep = _wsc(h1_sc_s, None, None)[:, :, None]
+            def _qkv_q(lin, *, apply_act_scale=True):
+              if _qkv_i8:
+                acc = jax.lax.dot_general(
+                    q_h1_rep, lin.weight[...], (((q_h1_rep.ndim - 1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.int32).astype(jnp.float32)
+              else:
+                acc = jax.lax.dot_general(
+                    q_h1_rep, lin.weight[...], (((q_h1_rep.ndim - 1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32)
+              y = acc * (s_h1_rep * lin.weight_scale[...]) if apply_act_scale else (acc * lin.weight_scale[...])
+              return _wsc(y.astype(h1_i.dtype), None, None, "tp")
+            # Q and K go directly into RMSNorm (scale-invariant to positive
+            # per-token s_h1_rep). Barrier in bf16 BOTH before and after
+            # swapaxes(1, 2): before keeps Q/K dots single-output bf16; after
+            # prevents norm_k/norm_q from hoisting bf16->f32 above swapaxes
+            # while keeping S_i (8-aligned) on the sublane dim (~50 ms/step saved!).
+            kx = _qkv_q(self.attn.to_k, apply_act_scale=False)
+            vx = _qkv_q(self.attn.to_v, apply_act_scale=True)
+            qx = _qkv_q(self.attn.to_q, apply_act_scale=False)
+            kx, qx, vx = jax.lax.optimization_barrier((kx, qx, vx))
+            k_sw, q_sw = jax.lax.optimization_barrier((
+                jnp.swapaxes(kx.reshape(sh), 1, 2),
+                jnp.swapaxes(qx.reshape(sh), 1, 2),
+            ))
+            k_n = self.attn.norm_k(k_sw)
+            q_n = self.attn.norm_q(q_sw)
+            k_i = apply_rope_bhsd(k_n, *rope_i, permuted=perm_rope) if rope_i is not None else k_n
+            v_i = jnp.swapaxes(vx.reshape(sh), 1, 2)
+            q_i = apply_rope_bhsd(q_n, *rope_i, permuted=perm_rope) if rope_i is not None else q_n
           else:
             h1_rep = h1_i if (whole_stream or prefetched_h1 is not None) else _wsc(h1_i, None, None, None)
             kx = _wsc(self.attn.to_k(h1_rep), None, None, "tp")
             vx = _wsc(self.attn.to_v(h1_rep), None, None, "tp")
             qx = _wsc(self.attn.to_q(h1_rep), None, None, "tp")
-          k_n = self.attn.norm_k(jnp.swapaxes(kx.reshape(sh), 1, 2))
-          q_n = self.attn.norm_q(jnp.swapaxes(qx.reshape(sh), 1, 2))
-          k_i = apply_rope_bhsd(k_n, *rope_i, permuted=perm_rope) if rope_i is not None else k_n
-          v_i = jnp.swapaxes(vx.reshape(sh), 1, 2)
-          q_i = apply_rope_bhsd(q_n, *rope_i, permuted=perm_rope) if rope_i is not None else q_n
+            k_n = self.attn.norm_k(jnp.swapaxes(kx.reshape(sh), 1, 2))
+            q_n = self.attn.norm_q(jnp.swapaxes(qx.reshape(sh), 1, 2))
+            k_i = apply_rope_bhsd(k_n, *rope_i, permuted=perm_rope) if rope_i is not None else k_n
+            v_i = jnp.swapaxes(vx.reshape(sh), 1, 2)
+            q_i = apply_rope_bhsd(q_n, *rope_i, permuted=perm_rope) if rope_i is not None else q_n
         ks.append(k_i)
         vs.append(v_i)
         qs.append(q_i)
@@ -1134,8 +1200,8 @@ def _build_modules():
         else:
           o_i = _attn(q_i, K, V, **_kv_kw)
         o_i = jnp.swapaxes(o_i, 1, 2).reshape(x_i.shape[:-1] + (-1,))
-        if use_fsdp_out_fp8:
-          att_i = _wsc(_dot_nt_fp8(_wsc(o_i.astype(x_i.dtype), None, "tp", None), w_out, ws_out),
+        if use_fsdp_out_q:
+          att_i = _wsc(_dot_nt_q(_wsc(o_i.astype(x_i.dtype), None, "tp", None), w_out, ws_out),
                        None, "tp", None)
         elif use_fsdp_out:
           att_i = _wsc(_dot_nt(_wsc(o_i.astype(x_i.dtype), None, "tp", None), w_out),
@@ -1151,10 +1217,10 @@ def _build_modules():
                 self.norm2(x_i), seg_i, idx_i,
                 lambda t, ix, ii: t * (1.0 + rows_slab(scale_mlp, ix, ii)) + rows_slab(shift_mlp, ix, ii)),
             *stream_spec)
-        if use_fsdp_ffn_fp8:
-          y_ff = _wsc(_dot_nt_fp8(h2_i, w_ff_proj, ws_ff_proj), None, "tp", None)
+        if use_fsdp_ffn_q:
+          y_ff = _wsc(_dot_nt_q(h2_i, w_ff_proj, ws_ff_proj), None, "tp", None)
           val_ff, gate_ff = jnp.split(y_ff, 2, axis=-1)
-          ff_i = _wsc(_dot_nt_fp8(val_ff * jax.nn.silu(gate_ff), w_ff_out, ws_ff_out),
+          ff_i = _wsc(_dot_nt_q(val_ff * jax.nn.silu(gate_ff), w_ff_out, ws_ff_out),
                       None, "tp", None)
         elif use_fsdp_ffn:
           y_ff = _wsc(_dot_nt(h2_i, w_ff_proj), None, "tp", None)
@@ -1445,10 +1511,15 @@ def _build_modules():
       _b0_out = self.transformer_blocks[0].attn.to_out if self.transformer_blocks else None
       _quant_weights = (_b0_out is not None and _b0_out.weight_scale is not None
                         and _b0_out.weight_scale[...] is not None)
-      _fp8_qslab_ok = (
+      _q_qslab_ok = (
           _quant_weights
-          and _b0_out.weight[...].dtype == jnp.float8_e4m3fn
-          and os.environ.get("DT_JAX_QSLAB_FP8", "1") == "1"
+          and (
+              (_b0_out.weight[...].dtype == jnp.float8_e4m3fn
+               and os.environ.get("DT_JAX_QSLAB_FP8", "1") == "1")
+              or (_b0_out.weight[...].dtype == jnp.int8
+                  and INT8_ACT
+                  and os.environ.get("DT_JAX_QSLAB_INT8", "1") == "1")
+          )
       )
       _qslab_ok = (
           (_qslab_k > 1 or bool(_qslab_custom))
@@ -1459,7 +1530,7 @@ def _build_modules():
           and padded >= 2 * _qslab_align
           and (padded % _qslab_align == 0 or bool(_qslab_custom))
           and os.environ.get("DT_PALLAS_FFN") != "1"
-          and (not _quant_weights or _fp8_qslab_ok or os.environ.get("DT_JAX_QSLAB_FORCE") == "1")
+          and (not _quant_weights or _q_qslab_ok or os.environ.get("DT_JAX_QSLAB_FORCE") == "1")
       )
       if _qslab_ok:
         _slab_carry = os.environ.get("DT_JAX_SLAB_CARRY", "1") == "1"
@@ -2304,20 +2375,24 @@ def _spec_for(name):
   return P()
 
 
-def quantize_transformer_fp8(model, mesh=None):
-  """Quantize the 6 big Linears per transformer block to float8_e4m3fn."""
+def _quantize_transformer(model, *, q_dtype, q_max: float, round_vals: bool,
+                          tag: str, mesh=None):
+  """Quantize the 6 big Linears per transformer block to `q_dtype` (per-out-channel)."""
   import jax
   import jax.numpy as jnp
   from flax import nnx
   from ...distributed import make_global_array
 
-  f8_max = jnp.float32(448.0)
+  qmax_f = jnp.float32(q_max)
 
   @jax.jit
   def _quant_w(w):
     w32 = w.astype(jnp.float32)
-    scale = jnp.maximum(jnp.max(jnp.abs(w32), axis=1), jnp.float32(1e-12)) / f8_max
-    qw = jnp.clip(w32 / scale[:, None], -f8_max, f8_max).astype(jnp.float8_e4m3fn)
+    scale = jnp.maximum(jnp.max(jnp.abs(w32), axis=1), jnp.float32(1e-12)) / qmax_f
+    scaled = w32 / scale[:, None]
+    if round_vals:
+      scaled = jnp.round(scaled)
+    qw = jnp.clip(scaled, -qmax_f, qmax_f).astype(q_dtype)
     return qw, scale
 
   targets = (
@@ -2338,11 +2413,14 @@ def quantize_transformer_fp8(model, mesh=None):
           (mesh is not None and mesh.devices.size > 1) or w.shape[0] == 1):
         # Leave the modulation in bfloat16 when HBM is not the constraint
         # (several chips) or when it is a placeholder (`--adaln-host`): its
-        # fp8 error accumulates over 50 blocks (v7x-8 ref2va DINO 0.8057).
+        # quantization error accumulates over 50 blocks.
         continue
       mem_kind = getattr(w.sharding, "memory_kind", None) if hasattr(w, "sharding") else None
       w_name = f"transformer_blocks.{i}.{parent_attr}.{leaf_attr}.weight"
       s_name = f"transformer_blocks.{i}.{parent_attr}.{leaf_attr}.weight_scale"
+      # Replicate tiny 1D ff.proj.weight_scale (112 KB/block = 5.6 MB total) so
+      # FSDP Q-slab skips 50 synchronous 1D all-gathers every denoise step.
+      s_spec = jax.sharding.PartitionSpec() if (parent_attr == "ff" and leaf_attr == "proj") else _spec_for(s_name)
       # Compute on device then place back in original memory_kind if offloaded
       if mesh is not None and mem_kind == "pinned_host":
         w_dev = make_global_array(
@@ -2351,20 +2429,40 @@ def quantize_transformer_fp8(model, mesh=None):
         qw = make_global_array(
             qw_dev, jax.sharding.NamedSharding(mesh, _spec_for(w_name), memory_kind="pinned_host"))
         scale = make_global_array(
-            scale_dev, jax.sharding.NamedSharding(mesh, _spec_for(s_name), memory_kind="pinned_host"))
+            scale_dev, jax.sharding.NamedSharding(mesh, s_spec, memory_kind="pinned_host"))
       else:
         qw, scale = _quant_w(w)
         if mesh is not None:
           qw = make_global_array(
               qw, jax.sharding.NamedSharding(mesh, _spec_for(w_name), memory_kind=mem_kind))
           scale = make_global_array(
-              scale, jax.sharding.NamedSharding(mesh, _spec_for(s_name), memory_kind=mem_kind))
+              scale, jax.sharding.NamedSharding(mesh, s_spec, memory_kind=mem_kind))
       lin.weight = nnx.Param(qw)
       lin.weight_scale = nnx.data(nnx.Param(scale))
+      lin.row_tp_w8a8 = (
+          (parent_attr, leaf_attr) in (("attn", "to_out"), ("ff", "out"))
+          and mesh is not None and tp_axis_size(mesh) > 1
+      )
       count += 1
-  print(f"  [fp8] Quantized {count} Linear layers to float8_e4m3fn across "
+  print(f"  [{tag}] Quantized {count} Linear layers to {q_dtype} across "
         f"{len(model.transformer_blocks)} blocks", flush=True)
   return model
+
+
+def quantize_transformer_fp8(model, mesh=None):
+  """Quantize the 6 big Linears per transformer block to float8_e4m3fn."""
+  import jax.numpy as jnp
+  return _quantize_transformer(
+      model, q_dtype=jnp.float8_e4m3fn, q_max=448.0, round_vals=False,
+      tag="fp8", mesh=mesh)
+
+
+def quantize_transformer_int8(model, mesh=None):
+  """Quantize the 6 big Linears per transformer block to W8A8 int8 (native MXU on v6e/v5e)."""
+  import jax.numpy as jnp
+  return _quantize_transformer(
+      model, q_dtype=jnp.int8, q_max=127.0, round_vals=True,
+      tag="int8", mesh=mesh)
 
 
 def interleave_swiglu_weights(model, mesh=None):

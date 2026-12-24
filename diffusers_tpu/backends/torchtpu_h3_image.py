@@ -100,6 +100,9 @@ def parse_args():
                  help="Quantize the 50 DiT block linears to E4M3 FP8 (per-channel "
                       "weight scale, per-row activation scale for w8a8; adaln_proj "
                       "stays BF16).")
+  p.add_argument("--int8", action="store_true",
+                 help="Quantize the 50 DiT block linears to W8A8 INT8 (native int8 "
+                      "MXU on v6e/v5e; adaln_proj stays BF16).")
   p.add_argument("--fp8-mode", choices=("w8a8", "w8a16"), default="w8a8",
                  help="FP8 dot mode when --fp8 is set (default: w8a8).")
   p.add_argument("--qk-fp8", action="store_true",
@@ -128,9 +131,12 @@ def main():
     os.environ["DT_OURS_QK_FP8"] = "1"
   if args.post_attn_pipe:
     os.environ["DT_POST_ATTN_PIPE"] = "1"
+  if args.fp8 and args.int8:
+    raise ValueError("Cannot enable both --fp8 and --int8")
   os.environ["DT_H3_FP8"] = "1" if args.fp8 else "0"
+  os.environ["DT_H3_INT8"] = "1" if args.int8 else "0"
   os.environ["DT_H3_FP8_MODE"] = args.fp8_mode if args.fp8 else "bf16"
-  os.environ["DT_H3_PRETRANSPOSE"] = "1" if (args.pretranspose or args.fp8) else "0"
+  os.environ["DT_H3_PRETRANSPOSE"] = "1" if args.pretranspose else "0"
 
   import numpy as np
   import torch
@@ -223,13 +229,14 @@ def main():
   ours_splash_tt.prepare_dit_blocks(
       transformer, aot_group=args.aot_group, fixed_m=True, verbose=say
   )
-  if args.fp8 or args.pretranspose:
+  if args.fp8 or args.int8 or args.pretranspose:
     n_conv = 0
     for block in transformer.transformer_blocks:
       block.to(device)
       n_conv += tp_h3.convert_block_linears(
           block,
           fp8=args.fp8,
+          int8=args.int8,
           fp8_mode=args.fp8_mode,
           pretranspose=args.pretranspose,
           all_reduce=all_reduce if tp_size > 1 else None,
@@ -239,7 +246,7 @@ def main():
     say(f"  [tp-h3-image] converted {n_conv} block linears across "
         f"{len(transformer.transformer_blocks)} blocks "
         f"(fp8={args.fp8}{'/' + args.fp8_mode if args.fp8 else ''}, "
-        f"pretranspose={args.pretranspose})", flush=True)
+        f"int8={args.int8}, pretranspose={args.pretranspose})", flush=True)
   else:
     transformer.to(device)
   dit_aot = aot_dit.AotBlocks(

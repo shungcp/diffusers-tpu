@@ -17,17 +17,21 @@
 
 | Workflow / 模式 | JAX (`libtpu 0.0.55`) | `torchax` (`libtpu 0.0.55`) | `torch_tpu` (`libtpu 0.0.55`) |
 | :--- | :---: | :---: | :---: |
-| **text-to-video, lossless / 文生视频, 无损** | **86.0 s** *(`ramp + pb=2 + REPL_X0`; was `86.5 / 90.2 / 110.0 s`)* | **101.8 s** *(pure traced; **90.5 s** `--native-dit`; was `103.5 / 98.6 s`)* | **85.5 s** *(`aot-group 10`; **85.6 s** `aot-group 5`, `vae 1.8 s`; was `85.8 / 97.5 / 124.0 s`)* |
-| **text-to-video, lossy / 文生视频, 有损** | **25.1 s** *(`--sparse-window 16`, `DINOv2 0.9362`)* / **24.4 s** *(`--sparse-topk 0.25`, `den 20.3 s`, `DINOv2 0.9397`)* | 34.8 s | **24.0 s** *(`--sparse-window 16`, `DINOv2 0.9467`)* / **22.3 s** *(`--sparse-topk 0.25`, `DINOv2 0.9443`)* / **21.8 s** *(`--sparse-topk 0.20`, `DINOv2 0.9437`)* |
-| **reference-to-video, lossless / 参考图生视频, 无损** | **111.2 s** *(`denoise 107.9 + decode 1.7 s`; was `139.2 s`)* | 186.7 s | **109.9 s** *(`denoise 107.0 + decode 3.0 s`; was `164.9 s`)* |
-| **reference-to-video, lossy / 参考图生视频, 有损** | **38.4 s** *(`denoise 34.0 + decode 1.7 s`; was `51.2 s`)* | 51.6 s | **33.5 s** *(`denoise 30.9 + decode 2.7 s`; was `57.7 s`)* |
-| **Resident `jax_server` (`t2va` lossless / lossy / `ref2va` lossless)** | **89.6 s** / **26.1 s** / **112.9 s** *(decode `1.7–1.8 s`)* | — | — |
+| **text-to-video, BF16 lossless / 文生视频, BF16 无损** | **86.0 s** *(`ramp + pb=2 + REPL_X0`; was `86.5 / 90.2 / 110.0 s`)* | **101.8 s** *(pure traced; **89.4 s** `--native-dit`; was `90.5 / 98.6 s`)* | **85.5 s** *(`aot-group 10`; **85.6 s** `aot-group 5`, `vae 1.8 s`; was `85.8 / 97.5 / 124.0 s`)* |
+| **text-to-video, W8A8 `--int8` dense / 文生视频, INT8 稠密** | **81.1 s** *(default `ramp`, `DINOv2 0.9801`, `PSNR 19.13 dB`)* / **80.6 s** *(`flat + pb=0`, `den 78.7 + dec 1.8 s`, `DINOv2 0.9503`)* | **85.6 s** *(`--native-dit`, `DINOv2 0.9437`, `PSNR 15.77 dB`)* | **79.8 s** *(`DINOv2 0.9727`, `PSNR 17.99 dB`)* |
+| **text-to-video, BF16 lossy / 文生视频, BF16 有损** | **25.1 s** *(`--sparse-window 16`, `DINOv2 0.9362`)* / **24.4 s** *(`--sparse-topk 0.25`, `den 20.3 s`, `DINOv2 0.9397`)* | 34.8 s | **24.0 s** *(`--sparse-window 16`, `DINOv2 0.9467`)* / **22.3 s** *(`--sparse-topk 0.25`, `DINOv2 0.9443`)* / **21.8 s** *(`--sparse-topk 0.20`, `DINOv2 0.9437`)* |
+| **text-to-video, `--int8` lossy / 文生视频, INT8 有损** | **20.6 s** *(`ramp`, `topk 0.25`, `DINOv2 0.9257`)* / **20.3 s** *(`flat`, `topk 0.25`, `DINOv2 0.9260`)* / **19.8 s** *(`flat`, `topk 0.20`, `DINOv2 0.9244`)* | — | **20.0 s** *(`topk 0.25`, `DINOv2 0.9470`, `PSNR 15.63 dB`)* / **19.4 s** *(`topk 0.20`, `DINOv2 0.9461`, `PSNR 15.62 dB`)* |
+| **reference-to-video, BF16 lossless / 参考图生视频, BF16 无损** | **110.1 s** *(`--runs 2`, `den 108.2 + dec 1.8 s`; was `111.2 / 139.2 s`)* | 186.7 s | **109.9 s** *(`denoise 107.0 + decode 3.0 s`; was `164.9 s`)* |
+| **reference-to-video, W8A8 `--int8` dense / 参考图生视频, INT8 稠密** | **105.1 s** *(`den 103.1 + dec 1.8 s`, `DINOv2 0.9361`, `PSNR 18.03 dB`)* | — | **102.5 s** *(same-run BF16 `113.4 s`; `DINOv2 0.9293`, `PSNR 17.63 dB`)* |
+| **reference-to-video, lossy / 参考图生视频, 有损** | **38.4 s** *(BF16 `win16`)* / **28.4 s** *(`--int8` `topk 0.25`, `DINOv2 0.8963`, `PSNR 18.00 dB`)* | 51.6 s | **33.5 s** *(BF16 `win16`)* / **26.3 s** *(`--int8` `topk 0.25`, `DINOv2 0.8889`, `PSNR 15.65 dB`)* |
+| **Resident `jax_server` (`t2va` dense / lossy / `ref2va` lossless)** | BF16 **89.6 s** / **26.1 s** / **112.9 s**; `--int8` **84.4 s** / **24.0 s** / — | — | — |
 
 ### 2.2 Pika-H3-Flex — 6 steps, `768×1344`, 345 frames (with audio)
 
 | Workflow / 模式 | JAX | `torchax` | `torch_tpu` |
 | :--- | :---: | :---: | :---: |
-| **text-to-video (`t2va`) / 文生视频** | **29.6 s** *(was `36.5 s`)* | **38.5 s** | **28.8 s** *(was `46.6 s`)* |
+| **text-to-video (`t2va`), BF16 / 文生视频, BF16** | **28.3 s** *(`--runs 2`; was `29.6 / 36.5 s`)* | **38.5 s** | **28.6 s** *(was `28.8 / 46.6 s`)* |
+| **text-to-video (`t2va`), W8A8 `--int8` / 文生视频, INT8** | **26.9 s** *(`DINOv2 0.9759`, `PSNR 15.76 dB`)* | — | **26.8 s** *(`DINOv2 0.9821`, `PSNR 16.13 dB`)* |
 | **reference-to-video (`ref2va`) / 参考图生视频** | **51.1 s** | — | — |
 
 ---
@@ -124,20 +128,32 @@ Following XProf microsecond profiling against the measured `77.5–78.4 s` pure 
 | **`jax_server` (Resident)** | Q-slab + `kv_mask_last_only` + replicated local `shard_map` VAE (`--no-audio`) | **`89.6 s`** | **`26.1 s`** | **`112.9 s`** | — | — | Warm decode `1.7–1.8 s` (down from `3.8–3.9 s`) |
 | **`torchax`** | Pure traced / `--native-dit` (`FULL_LANE_ROPE` + `optimize_for_inference` + `segments` + local VAE) | `101.8 s` / **`90.5 s`** | `34.8 s` | `186.7 s` | `51.6 s` | `38.5 s` | `--native-dit` DiT `84.1 s` + decode `1.9 s` |
 
+### 3.3 W8A8 INT8 Q-Slab FSDP & Multi-Run Tile-Sharded VAE (2026-12-24) / W8A8 INT8 Q-Slab FSDP 与多轮 Tile 分片 VAE
+
+On exact H3 Q-slab GEMM shapes on `v6e`, BF16 reaches `843.5 TFLOPS`, FP8 E4M3 drops to `704.3 TFLOPS` (no native FP8 MXU), and **INT8 reaches `1,380.3 TOPS`** (`1.46×–2.08×` faster). SplashAttention stays in BF16 because `v6e` attention is VPU-bound on `exp` (microbenchmarked INT8 QK `4.54 ms` / QKPV `4.64 ms` vs BF16 `4.38 ms` at `S=53,248`). `--int8` quantizes only the 6 DiT block linears (`to_q/k/v`, `to_out`, `ff.proj`, `ff.out`) with per-output-channel weight scales and per-row dynamic activation scales (`int32` accumulation), keeping text encoder, VAE, audio, and multi-chip `adaln_proj` in BF16.
+
+在 `v6e` 的 H3 Q-slab GEMM 实测中，BF16 为 `843.5 TFLOPS`，FP8 E4M3 反而降至 `704.3 TFLOPS`，而 **INT8 达 `1,380.3 TOPS`**（快 `1.46×–2.08×`）。SplashAttention 保持 BF16（`v6e` 受限于 VPU `exp`，`S=53,248` 下 INT8 QK `4.54 ms` 慢于 BF16 `4.38 ms`）。`--int8` 仅量化每个 DiT block 的 6 个线性层（逐输出通道权重 scale + 逐行动态激活 scale、`int32` 累加），文本编码器、VAE、音频与多卡 `adaln_proj` 保持 BF16。
+
+1. **1-byte pre-AG `h1` + 1-D squeezed scales**: `optimization_barrier` prevents GSPMD from hoisting `all-gather` above `f32 -> s8/fp8` (removing `133.8 ms/step` replicated `convert`), and squeezing `(B, L, 1)` to 1-D (`(B, L)` for `B > 1`) avoids 128-lane TPU padding (`4.08 GB/step` padded zeros). In `torch_tpu`, padding 1-D `f32` scales to a multiple of 256 elements (`1248 -> 1280` on the tail slab) keeps them on async SparseCore AG and eliminates 50× synchronous TC `all-reduce` (`21.69 -> 0.00 ms/step`).
+2. **Global `row_amax` & replicated `ff.proj` scales**: under `DT_TT_FSDP=1`, row-parallel `to_out` and `ff.net[2]` sync per-output-channel `amax` across TP ranks at load time so all-gathered weight slices share one exact scale; in JAX, replicating `ff.proj.weight_scale` (`5.6 MB` across 50 blocks) drops 50 synchronous 1-D AGs (exposed AG wait `71.7 -> 0.5 ms/step`, SC0 AG busy `643.8 -> 214.2 ms/step`).
+3. **Scale-invariant Q/K + double `bf16` barrier around `swapaxes`**: skipping `x_scale` on Q/K before `RMSNorm` (exact up to `eps=1e-5`) improved `torch_tpu` dense `PSNR 15.67 -> 17.99 dB` (`DINOv2 0.9688 -> 0.9727`, `79.9 -> 79.8 s`). In JAX, placing `bf16` `optimization_barrier`s both before and after `swapaxes(1, 2)` keeps Q/K dots single-output `bf16`, blocks `RMSNorm`'s `f32` hoist across `swapaxes`, and preserves `S_i` on the 8-aligned sublane dim (`denoise 79.6 -> 78.6 s`, `gen 80.6 s` `flat` / `81.1 s` `ramp`). Running `RMSNorm` before `swapaxes` on `(B, L, 7, 128)` regressed both backends (`+2.6 s` `torch_tpu`, `+1.1 s` JAX) and was reverted.
+4. **Multi-run tile-sharded VAE on `v6e-8`**: `jax_pipeline.py` previously disabled `decode_tile_shard` for `--runs > 1` on all `<48 GiB` devices (lumping 32 GiB `v6e` with 16 GiB `v5e`). On `v6e-8` with `--adaln-host` (non-MoE), resident DiT + replicated VAE use only `6.5 GiB/chip` (BF16) / `4.3 GiB/chip` (INT8), cutting warm decode from `4.1 -> 1.8 s` (`-2.3 s`). Smaller/16 GiB/MoE configs keep TP decode with `vae_tile_batch=4` (avoiding the `8` OOM).
+5. **All-backend parity**: `jax_server --int8` (`84.4 s` dense / `24.0 s` lossy) and `torchax --native-dit --int8` (`85.6 s`, releasing duplicate BF16 `self._params` to save `2.22 GiB/chip`); also added `--vae-tile-overlap-px` alias on `torchax_pipeline.py` (forwarded to `VideoDecoder`).
+
 ## 4. MiniMax-H3-Image on `v6e-8` / `v6e-8` 上的 MiniMax-H3-Image
 
 Warm requests, end to end (text encoding, six DiT steps, decode). / 暖请求,端到端(文本编码、六步 DiT、解码)。
 
 | Size / 尺寸 | JAX | `torchax` | `torch_tpu` |
 | :--- | :---: | :---: | :---: |
-| 2048x2048 t2i | **0.63 s** | 0.64 s | 0.69 s |
-| 4736x3552 t2i | **2.77 s** | 2.80 s | 2.95 s |
+| 2048x2048 t2i | **0.615 s** *(was `0.63 s`; `0.638 s` `--int8`, `DINOv2 0.9961`)* | 0.64 s | **0.652 s** *(**0.647 s** `--int8`, `DINOv2 0.9922`; was `0.69 s`)* |
+| 4736x3552 t2i | **2.143 s** *(**2.119 s** `--int8`, `DINOv2 0.9886`; was `2.77 s`)* | 2.80 s | **2.633 s** *(was `2.95 s`)* |
 | 2048x2048 edit, 1 reference / 编辑 | **1.15 s** | 1.18 s | 1.32 s |
-| 4096x4096 edit, 1 reference / 编辑 | **3.38 s** | — | — |
+| 4096x4096 edit, 1 reference / 编辑 | **3.38 s** *(prior ref; `3.710 ->` **3.557 s** same 768p ref, `DINOv2 0.9985`)* | — | — |
 
-An image is a 4k-16k-row sequence, so eight-way tensor parallelism is communication-bound. What made the JAX transformer 2.4x faster at 4736x3552 (denoise 7.42 -> 2.99 s), in order:
+An image is a 4k-16k-row sequence, so eight-way tensor parallelism is communication-bound. What made the JAX transformer 3.6x faster at 4736x3552 (denoise 7.42 -> 2.06 s BF16, 2.03 s `--int8`), in order:
 
-图像是 4k-16k 行的短序列,8 路张量并行受通信限制。JAX transformer 在 4736x3552 上快 2.4 倍(去噪 7.42 -> 2.99 秒)依次来自:
+图像是 4k-16k 行的短序列,8 路张量并行受通信限制。JAX transformer 在 4736x3552 上快 3.6 倍(去噪 7.42 -> 2.06 秒 BF16,2.03 秒 `--int8`)依次来自:
 
 | Change / 改动 | Denoise / 去噪 |
 | :--- | :---: |
@@ -145,7 +161,14 @@ An image is a 4k-16k-row sequence, so eight-way tensor parallelism is communicat
 | `DT_STREAM_SHARD=whole` (residual stream replicated) / 残差流整份复制 | 4.24 s |
 | `--full-lane-rope`, `--segments` | 4.01 s |
 | Attention output left split by heads (`DT_ATTN_KEEP_HEADS`) / 注意力输出保持按头切 | 3.74 s |
-| SwiGLU rows interleaved per chip (`DT_SWIGLU_INTERLEAVE`) / SwiGLU 行按 chip 交错 | **2.99 s** |
+| SwiGLU rows interleaved per chip (`DT_SWIGLU_INTERLEAVE`) / SwiGLU 行按 chip 交错 | 2.99 s |
+| `libtpu 0.0.55` + `static_m` + folded Q scale (2026-12-23 baseline, e2e `2.764 s`) | 2.68 s |
+| SparseCore offload + `DT_JAX_QSLAB=2` (`pb=0`, `--pad-sequence-to 512`, `bq=2048`; BF16 e2e `2.143 s`, `pad=1024` `2.192 s`) | **2.06 s** |
+| + W8A8 `--int8` (local-scale `shard_map` `bf16` `psum`; e2e `2.119 s`, `DINOv2 0.9886`, `pad=1024` `2.174 s` / `0.9921`) | **2.03 s** |
+
+At 4K (`4736×3552`), neither optimization helps alone: SC offload alone is `3.021 s` e2e (nothing to overlap), `Q-slab k=2` alone without SC is `2.951 s` (TC all-reduce blocks TC compute), `k=2` with `pb=1` is `3.017 s`, `k=3` is `2.747 s`, and `k=4` is `2.853 s` — only pairing SC offload with `Q-slab k=2` (`pb=0`) unlocks **`2.192 s`** (`pad=1024`) / **`2.143 s`** (`pad=512`, `1.29×`). The same holds on `torch_tpu` (`2.885 s` base, `2.921 s` `--post-attn-pipe` without SC, **`2.633 s`** with SC + `--post-attn-pipe`). At 2K (`4,149` rows), SC offload is slower (`0.681 s` vs `0.615 s`), so `run_h3_image_jax.sh` (`>= 16 MP`, `>= 8` chips) and `run_h3_image_torchtpu.sh` (`>= 4096×4096`) enable the 4K path automatically on `v6e` while keeping 2K on default TC all-reduce.
+
+在 4K（`4736×3552`）下两项必须同时开启：单开 SC 卸载为 `3.021 s`（无计算可重叠），单开 `Q-slab k=2` 不开 SC 为 `2.951 s`（TC all-reduce 阻塞计算），`k=2` + `pb=1` 为 `3.017 s`，`k=3` 为 `2.747 s`，`k=4` 为 `2.853 s`，唯有 SC 卸载 + `Q-slab k=2`（`pb=0`）叠加才降至 **`2.192 s`**（`pad=1024`）/ **`2.143 s`**（`pad=512`，`1.29×`）。`torch_tpu` 同理（基线 `2.885 s`，无 SC 单开 `--post-attn-pipe` `2.921 s`，叠加 SC **`2.633 s`**）。2K（`4,149` 行）下 SC 卸载更慢（`0.681 s` vs `0.615 s`），因此 `run_h3_image_jax.sh`（`>= 16 MP`、`>= 8` chip）与 `run_h3_image_torchtpu.sh`（`>= 4096×4096`）仅在 `v6e` 4K 时自动开启，2K 保持默认 TC all-reduce。
 
 Each block then holds two plain all-reduces and nothing else crosses the mesh; on v6e those do not overlap compute (about 40% of a step). Tried and dropped: sequence-parallel stream with the same fixes (4.54 s), Pallas SwiGLU FFN (3.22 s), hand-written collective matmul and XLA flag variants (no change).
 

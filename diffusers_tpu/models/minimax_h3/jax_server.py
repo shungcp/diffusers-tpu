@@ -112,8 +112,11 @@ def parse_args():
                        "(cached on disk afterwards)")
   ap.add_argument("--fp8", action="store_true",
                   help="float8_e4m3fn weights and activations for DiT linears (native fp8 MXU "
-                       "on v7x). Do not use on v6e (no fp8 MXU): lossless t2va 112.4 -> 120.7 s, "
-                       "DINO 0.9709 -> 0.9377")
+                       "on v7x). Do not use on v6e (no fp8 MXU; use --int8 instead): lossless "
+                       "t2va 112.4 -> 120.7 s, DINO 0.9709 -> 0.9377")
+  ap.add_argument("--int8", action="store_true",
+                  help="W8A8 int8 weights and activations for DiT linears (native int8 MXU "
+                       "on v6e/v5e; keeps text encoder, VAE, and multi-chip adaln_proj in bf16)")
   ap.add_argument("--qk-fp8", action="store_true",
                   help="Cast Q and K to float8_e4m3fn inside Pallas splash attention")
   ap.add_argument("--chips", type=int, default=0,
@@ -511,8 +514,13 @@ class Server:
         self.snapshot, "transformer_ref" if kind == "ref2va" else "transformer"),
         mesh=self.mesh, lora=lora)
     del lora
+    if self.a.fp8 and self.a.int8:
+      raise ValueError("Cannot enable both --fp8 and --int8")
     if self.a.fp8:
       dit.quantize_transformer_fp8(self.transformer, mesh=self.mesh)
+    elif self.a.int8:
+      dit.INT8_ACT = True
+      dit.quantize_transformer_int8(self.transformer, mesh=self.mesh)
     dit.optimize_for_inference(
         self.transformer,
         mesh=self.mesh,

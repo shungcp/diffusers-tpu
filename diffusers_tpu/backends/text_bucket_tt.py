@@ -574,24 +574,82 @@ def _install_block(transformer, verbose):
             ff_proj_lin is not None
             and getattr(to_out_lin, "weight_q_t", None) is None
             and getattr(ff_proj_lin, "weight_q_t", None) is None
+            and getattr(ff_proj_lin, "weight_q_oi", None) is None
             and getattr(ff_out_lin, "weight_q_t", None) is None
         )
-        if (os.environ.get("DT_TT_FSDP") == "1" and _world_int > 1 and _plain_bf16
+        _q_out_t = getattr(to_out_lin, "weight_q_t", None)
+        _q_ffo_t = getattr(ff_out_lin, "weight_q_t", None)
+        _q_ffp_oi = getattr(ff_proj_lin, "weight_q_oi", None) if ff_proj_lin is not None else None
+        _quant_w8a8 = (
+            ff_proj_lin is not None
+            and _q_out_t is not None and _q_ffo_t is not None and _q_ffp_oi is not None
+            and _q_out_t.dtype in (torch.int8, torch.float8_e4m3fn)
+            and _q_out_t.dtype == _q_ffo_t.dtype == _q_ffp_oi.dtype
+            and getattr(to_out_lin, "bias", None) is None
+            and getattr(ff_proj_lin, "bias", None) is None
+            and getattr(ff_out_lin, "bias", None) is None
+            and (_q_out_t.dtype == torch.int8
+                 or getattr(to_out_lin, "_fp8_mode", "w8a8") == "w8a8")
+        )
+        if (os.environ.get("DT_TT_FSDP") == "1" and _world_int > 1
+            and (_plain_bf16 or _quant_w8a8)
             and bool(all_runs) and ALL_RUNS["seq"] == S
             and all((cuts[i + 1] - cuts[i]) % _world_int == 0 for i in range(_k_slabs - 1))):
           # TP-QKV + block-level FSDP to_out/FFN + interleaved Q-slab all-to-all
           # across ALL k slabs (including multi-run slabs such as ref2va and
-          # Slab k-1) with deferred weight AGs.
+          # Slab k-1) with deferred weight AGs (BF16, W8A8 FP8, or W8A8 INT8).
           _rank_buf = self._dt_rank_idx
           _ag_fn = torch.ops._c10d_functional.all_gather_into_tensor
           _a2a_fn = torch.ops._c10d_functional.all_to_all_single
           _wait = torch.ops._c10d_functional.wait_tensor
+          _q_dt = _q_out_t.dtype if _quant_w8a8 else None
+          _is_i8 = (_q_dt == torch.int8)
+          _i8_dyn_op = _i8_nt_preq_op = None
+          if _is_i8:
+            from diffusers_tpu.backends.tp_h3 import get_h3_int8_linear_ops
+            _i8_ops = get_h3_int8_linear_ops()
+            _i8_dyn_op, _i8_nt_preq_op = _i8_ops[0], _i8_ops[2]
+
+          def _ag_1d_pad(s1d):
+            # Pad 1D f32 scale vectors to a multiple of 256 elements (1024 B)
+            # so SparseCore AG offload handles them asynchronously instead of
+            # falling back to synchronous TensorCore all-reduce (~22 ms/step!).
+            n_l = s1d.shape[0]
+            rem = n_l & 255
+            if rem:
+              s1d = torch.nn.functional.pad(s1d, (0, 256 - rem))
+            return _ag_fn(s1d.contiguous(), _world_int, group_name), n_l
+
+          def _quant_act(x_in):
+            x32 = x_in.float()
+            rmax = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+            if _is_i8:
+              sc = rmax / 127.0
+              qx = (x32 * (127.0 / rmax)).round().clamp(-127.0, 127.0).to(torch.int8)
+            else:
+              sc = rmax / 448.0
+              qx = (x32 * (448.0 / rmax)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            return qx, sc
+
+          def _qkv_supports_preq(blk_obj):
+            a_m = blk_obj.attn
+            if getattr(a_m, "fused_projections", False):
+              return False
+            return all(
+                getattr(getattr(a_m, nm, None), "weight_q_t", None) is not None
+                and getattr(a_m, nm).weight_q_t.dtype == _q_dt
+                and (_q_dt == torch.int8
+                     or getattr(getattr(a_m, nm), "_fp8_mode", "w8a8") == "w8a8")
+                for nm in ("to_q", "to_k", "to_v")
+            )
+
+          _use_preq_h1 = _quant_w8a8 and _qkv_supports_preq(self)
 
           def _w_t(mod_l):
             wt = getattr(mod_l, "weight_t", None)
             return wt if wt is not None else mod_l.weight.transpose(0, 1).contiguous()
 
-          _wp_wt = getattr(ff_proj_lin, "weight_t", None)
+          _wp_wt = None if _quant_w8a8 else getattr(ff_proj_lin, "weight_t", None)
           ffn_loc = ff_out_lin.in_features
           ffn_tot = ffn_loc * _world_int
           h_loc = self.attn.heads
@@ -637,18 +695,39 @@ def _install_block(transformer, verbose):
           if _is_fsdp_tuple:
             if _prefetched_h1 is not None:
               rs_loc = list(_in_slabs)
-              for req, L_i in _prefetched_h1:
-                norm_in.append(("ag_req", req, L_i))
+              for item in _prefetched_h1:
+                if len(item) >= 5:
+                  norm_in.append(("ag_req_q", *item))
+                else:
+                  norm_in.append(("ag_req", item[0], item[1]))
             else:
               _ag_reqs = []
               for i in range(_k_slabs):
                 xi_loc = _in_slabs[i]
                 rs_loc.append(xi_loc)
                 h1_loc = fsdp_mod_fns[i](self.norm1(xi_loc), scale_msa, shift_msa)
-                _ag_reqs.append((_ag_fn(h1_loc.squeeze(0).contiguous(), _world_int, group_name),
-                                 cuts[i + 1] - cuts[i]))
-              for req, L_i in _ag_reqs:
-                norm_in.append(("ag_req", req, L_i))
+                if _use_preq_h1:
+                  qh1_l, sh1_l = _quant_act(h1_loc)
+                  # Bitcast 1-byte tensor to int8 for c10d all-gather (safe for both int8 & fp8).
+                  # Squeeze trailing dim=1 on sh1_l -> 1D (L_loc,) & pad to 256 for async SC AG.
+                  _s_req, _s_nloc = _ag_1d_pad(sh1_l.reshape(-1))
+                  _ag_reqs.append((
+                      "ag_req_q",
+                      _ag_fn(qh1_l.view(torch.int8).squeeze(0).contiguous(), _world_int, group_name),
+                      _s_req,
+                      cuts[i + 1] - cuts[i],
+                      h1_loc.dtype,
+                      _q_dt,
+                      _s_nloc,
+                      _world_int,
+                  ))
+                else:
+                  _ag_reqs.append((
+                      "ag_req",
+                      _ag_fn(h1_loc.squeeze(0).contiguous(), _world_int, group_name),
+                      cuts[i + 1] - cuts[i],
+                  ))
+              norm_in.extend(_ag_reqs)
           else:
             for i in range(_k_slabs - 1):
               ri = hidden_states[:, cuts[i]:cuts[i + 1]]
@@ -667,30 +746,42 @@ def _install_block(transformer, verbose):
 
           # Launch FSDP weight all-gathers AFTER Phase-A h1 all-gathers so they
           # overlap cleanly with SplashAttention (no ICI collision with Phase-A).
-          # Splitting plain BF16 `ff_proj` into val/gate halves before all-gather
-          # yields contiguous `(ffn_tot, C)` weights with zero `(8, 2, ffn_loc)`
-          # activation transpose copies inside the slab loop.
-          Wo_req = _ag_fn(_w_t(to_out_lin).contiguous(), _world_int, group_name)
-          _split_wp = (
-              _wp_wt is None
-              and ff_proj_lin.bias is None
-              and os.environ.get("DT_TT_SPLIT_FF_PROJ", "1") == "1"
-          )
-          if _split_wp:
-            Wp_v_req = _ag_fn(ff_proj_lin.weight[:ffn_loc].contiguous(), _world_int, group_name)
-            Wp_g_req = _ag_fn(ff_proj_lin.weight[ffn_loc:].contiguous(), _world_int, group_name)
+          # Under W8A8 (INT8/FP8), all-gather 1-byte weights (50% less ICI traffic!)
+          # plus tiny 1D scales for ff_proj (to_out & ff_out scales are already replicated).
+          Sp_v_req = Sp_g_req = None
+          if _quant_w8a8:
+            Wo_req = _ag_fn(_q_out_t.view(torch.int8).contiguous(), _world_int, group_name)
+            _split_wp = True
+            Wp_v_req = _ag_fn(_q_ffp_oi[:ffn_loc].view(torch.int8).contiguous(), _world_int, group_name)
+            Wp_g_req = _ag_fn(_q_ffp_oi[ffn_loc:].view(torch.int8).contiguous(), _world_int, group_name)
+            Sp_v_req = _ag_fn(ff_proj_lin.weight_scale[:ffn_loc].contiguous(), _world_int, group_name)
+            Sp_g_req = _ag_fn(ff_proj_lin.weight_scale[ffn_loc:].contiguous(), _world_int, group_name)
             Wp_req = None
+            Wfo_req = _ag_fn(_q_ffo_t.view(torch.int8).contiguous(), _world_int, group_name)
           else:
-            Wp_req = _ag_fn((_wp_wt if _wp_wt is not None else ff_proj_lin.weight).contiguous(),
-                            _world_int, group_name)
-            Wp_v_req = Wp_g_req = None
-          Wfo_req = _ag_fn(_w_t(ff_out_lin).contiguous(), _world_int, group_name)
+            Wo_req = _ag_fn(_w_t(to_out_lin).contiguous(), _world_int, group_name)
+            _split_wp = (
+                _wp_wt is None
+                and ff_proj_lin.bias is None
+                and os.environ.get("DT_TT_SPLIT_FF_PROJ", "1") == "1"
+            )
+            if _split_wp:
+              Wp_v_req = _ag_fn(ff_proj_lin.weight[:ffn_loc].contiguous(), _world_int, group_name)
+              Wp_g_req = _ag_fn(ff_proj_lin.weight[ffn_loc:].contiguous(), _world_int, group_name)
+              Wp_req = None
+            else:
+              Wp_req = _ag_fn((_wp_wt if _wp_wt is not None else ff_proj_lin.weight).contiguous(),
+                              _world_int, group_name)
+              Wp_v_req = Wp_g_req = None
+            Wfo_req = _ag_fn(_w_t(ff_out_lin).contiguous(), _world_int, group_name)
 
           _sp = [1] * _world_int
           Wo_full = Wp_full = Wp_v_full = Wp_g_full = Wfo_full = None
+          Sp_v_full = Sp_g_full = None
           a2a_reqs = [None] * _k_slabs
           out_slabs = [None] * _k_slabs
           _do_next_h1 = (_next_blk is not None and _next_temb is not None)
+          _next_preq_h1 = _do_next_h1 and _quant_w8a8 and _qkv_supports_preq(_next_blk)
           if _do_next_h1:
             if _next_temb.ndim == 3 and _next_temb.shape[0] == 6:
               _n_shift_msa, _n_scale_msa = _next_temb[0], _next_temb[1]
@@ -701,38 +792,96 @@ def _install_block(transformer, verbose):
             _next_h1_reqs = None
 
           def _finish_slab(p):
-            nonlocal Wo_full, Wp_full, Wp_v_full, Wp_g_full, Wfo_full
+            nonlocal Wo_full, Wp_full, Wp_v_full, Wp_g_full, Wfo_full, Sp_v_full, Sp_g_full
             if Wo_full is None:
-              Wo_full = _wait(Wo_req)
-              if _split_wp:
-                Wp_v_full = _wait(Wp_v_req)
-                Wp_g_full = _wait(Wp_g_req)
+              if _quant_w8a8:
+                Wo_full = _wait(Wo_req).view(_q_dt)
+                Wp_v_full = _wait(Wp_v_req).view(_q_dt)
+                Wp_g_full = _wait(Wp_g_req).view(_q_dt)
+                Sp_v_full = _wait(Sp_v_req)
+                Sp_g_full = _wait(Sp_g_req)
+                Wfo_full = _wait(Wfo_req).view(_q_dt)
               else:
-                Wp_full = _wait(Wp_req)
-              Wfo_full = _wait(Wfo_req)
+                Wo_full = _wait(Wo_req)
+                if _split_wp:
+                  Wp_v_full = _wait(Wp_v_req)
+                  Wp_g_full = _wait(Wp_g_req)
+                else:
+                  Wp_full = _wait(Wp_req)
+                Wfo_full = _wait(Wfo_req)
             is_last = (p == _k_slabs - 1)
             L_loc = L_loc_last if is_last else ((cuts[p + 1] - cuts[p]) // _world_int)
             oi_recv = _wait(a2a_reqs[p])
             oi_flat = oi_recv.permute(2, 0, 1, 3).reshape(1, L_loc, h_tot * 128)
-            att_loc = oi_flat @ Wo_full
-            h_loc_x = fsdp_res_fns[p](rs_loc[p], gate_msa, att_loc)
-            n_loc = fsdp_mod_fns[p](self.norm2(h_loc_x), scale_mlp, shift_mlp)
-            if _split_wp:
-              mid = F_linear(n_loc, Wp_v_full) * torch.nn.functional.silu(F_linear(n_loc, Wp_g_full))
+            if _quant_w8a8:
+              if _is_i8:
+                att_loc = _i8_dyn_op(oi_flat, Wo_full, to_out_lin.weight_scale)
+              else:
+                q_oi, s_oi = _quant_act(oi_flat)
+                att_loc = torch._scaled_mm(
+                    q_oi.reshape(-1, h_tot * 128), Wo_full,
+                    scale_a=s_oi.reshape(-1, 1), scale_b=to_out_lin.weight_scale,
+                    out_dtype=oi_flat.dtype,
+                ).reshape(1, L_loc, to_out_lin.out_features)
+              h_loc_x = fsdp_res_fns[p](rs_loc[p], gate_msa, att_loc)
+              n_loc = fsdp_mod_fns[p](self.norm2(h_loc_x), scale_mlp, shift_mlp)
+              qn_loc, sn_loc = _quant_act(n_loc)
+              if _is_i8:
+                val_ff = _i8_nt_preq_op(qn_loc, sn_loc, Wp_v_full, Sp_v_full)
+                gate_ff = _i8_nt_preq_op(qn_loc, sn_loc, Wp_g_full, Sp_g_full)
+                mid = val_ff * torch.nn.functional.silu(gate_ff)
+                ff_loc = _i8_dyn_op(mid, Wfo_full, ff_out_lin.weight_scale)
+              else:
+                qn_2d = qn_loc.reshape(-1, n_loc.shape[-1])
+                sn_2d = sn_loc.reshape(-1, 1)
+                val_ff = torch._scaled_mm(
+                    qn_2d, Wp_v_full.t(), scale_a=sn_2d,
+                    scale_b=Sp_v_full.unsqueeze(0), out_dtype=n_loc.dtype,
+                ).reshape(1, L_loc, ffn_tot)
+                gate_ff = torch._scaled_mm(
+                    qn_2d, Wp_g_full.t(), scale_a=sn_2d,
+                    scale_b=Sp_g_full.unsqueeze(0), out_dtype=n_loc.dtype,
+                ).reshape(1, L_loc, ffn_tot)
+                mid = val_ff * torch.nn.functional.silu(gate_ff)
+                qm_loc, sm_loc = _quant_act(mid)
+                ff_loc = torch._scaled_mm(
+                    qm_loc.reshape(-1, ffn_tot), Wfo_full,
+                    scale_a=sm_loc.reshape(-1, 1), scale_b=ff_out_lin.weight_scale,
+                    out_dtype=mid.dtype,
+                ).reshape(1, L_loc, ff_out_lin.out_features)
             else:
-              yr = _ff_proj_mul(n_loc, Wp_full, L_loc)
-              mid = (yr[..., 0, :] * torch.nn.functional.silu(yr[..., 1, :])).reshape(1, L_loc, ffn_tot)
-            ff_loc = mid @ Wfo_full
+              att_loc = oi_flat @ Wo_full
+              h_loc_x = fsdp_res_fns[p](rs_loc[p], gate_msa, att_loc)
+              n_loc = fsdp_mod_fns[p](self.norm2(h_loc_x), scale_mlp, shift_mlp)
+              if _split_wp:
+                mid = F_linear(n_loc, Wp_v_full) * torch.nn.functional.silu(F_linear(n_loc, Wp_g_full))
+              else:
+                yr = _ff_proj_mul(n_loc, Wp_full, L_loc)
+                mid = (yr[..., 0, :] * torch.nn.functional.silu(yr[..., 1, :])).reshape(1, L_loc, ffn_tot)
+              ff_loc = mid @ Wfo_full
             out_p = fsdp_res_fns[p](h_loc_x, gate_mlp, ff_loc)
             out_slabs[p] = out_p
             if _do_next_h1:
               # Launch the next block's slab-p h1 all-gather immediately so it
               # hides under this block's remaining SplashAttention slabs.
               nh1_loc = fsdp_mod_fns[p](_next_blk.norm1(out_p), _n_scale_msa, _n_shift_msa)
-              _next_h1_reqs[p] = (
-                  _ag_fn(nh1_loc.squeeze(0).contiguous(), _world_int, group_name),
-                  cuts[p + 1] - cuts[p],
-              )
+              if _next_preq_h1:
+                nqh1, nsh1 = _quant_act(nh1_loc)
+                _ns_req, _ns_nloc = _ag_1d_pad(nsh1.reshape(-1))
+                _next_h1_reqs[p] = (
+                    _ag_fn(nqh1.view(torch.int8).squeeze(0).contiguous(), _world_int, group_name),
+                    _ns_req,
+                    cuts[p + 1] - cuts[p],
+                    nh1_loc.dtype,
+                    _q_dt,
+                    _ns_nloc,
+                    _world_int,
+                )
+              else:
+                _next_h1_reqs[p] = (
+                    _ag_fn(nh1_loc.squeeze(0).contiguous(), _world_int, group_name),
+                    cuts[p + 1] - cuts[p],
+                )
 
           _pipe_lag = int(os.environ.get("DT_TT_QSLAB_PIPE_BARRIER", "0"))
           _opt_bar = getattr(getattr(torch.ops, "tpu", None), "_optimization_barrier", None)
@@ -949,7 +1098,15 @@ def _install_adaln_denoiser_hook(verbose=print):
       blks = getattr(tr, "transformer_blocks", None)
       p0 = (next(blks[0].adaln_proj.parameters(), None)
             if (blks and hasattr(blks[0], "adaln_proj")) else None)
-      if p0 is not None and p0.device.type == "tpu":
+      _all_adaln_on_tpu = (
+          p0 is not None and p0.device.type == "tpu" and p0.numel() > 0
+          and all(
+              (_bp := next(b.adaln_proj.parameters(), None)) is not None
+              and _bp.device.type == "tpu" and _bp.numel() > 0
+              for b in blks if hasattr(b, "adaln_proj")
+          )
+      )
+      if _all_adaln_on_tpu:
         grp_sz = _AOT_GROUP["g"]
         if i == 0 or _STEP_MODS.get("tr_id") != id(tr):
           ts_plan_cpu = tuple(
@@ -1184,9 +1341,24 @@ def install(transformer, n: int, verbose=print, aot_group: int = 1) -> bool:
           _ff0 is not None
           and getattr(_b0.attn.to_out[0], "weight_q_t", None) is None
           and getattr(_ff0, "weight_q_t", None) is None
+          and getattr(_ff0, "weight_q_oi", None) is None
           and getattr(_b0.ff.net[2], "weight_q_t", None) is None
       )
-      if (_c is not None and _plain0 and bool(all_runs)
+      _qo0 = getattr(_b0.attn.to_out[0], "weight_q_t", None)
+      _qfo0 = getattr(_b0.ff.net[2], "weight_q_t", None)
+      _qfp0 = getattr(_ff0, "weight_q_oi", None) if _ff0 is not None else None
+      _quant0 = (
+          _ff0 is not None
+          and _qo0 is not None and _qfo0 is not None and _qfp0 is not None
+          and _qo0.dtype in (torch.int8, torch.float8_e4m3fn)
+          and _qo0.dtype == _qfo0.dtype == _qfp0.dtype
+          and getattr(_b0.attn.to_out[0], "bias", None) is None
+          and getattr(_ff0, "bias", None) is None
+          and getattr(_b0.ff.net[2], "bias", None) is None
+          and (_qo0.dtype == torch.int8
+               or getattr(_b0.attn.to_out[0], "_fp8_mode", "w8a8") == "w8a8")
+      )
+      if (_c is not None and (_plain0 or _quant0) and bool(all_runs)
           and all((_c[i + 1] - _c[i]) % _world_f == 0 for i in range(len(_c) - 2))):
         _fsdp_cuts = tuple(_c)
 
@@ -1291,7 +1463,7 @@ def install(transformer, n: int, verbose=print, aot_group: int = 1) -> bool:
         _x_is_tuple and _cat_vta and _fsdp_cuts is not None
         and len(_fsdp_cuts) >= 2
         and _fsdp_cuts[-2] <= _v_len_cur
-        and _tail_rank_buf is not None
+        and _tail_rank_buf is not None and _tail_rank_buf.numel() == 1
         and all((_fsdp_cuts[i + 1] - _fsdp_cuts[i]) % _world_f == 0
                 for i in range(len(_fsdp_cuts) - 2))
         and os.environ.get("DT_TT_SHARD_TAIL", "1") == "1"

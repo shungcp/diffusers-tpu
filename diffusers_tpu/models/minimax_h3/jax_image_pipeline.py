@@ -68,6 +68,8 @@ def parse_args():
                  help="Precompute the 6 PDD timestep modulations on host and drop 26 GB of adaln weights")
   p.add_argument("--fp8", action="store_true",
                  help="Quantize the 6 DiT block linears to float8_e4m3fn on chip")
+  p.add_argument("--int8", action="store_true",
+                 help="Quantize the 6 DiT block linears to W8A8 int8 on chip (native int8 MXU on v6e/v5e)")
   p.add_argument("--qk-fp8", action="store_true",
                  help="Cast Q and K to float8_e4m3fn entering Pallas FlashAttention")
   p.add_argument("--int8-weights", action="store_true",
@@ -484,10 +486,18 @@ def main():
       dit.cache_finish(
           extra={"adaln": adaln_mods_host} if adaln_mods_host is not None else None
       )
+  if args.fp8 and args.int8:
+    raise ValueError("Cannot enable both --fp8 and --int8")
   if args.fp8 and not args.int8_weights:
     with jax.set_mesh(mesh):
       dit.quantize_transformer_fp8(transformer, mesh=mesh)
     print("  [fp8] quantized DiT block linears to float8_e4m3fn", flush=True)
+  elif args.int8:
+    dit.INT8_ACT = True
+    if not args.int8_weights:
+      with jax.set_mesh(mesh):
+        dit.quantize_transformer_int8(transformer, mesh=mesh)
+      print("  [int8] quantized DiT block linears to W8A8 int8", flush=True)
   if os.environ.get("DT_SWIGLU_INTERLEAVE", "1" if os.environ.get("DT_STREAM_SHARD") == "whole" else "0") == "1":
     # Each chip gets matching (value, gate) rows of `ff.proj`, so the SwiGLU
     # split is local instead of an exchange across the mesh every block.

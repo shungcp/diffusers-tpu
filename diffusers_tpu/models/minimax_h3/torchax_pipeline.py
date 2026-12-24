@@ -145,7 +145,8 @@ class TorchaxTransformer(torch.nn.Module):
         + list(model.named_buffers())
     }
 
-  def use_native_dit(self, block_q: int = 2048, block_kv: int = 4096) -> None:
+  def use_native_dit(self, block_q: int = 2048, block_kv: int = 4096,
+                     *, fp8: bool = False, int8: bool = False) -> None:
     """Run the fifty blocks as the native JAX module, same weights.
 
     The native path is about 30% faster per call on eight chips (same
@@ -170,7 +171,21 @@ class TorchaxTransformer(torch.nn.Module):
         jax.local_devices()[0], memory_kind="pinned_host") if self.offload else None)
     dit.load_transformer_from(model, self._params, mesh=self._mesh,
                               place=host)
+    n_params = len(self._params)
     dit.FULL_LANE_ROPE = True
+    if fp8 and int8:
+      raise ValueError("Cannot enable both --fp8 and --int8")
+    if fp8 or int8:
+      if self.offload and self._mesh.devices.size > 1:
+        raise ValueError("--offload with --native-dit --fp8/--int8 supports 1 chip only")
+      # Release the duplicate BF16 references before quantizing on chip so
+      # 32 GiB v6e does not hold both BF16 and 8-bit DiT weights simultaneously.
+      self._params = {}
+      if fp8:
+        dit.quantize_transformer_fp8(model, mesh=self._mesh)
+      else:
+        dit.INT8_ACT = True
+        dit.quantize_transformer_int8(model, mesh=self._mesh)
     if not self.offload:
       dit.optimize_for_inference(
           model,
@@ -211,7 +226,7 @@ class TorchaxTransformer(torch.nn.Module):
     sdpa.accepts_hoisted_kv = True
     self._native_sdpa = sdpa
     self._native = nnx.split(model)
-    print(f"  [native] native JAX DiT loaded, {len(self._params)} tensors,"
+    print(f"  [native] native JAX DiT loaded, {n_params} tensors,"
           " weights passed as jit arguments", flush=True)
 
   def __getattr__(self, name: str):
@@ -415,8 +430,9 @@ class TorchaxTransformer(torch.nn.Module):
         # compiler rather than inferring it from wall clock.
         _rep = NamedSharding(self._mesh, P())
         probe = {n: make_global_array(kwargs[n], _rep) for n in names}
+        _probe_p = {"__native__": self._native[1]} if self._native is not None else self._params
         with jax.set_mesh(self._mesh):
-          analysis = fn.lower(self._params, probe).compile().memory_analysis()
+          analysis = fn.lower(_probe_p, probe).compile().memory_analysis()
         mb = lambda v: (v or 0) / 2**20
         print(
             f"  [memory] temp {mb(analysis.temp_size_in_bytes):9.0f} MiB"
@@ -1097,7 +1113,7 @@ def pin_modulation(model: torch.nn.Module, mesh: jax.sharding.Mesh) -> None:
 
 
 
-def _install_jax_video_decode(pipe, snapshot, mesh):
+def _install_jax_video_decode(pipe, snapshot, mesh, overlap_px=None):
   """Replace the video decode step with `jax_video_decoder.VideoDecoder`.
 
   With two or more chips the audio decode moves to `audio_decode.AudioDecoder`
@@ -1111,7 +1127,8 @@ def _install_jax_video_decode(pipe, snapshot, mesh):
   from .jax_video_decoder import VideoDecoder
 
   env = torchax.default_env()
-  decoder = VideoDecoder(snapshot, mesh)
+  decoder = (VideoDecoder(snapshot, mesh, overlap_px=overlap_px)
+             if overlap_px is not None else VideoDecoder(snapshot, mesh))
   print("  [vae] video decode: JAX decoder (jax_video_decoder)", flush=True)
 
   def to_jax_rep(t):
@@ -1227,7 +1244,7 @@ def main() -> None:
   ap.add_argument("--vae-tile", type=int,
                   help="The VAE's tile edge; its config says 256.")
   ap.add_argument(
-      "--vae-overlap", type=int,
+      "--vae-overlap", "--vae-tile-overlap-px", dest="vae_overlap", type=int,
       help="The tile overlap; its config says 64. The tiles overlap, so "
       "the decoder recomputes the overlap: at 480p the 3x4 tiles cover "
       "1.97x the frame and pad to 16 of 12, so 2.63x the necessary "
@@ -1532,10 +1549,13 @@ def main() -> None:
   print(f"  [workflow] {args.workflow}, denoising against {which}")
   from .pika import merge_pika_lora, pika_scheduler
   pika = merge_pika_lora(transformer, args.pika_adapter) if args.pika_adapter else None
-  if args.fp8:
-    install_fp8(transformer, args.fp8_dynamic)
-  elif args.int8:
-    install_int8(transformer, args.int8_dynamic)
+  if args.fp8 and args.int8:
+    raise ValueError("Cannot enable both --fp8 and --int8")
+  if not args.native_dit:
+    if args.fp8:
+      install_fp8(transformer, args.fp8_dynamic)
+    elif args.int8:
+      install_int8(transformer, args.int8_dynamic)
   if args.hbm_ballast_gib:
     count = int(args.hbm_ballast_gib * 2**30 / 4)
     _ballast = jax.jit(
@@ -1573,7 +1593,10 @@ def main() -> None:
   wrapped.profile_dir = args.profile
   wrapped.profile_call = args.profile_call
   if args.native_dit:
-    wrapped.use_native_dit(block_q=args.block_q, block_kv=args.block_kv or KV_BLOCK)
+    wrapped.use_native_dit(
+        block_q=args.block_q, block_kv=args.block_kv or KV_BLOCK,
+        fp8=args.fp8, int8=args.int8,
+    )
   wrapped.sparse_window = args.sparse_window
   wrapped.sparse_dense_steps = args.sparse_dense_steps
   if args.sparse_window:
@@ -1594,7 +1617,7 @@ def main() -> None:
   from .vae_batched import BatchedTileDecoder, install_fast_video_vae
 
   if args.jax_vae:
-    _install_jax_video_decode(pipe, model_path, mesh)
+    _install_jax_video_decode(pipe, model_path, mesh, overlap_px=args.vae_overlap)
     if args.workflow == "ref2va":
       # The reference encode still uses diffusers' VAE encoder; on the host
       # it costs ~30 s at 768p, so it runs on the mesh, its weights placed

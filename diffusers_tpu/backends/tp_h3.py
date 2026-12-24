@@ -188,6 +188,93 @@ def get_h3_fp8_linear_op(mode: str = "w8a8"):
 
 _FP8_OP_W8A8 = None
 _FP8_OP_W8A16 = None
+_H3_INT8_OPS: tuple | None = None
+
+
+def get_h3_int8_linear_ops():
+  """Register and return ``(dyn_op, preq_op, nt_preq_op, preq_noscale_op)`` ``jax_op``s for TPU W8A8 INT8 MXU.
+
+  - ``dyn_op(x, w_q_t, w_scale)``: per-row int8 quant + ``int8 x int8 -> int32`` dot
+  - ``preq_op(q_x, x_scale, w_q_t, w_scale)``: pre-quantized ``q_x`` (1-byte h1 AG)
+  - ``nt_preq_op(q_x, x_scale, w_q_oi, w_scale)``: pre-quantized NT dot for FSDP ``ff_proj``
+  - ``preq_noscale_op(q_x, w_q_t, w_scale)``: pre-quantized dot skipping ``x_scale`` (Q/K before RMSNorm)
+  """
+  global _H3_INT8_OPS
+  if _H3_INT8_OPS is not None:
+    return _H3_INT8_OPS
+
+  import jax
+  import jax.numpy as jnp
+
+  def _dyn_fn(x: jax.Array, w_q_t: jax.Array, w_scale: jax.Array) -> jax.Array:
+    x32 = x.astype(jnp.float32)
+    row_max = jnp.maximum(jnp.max(jnp.abs(x32), axis=-1, keepdims=True), jnp.float32(1e-12))
+    x_scale = row_max / jnp.float32(127.0)
+    q_x = jnp.clip(jnp.round(x32 * (jnp.float32(127.0) / row_max)), -127.0, 127.0).astype(jnp.int8)
+    acc = jax.lax.dot_general(
+        q_x, w_q_t, (((2,), (0,)), ((), ())), preferred_element_type=jnp.int32
+    )
+    return (acc.astype(jnp.float32) * (x_scale * w_scale)).astype(x.dtype)
+
+  def _preq_fn(q_x: jax.Array, x_scale: jax.Array, w_q_t: jax.Array, w_scale: jax.Array) -> jax.Array:
+    acc = jax.lax.dot_general(
+        q_x, w_q_t, (((2,), (0,)), ((), ())), preferred_element_type=jnp.int32
+    )
+    return (acc.astype(jnp.float32) * (x_scale * w_scale)).astype(jnp.bfloat16)
+
+  def _nt_preq_fn(q_x: jax.Array, x_scale: jax.Array, w_q_oi: jax.Array, w_scale: jax.Array) -> jax.Array:
+    acc = jax.lax.dot_general(
+        q_x, w_q_oi, (((2,), (1,)), ((), ())), preferred_element_type=jnp.int32
+    )
+    return (acc.astype(jnp.float32) * (x_scale * w_scale)).astype(jnp.bfloat16)
+
+  def _preq_noscale_fn(q_x: jax.Array, w_q_t: jax.Array, w_scale: jax.Array) -> jax.Array:
+    acc = jax.lax.dot_general(
+        q_x, w_q_t, (((2,), (0,)), ((), ())), preferred_element_type=jnp.int32
+    )
+    # Q/K feed directly into RMSNorm (scale-invariant to positive per-token x_scale).
+    return (acc.astype(jnp.float32) * w_scale).astype(jnp.bfloat16)
+
+  dyn_op = torch.tpu.pallas.jax_op("pallas::h3_int8_linear_w8a8_v1", _dyn_fn)
+  @dyn_op.register_fake
+  def _fake_dyn(x, w_q_t, w_scale):
+    del w_scale
+    return torch.empty(
+        (x.shape[0], x.shape[1], w_q_t.shape[1]),
+        dtype=x.dtype, device=x.device, memory_format=torch.contiguous_format,
+    )
+
+  preq_op = torch.tpu.pallas.jax_op("pallas::h3_int8_linear_preq_v1", _preq_fn)
+  @preq_op.register_fake
+  def _fake_preq(q_x, x_scale, w_q_t, w_scale):
+    del x_scale, w_scale
+    return torch.empty(
+        (q_x.shape[0], q_x.shape[1], w_q_t.shape[1]),
+        dtype=torch.bfloat16, device=q_x.device, memory_format=torch.contiguous_format,
+    )
+
+  nt_preq_op = torch.tpu.pallas.jax_op("pallas::h3_int8_linear_nt_preq_v1", _nt_preq_fn)
+  @nt_preq_op.register_fake
+  def _fake_nt_preq(q_x, x_scale, w_q_oi, w_scale):
+    del x_scale, w_scale
+    return torch.empty(
+        (q_x.shape[0], q_x.shape[1], w_q_oi.shape[0]),
+        dtype=torch.bfloat16, device=q_x.device, memory_format=torch.contiguous_format,
+    )
+
+  preq_noscale_op = torch.tpu.pallas.jax_op("pallas::h3_int8_linear_preq_noscale_v1", _preq_noscale_fn)
+  @preq_noscale_op.register_fake
+  def _fake_preq_noscale(q_x, w_q_t, w_scale):
+    del w_scale
+    return torch.empty(
+        (q_x.shape[0], q_x.shape[1], w_q_t.shape[1]),
+        dtype=torch.bfloat16, device=q_x.device, memory_format=torch.contiguous_format,
+    )
+
+  _H3_INT8_OPS = (dyn_op, preq_op, nt_preq_op, preq_noscale_op)
+  from .tt_common import set_int8_linear_ops
+  set_int8_linear_ops(_H3_INT8_OPS)
+  return _H3_INT8_OPS
 
 
 from .tt_common import (  # noqa: E402
@@ -200,14 +287,41 @@ from .tt_common import (  # noqa: E402
 )
 
 
+def _global_row_amax(weight_oi: torch.Tensor, sync_all_gather) -> torch.Tensor | None:
+  """Compute global per-output-channel amax across input-sharded TP ranks.
+
+  Row-parallel linears (`to_out`, `ff.net[2]`) are sliced along `in_features`
+  before quantization; under `DT_TT_FSDP=1` their quantized weights are
+  all-gathered back along `in_features`, so every rank MUST quantize with the
+  exact same global per-output-channel scale!
+  """
+  if sync_all_gather is None:
+    return None
+  world = int(os.environ.get("WORLD_SIZE", "1"))
+  if world <= 1:
+    return None
+  orig_dev = weight_oi.device
+  loc_max = weight_oi.detach().float().abs().amax(dim=1).contiguous()
+  t_dev = loc_max if orig_dev.type == "tpu" else loc_max.to("tpu")
+  gathered = sync_all_gather(t_dev, dim=0)
+  if gathered.shape[0] <= loc_max.shape[0]:
+    return loc_max
+  glob = gathered.reshape(-1, loc_max.shape[0]).amax(dim=0).contiguous()
+  return glob if orig_dev.type == "tpu" else glob.to(orig_dev)
+
+
 def convert_block_linears(
     block,
     *,
     fp8: bool = False,
+    int8: bool = False,
     pretranspose: bool = True,
     all_reduce=None,
     all_gather=None,
+    sync_all_gather=None,
     fp8_op=None,
+    int8_op=None,
+    int8_preq_op=None,
     fp8_mode: str = "w8a8",
 ) -> int:
   """Replace a block's 6 main linears (+ optional adaln_proj) with :class:`TpuFastLinear`.
@@ -215,38 +329,58 @@ def convert_block_linears(
   Leaves ``adaln_proj.linear`` in BF16 (matching ``jax_dit.quantize_transformer_fp8``),
   pre-transposing it only when ``pretranspose=True``.
   """
-  if not fp8 and not pretranspose:
+  if not fp8 and not int8 and not pretranspose:
     return 0
+  if int8 and _H3_INT8_OPS is None:
+    get_h3_int8_linear_ops()
   n = 0
   attn = block.attn
   for name in ("to_q", "to_k", "to_v"):
     mod = getattr(attn, name, None)
     if isinstance(mod, torch.nn.Linear):
-      setattr(attn, name, TpuFastLinear(mod, fp8=fp8, fp8_op=fp8_op, fp8_mode=fp8_mode))
+      setattr(
+          attn, name,
+          TpuFastLinear(
+              mod, fp8=fp8, int8=int8, fp8_op=fp8_op,
+              int8_op=int8_op, int8_preq_op=int8_preq_op, fp8_mode=fp8_mode,
+          ),
+      )
       n += 1
+  _scale_ag = sync_all_gather if sync_all_gather is not None else all_gather
+  if (fp8 or int8) and _scale_ag is None and all_reduce is not None:
+    _scale_ag = getattr(init_parallel, "all_gather", None)
   if isinstance(attn.to_out[0], torch.nn.Linear):
+    _rmax_out = _global_row_amax(attn.to_out[0].weight, _scale_ag) if (fp8 or int8) else None
     attn.to_out[0] = TpuFastLinear(
-        attn.to_out[0], fp8=fp8, fp8_op=fp8_op, fp8_mode=fp8_mode, post_fn=all_reduce
+        attn.to_out[0], fp8=fp8, int8=int8, fp8_op=fp8_op,
+        int8_op=int8_op, int8_preq_op=int8_preq_op, fp8_mode=fp8_mode,
+        row_amax=_rmax_out, post_fn=all_reduce,
     )
     n += 1
   act = block.ff.net[0]
   proj = getattr(act, "proj", None)
-  # Under DT_TT_FSDP=1 (BF16), ff.net[0].proj is column-parallel and all-gathered
-  # along dim 0 into (2*ffn_tot, hidden); keeping standard (out, in) avoids a
-  # 308 MB/blk (15.4 GB/step) transpose inside einsum("blc,wcd->blwd").
-  if isinstance(proj, torch.nn.Linear) and not (
-      os.environ.get("DT_TT_FSDP") == "1" and not fp8
-  ):
-    act.proj = TpuFastLinear(proj, fp8=fp8, fp8_op=fp8_op, fp8_mode=fp8_mode)
+  _fsdp_on = os.environ.get("DT_TT_FSDP") == "1" and all_reduce is not None
+  # Under DT_TT_FSDP=1, ff.net[0].proj is column-parallel and all-gathered
+  # along dim 0 into (ffn_tot, hidden) halves; keeping (out, in) avoids a
+  # 308 MB/blk transpose copy (BF16 keeps nn.Linear; FP8/INT8 sets keep_oi=True).
+  if isinstance(proj, torch.nn.Linear) and not (_fsdp_on and not fp8 and not int8):
+    act.proj = TpuFastLinear(
+        proj, fp8=fp8, int8=int8, fp8_op=fp8_op,
+        int8_op=int8_op, int8_preq_op=int8_preq_op, fp8_mode=fp8_mode,
+        keep_oi=(_fsdp_on and (int8 or (fp8 and fp8_mode == "w8a8"))),
+    )
     n += 1
   if isinstance(block.ff.net[2], torch.nn.Linear):
+    _rmax_ffo = _global_row_amax(block.ff.net[2].weight, _scale_ag) if (fp8 or int8) else None
     block.ff.net[2] = TpuFastLinear(
-        block.ff.net[2], fp8=fp8, fp8_op=fp8_op, fp8_mode=fp8_mode, post_fn=all_reduce
+        block.ff.net[2], fp8=fp8, int8=int8, fp8_op=fp8_op,
+        int8_op=int8_op, int8_preq_op=int8_preq_op, fp8_mode=fp8_mode,
+        row_amax=_rmax_ffo, post_fn=all_reduce,
     )
     n += 1
   adaln = getattr(block, "adaln_proj", None)
   if pretranspose and adaln is not None and isinstance(getattr(adaln, "linear", None), torch.nn.Linear):
-    # Preserve AdaLN in BF16 (fp8 error accumulates across 50 blocks), keeping its all_gather hook.
+    # Preserve AdaLN in BF16 (quantization error accumulates across 50 blocks), keeping its all_gather hook.
     ag_fn = (lambda out, _ag=all_gather: _ag(out, dim=-1)) if all_gather is not None else None
     adaln.linear = TpuFastLinear(adaln.linear, fp8=False, post_fn=ag_fn)
     n += 1
@@ -257,20 +391,27 @@ def convert_transformer_linears(
     transformer,
     *,
     fp8: bool = False,
+    int8: bool = False,
     pretranspose: bool = True,
     all_reduce=None,
     all_gather=None,
+    sync_all_gather=None,
     device=None,
     fp8_mode: str = "w8a8",
     verbose=print,
 ) -> int:
   """Convert all transformer blocks' linears to :class:`TpuFastLinear` (optionally moving to ``device`` per block)."""
-  if not fp8 and not pretranspose:
+  if fp8 and int8:
+    raise ValueError("Cannot enable both fp8 and int8")
+  if not fp8 and not int8 and not pretranspose:
     if device is not None:
       for blk in transformer.transformer_blocks:
         blk.to(device)
     return 0
   fp8_op = None
+  int8_op = int8_preq_op = None
+  if int8:
+    int8_op, int8_preq_op = get_h3_int8_linear_ops()[:2]
   total = 0
   for blk in transformer.transformer_blocks:
     if device is not None:
@@ -278,15 +419,19 @@ def convert_transformer_linears(
     total += convert_block_linears(
         blk,
         fp8=fp8,
+        int8=int8,
         pretranspose=pretranspose,
         all_reduce=all_reduce,
         all_gather=all_gather,
+        sync_all_gather=sync_all_gather,
         fp8_op=fp8_op,
+        int8_op=int8_op,
+        int8_preq_op=int8_preq_op,
         fp8_mode=fp8_mode,
     )
   verbose(
       f"  [tp-h3] converted {total} block linears across {len(transformer.transformer_blocks)} blocks "
-      f"(fp8={fp8}{'/' + fp8_mode if fp8 else ''}, pretranspose={pretranspose})",
+      f"(fp8={fp8}{'/' + fp8_mode if fp8 else ''}, int8={int8}, pretranspose={pretranspose})",
       flush=True,
   )
   return total

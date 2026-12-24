@@ -214,6 +214,7 @@ def _persist_salt():
                  "diffusers_tpu.backends.text_bucket_tt",
                  "diffusers.models.transformers.transformer_minimax_h3_image",
                  "diffusers_tpu.backends.tp_h3",
+                 "diffusers_tpu.backends.tt_common",
                  "diffusers_tpu.backends.fixed_tslots",
                  "diffusers_tpu.backends.sparse_attn_tt",
                  "diffusers_tpu.kernels.splash"):
