@@ -86,6 +86,8 @@ Upgrading to **`libtpu 0.0.55`** and enabling SparseCore collective offload (dis
 | **`jax_server` (2026-12-23 Resident)** | `DT_VAE_LOCAL_SHARD_MAP=1` + Q-slab + `kv_mask_last_only` (`--no-audio`) | `t2va` **`69.5 s`** / lossy **`20.1 s`**<br>`ref2va` **`87.6 s`** | `dec = 1.4 s` | `1.27×` / `1.41×` *(vs `88.0 / 28.3 s`)* | Zero reload across warm requests |
 | **`torchax` (2026-12-23)** | `--native-dit` (`FULL_LANE_ROPE` + `optimize_for_inference` + `segments` + local VAE) / pure traced | **`68.5 s`** / **`78.2 s`** | `decode.video 1.5 s` | **`1.88×`** / **`1.64×`** *(vs `128.5 s`)* | `--native-dit` within `0.2 s` of native JAX (`68.3 s`), warmup `136.3 s` |
 
+JAX `(denoise + video decode)` splits (2/4-device measured 2026-11-04; 8-device 2026-12-23, `libtpu 0.0.55`): `t2va` lossy — 2 dev `111.1 s` (`93.9 + 12.9`), 4 dev `68.5 s` (`54.0 + 9.7`), 8 dev `21.0 s` (`17.4 + 1.2`); `t2va` lossless — 2 dev `305.8 s` (`289.0 + 12.8`), 4 dev `170.3 s` (`156.6 + 9.6`), 8 dev `68.3 s` (`65.7 + 1.2`); `ref2va` lossy — 2 dev `137.4 s` (`119.1 + 12.8`), 4 dev `83.0 s` (`67.6 + 9.7`), 8 dev `30.3 s` (`26.5 + 1.2`); `ref2va` lossless — 8 dev `86.1 s` (`83.5 + 1.2`, was `101.9 s`).
+
 ---
 
 ## 4. TPU v7x Runtime & XLA Flags (`LIBTPU_INIT_ARGS`) Exploration / v7x 编译与运行时 Flag 探索与实测对比
