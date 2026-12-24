@@ -131,6 +131,10 @@ def parse_args():
   p.add_argument("--compile-cache", default="")
   p.add_argument("--cache-only", action="store_true")
   p.add_argument("--out", "--output", dest="out", default="out")
+  p.add_argument("--ulysses", action="store_true",
+                 help="Replicated-weight Ulysses sequence parallelism (4 A2As/slab, "
+                      "no TP all-reduce). Needs ~36 GiB/dev BF16 or ~18 GiB/dev FP8/INT8; "
+                      "set DT_JAX_REPL_BLOCKS=N for partial replication on 32 GiB chips.")
   p.add_argument("--tag", default="h3_image_jax")
   args = p.parse_args()
   if args.size:
@@ -309,6 +313,39 @@ def main():
     jax.config.update("jax_compilation_cache_dir", args.compile_cache)
     jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
+
+  use_ulysses = bool(args.ulysses or os.environ.get("DT_JAX_ULYSSES") == "1")
+  if use_ulysses:
+    if args.requests:
+      raise ValueError("--ulysses does not yet support --requests (use DT_STREAM_SHARD=whole)")
+    if args.offload:
+      raise ValueError("--ulysses cannot be combined with --offload")
+    os.environ["DT_STREAM_SHARD"] = ""
+    os.environ["DT_SWIGLU_INTERLEAVE"] = "0"
+    os.environ["DT_JAX_QKV_MODE"] = "fsdp"
+    os.environ["DT_JAX_FUSE_QKV"] = "0"
+    os.environ.setdefault("DT_JAX_QSLAB", "1")
+    _def_align = (
+        "128" if (args.pad_sequence_to > 0 and args.pad_sequence_to % 128 == 0
+                  and args.pad_sequence_to % 256 != 0)
+        else "256"
+    )
+    os.environ.setdefault("DT_JAX_QSLAB_ALIGN", _def_align)
+    os.environ.setdefault("DT_JAX_SLAB_CARRY", "1")
+    os.environ.setdefault("DT_JAX_REPL_X0", "1")
+    os.environ.setdefault("DT_JAX_REPL_X0_BAR", "2")
+    os.environ.setdefault("DT_JAX_SLAB_EPILOGUE", "1")
+    os.environ.setdefault("DT_JAX_ULY_V_BAR", "1")
+    os.environ.setdefault("DT_JAX_ULY_O_QUANT", "1")
+    os.environ.setdefault("DT_JAX_ULY_STATIC_KV", "1")
+    os.environ.setdefault("DT_JAX_ULY_DEFER_Q", "last")
+    if not os.environ.get("DT_JAX_REPL_BLOCKS", "").strip():
+      os.environ.setdefault("DT_JAX_ULY_PAIR_SPLASH", "1")
+    os.environ.setdefault("DT_SPLASH_SPLIT_Q_TAIL", "1")
+    os.environ.setdefault("DT_JAX_IMG_FAST", "1")
+    _u_align = int(os.environ["DT_JAX_QSLAB_ALIGN"])
+    if args.pad_sequence_to <= 0 or args.pad_sequence_to % _u_align != 0:
+      args.pad_sequence_to = _u_align
 
   os.environ["DT_PAD_SEQUENCE_TO"] = os.environ.get(
       "DT_PAD_SEQUENCE_TO", str(args.pad_sequence_to))
@@ -498,6 +535,11 @@ def main():
       with jax.set_mesh(mesh):
         dit.quantize_transformer_int8(transformer, mesh=mesh)
       print("  [int8] quantized DiT block linears to W8A8 int8", flush=True)
+  if use_ulysses and dit.tp_axis_size(mesh) > 1:
+    _rb_env = os.environ.get("DT_JAX_REPL_BLOCKS", "").strip()
+    _rb = int(_rb_env) if _rb_env else None
+    with jax.set_mesh(mesh):
+      dit.replicate_transformer_weights(transformer, mesh=mesh, max_blocks=_rb)
   if os.environ.get("DT_SWIGLU_INTERLEAVE", "1" if os.environ.get("DT_STREAM_SHARD") == "whole" else "0") == "1":
     # Each chip gets matching (value, gate) rows of `ff.proj`, so the SwiGLU
     # split is local instead of an exchange across the mesh every block.
@@ -622,7 +664,8 @@ def main():
     tp_size = dit.tp_axis_size(mesh)
 
     def sdpa(q, k, v, kv_len=None, *, pre_centered_k=False, k_norm_max=None,
-             q_norm_max=None, static_m=None, pre_scaled=False):
+             q_norm_max=None, static_m=None, pre_scaled=False,
+             static_kv_len=None, keep_heads_out=False):
       if not pre_centered_k and static_m is None:
         if kv_len is not None:
           keep = (jnp.arange(k.shape[2]) < kv_len)[None, None, :, None]
@@ -638,9 +681,12 @@ def main():
         kw["static_m"] = static_m
       elif q_norm_max is not None:
         kw["q_norm_max"] = q_norm_max
+      if static_kv_len is not None:
+        kw["static_kv_len"] = static_kv_len
       fn = functools.partial(local_attn, **kw) if kw else local_attn
+      _kh = keep_heads or keep_heads_out or (use_ulysses and q.shape[2] < 1024)
       with jax.default_matmul_precision("default"):
-        if keep_heads and q.shape[1] % tp_size == 0:
+        if _kh and q.shape[1] % tp_size == 0:
           qs, kvs, _ = dit.tp_attn_specs(mesh, q.shape, True)
           if kv_len is not None:
             # Bucketed prompts (`--requests`): keys past the true length masked.
@@ -666,6 +712,8 @@ def main():
                               k_norm_max=None if static_m is not None else k_norm_max)
 
     sdpa.accepts_hoisted_kv = True
+    sdpa.accepts_static_kv_len = True
+    sdpa.accepts_keep_heads_out = True
 
   out_w, out_h, gen_w, gen_h, latent_h, latent_w = prepare_canvas(
       args.width, args.height, args.min_generation_area
@@ -827,8 +875,27 @@ def main():
                           dit_state)
              if dit_host is not None else None)
 
+  _img_fast = (os.environ.get("DT_JAX_IMG_FAST", "0") == "1") and (dit_dev is None)
+  _img_contig = bool(
+      _img_fast and len(img_idx_np) > 0
+      and np.array_equal(img_idx_np, np.arange(img_idx_np[0], img_idx_np[0] + len(img_idx_np)))
+  )
+  _txt_then_img = bool(
+      _img_contig
+      and os.environ.get("DT_JAX_IMG_CAT_PACK", "1") == "1"
+      and len(txt_idx_np) + len(img_idx_np) == seq
+      and np.array_equal(txt_idx_np, np.arange(len(txt_idx_np)))
+      and int(img_idx_np[0]) == len(txt_idx_np)
+  )
+
   @jax.jit
-  def denoise_step(state, img_rows, text_emb, t_vec, dt_scalar, pdd_idx, mods=None):
+  def prep_static(state, text_emb):
+    model = nnx.merge(graphdef, state)
+    return model.prepare_static(text_emb, position_ids, sdpa=sdpa)
+
+  @jax.jit
+  def denoise_step(state, img_rows, text_emb, t_vec, dt_scalar, pdd_idx, mods=None,
+                   pre_rope=None, pre_text=None):
     if dit_dev is not None:
       state = jax.tree.map(jax.device_put, state, dit_dev)
     model = nnx.merge(graphdef, state)
@@ -836,6 +903,9 @@ def main():
         img_rows, None, text_emb, t_vec, row_step, token_tags, position_ids,
         image_idx, None, text_idx, sdpa=sdpa, segments=segments,
         adaln_mods=mods, pdd_step=pdd_idx,
+        video_contiguous=_img_contig,
+        precomputed_rope=pre_rope, precomputed_text=pre_text,
+        text_then_video=_txt_then_img,
     )
     gen = img_rows[:, n_ref:].astype(jnp.float32) + dt_scalar * dv[:, n_ref:].astype(jnp.float32)
     return jnp.concatenate([img_rows[:, :n_ref], gen], axis=1) if n_ref else gen
@@ -904,10 +974,13 @@ def main():
     if args.warmup:
       t_w = time.perf_counter()
       v0 = prepare_initial_rows()
+      _pr0, _pt0 = prep_static(dit_state, prompt_embeds) if _img_fast else (None, None)
       v0 = denoise_step(
           dit_state, v0, prompt_embeds, t_vecs[0], dt_scalars[0], pdd_indices[0],
           None if adaln_mods is None else adaln_mods[0],
+          _pr0, _pt0,
       )
+      del _pr0, _pt0
       z0 = unpatchify_and_denorm(v0)
       u0 = decode_image_2d(z0)
       jax.block_until_ready(u0)
@@ -934,10 +1007,12 @@ def main():
       if prof and not whole:
         jax.profiler.start_trace(prof)
       t_den0 = time.perf_counter()
+      _pr, _pt = prep_static(dit_state, prompt_embeds) if _img_fast else (None, None)
       for i in range(args.steps):
         rows = denoise_step(
             dit_state, rows, prompt_embeds, t_vecs[i], dt_scalars[i], pdd_indices[i],
             None if adaln_mods is None else adaln_mods[i],
+            _pr, _pt,
         )
       z_4d = unpatchify_and_denorm(rows)
       jax.block_until_ready(z_4d)

@@ -119,6 +119,33 @@ def shard_transformer(transformer, rank, world, all_reduce, all_gather=None):
   return done
 
 
+def shard_token_refiner(transformer, rank, world, all_reduce):
+  """Tensor-parallelize H3's `token_refiner.refiner_blocks` across `world` ranks."""
+  if world <= 1:
+    return 0
+  refiner = getattr(transformer, "token_refiner", None)
+  blocks = getattr(refiner, "refiner_blocks", None) if refiner is not None else None
+  if not blocks:
+    return 0
+  done = 0
+  for block in blocks:
+    attn = block.attn
+    for name in ("to_q", "to_k", "to_v"):
+      _column(getattr(attn, name), rank, world)
+    _row(attn.to_out[0], rank, world, all_reduce)
+    attn.to_out[0].weight.data = attn.to_out[0].weight.data.contiguous()
+    attn.heads = _divide(attn.heads, world)
+    if hasattr(attn, "inner_dim"):
+      attn.inner_dim = _divide(attn.inner_dim, world)
+    proj = getattr(block.ff.net[0], "proj", None)
+    if proj is not None:
+      _column(proj, rank, world, halves=2)
+    _row(block.ff.net[2], rank, world, all_reduce)
+    block.ff.net[2].weight.data = block.ff.net[2].weight.data.contiguous()
+    done += 1
+  return done
+
+
 _H3_FP8_OPS: dict[str, object] = {}
 
 
@@ -188,7 +215,90 @@ def get_h3_fp8_linear_op(mode: str = "w8a8"):
 
 _FP8_OP_W8A8 = None
 _FP8_OP_W8A16 = None
+_H3_FP8_LINEAR_OPS: tuple | None = None
+
+
+def get_h3_fp8_linear_ops():
+  """Register and return ``(dyn_op, preq_op, nt_preq_op)`` ``jax_op``s for TPU W8A8 E4M3 FP8.
+
+  Direct FP8 ``lax.dot_general`` via ``jax_op`` avoids ``torch._scaled_mm``
+  upcasting operands to fp32 on newer libtpu. Supports 2D ``(M, K)`` and 3D
+  ``(B, S, K)`` activations and keeps op refs at module scope so
+  ``DT_AOT_PERSIST`` guards stay picklable.
+
+  - ``dyn_op(x, w_q_t, w_scale)``: per-row E4M3 quant + NN ``(in, out)`` dot -> ``x.dtype``
+  - ``preq_op(q_x, x_scale, w_q_t, w_scale)``: pre-quantized NN ``(in, out)`` dot -> ``bf16``
+  - ``nt_preq_op(q_x, x_scale, w_q_oi, w_scale)``: pre-quantized NT ``(out, in)`` dot -> ``bf16``
+  """
+  global _H3_FP8_LINEAR_OPS
+  if _H3_FP8_LINEAR_OPS is not None:
+    return _H3_FP8_LINEAR_OPS
+
+  import jax
+  import jax.numpy as jnp
+
+  def _dyn_fn(x: jax.Array, w_q_t: jax.Array, w_scale: jax.Array) -> jax.Array:
+    f8_max = jnp.float32(448.0)
+    x32 = x.astype(jnp.float32)
+    row_max = jnp.maximum(jnp.max(jnp.abs(x32), axis=-1, keepdims=True), jnp.float32(1e-12))
+    x_scale = row_max / f8_max
+    q_x = jnp.clip(x32 * (f8_max / row_max), -f8_max, f8_max).astype(jnp.float8_e4m3fn)
+    acc = jax.lax.dot_general(
+        q_x, w_q_t, (((q_x.ndim - 1,), (0,)), ((), ())),
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+    return (acc * (x_scale * w_scale)).astype(x.dtype)
+
+  def _preq_fn(q_x: jax.Array, x_scale: jax.Array, w_q_t: jax.Array, w_scale: jax.Array) -> jax.Array:
+    acc = jax.lax.dot_general(
+        q_x, w_q_t, (((q_x.ndim - 1,), (0,)), ((), ())),
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+    return (acc * (x_scale * w_scale)).astype(jnp.bfloat16)
+
+  def _nt_preq_fn(q_x: jax.Array, x_scale: jax.Array, w_q_oi: jax.Array, w_scale: jax.Array) -> jax.Array:
+    acc = jax.lax.dot_general(
+        q_x, w_q_oi, (((q_x.ndim - 1,), (1,)), ((), ())),
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+    return (acc * (x_scale * w_scale)).astype(jnp.bfloat16)
+
+  dyn_op = torch.tpu.pallas.jax_op("pallas::h3_fp8_linear_w8a8_v2", _dyn_fn)
+  @dyn_op.register_fake
+  def _fake_dyn(x, w_q_t, w_scale):
+    del w_scale
+    return torch.empty(
+        (*x.shape[:-1], w_q_t.shape[1]),
+        dtype=x.dtype, device=x.device, memory_format=torch.contiguous_format,
+    )
+
+  preq_op = torch.tpu.pallas.jax_op("pallas::h3_fp8_linear_preq_v1", _preq_fn)
+  @preq_op.register_fake
+  def _fake_preq(q_x, x_scale, w_q_t, w_scale):
+    del x_scale, w_scale
+    return torch.empty(
+        (*q_x.shape[:-1], w_q_t.shape[1]),
+        dtype=torch.bfloat16, device=q_x.device, memory_format=torch.contiguous_format,
+    )
+
+  nt_preq_op = torch.tpu.pallas.jax_op("pallas::h3_fp8_linear_nt_preq_v1", _nt_preq_fn)
+  @nt_preq_op.register_fake
+  def _fake_nt_preq(q_x, x_scale, w_q_oi, w_scale):
+    del x_scale, w_scale
+    return torch.empty(
+        (*q_x.shape[:-1], w_q_oi.shape[0]),
+        dtype=torch.bfloat16, device=q_x.device, memory_format=torch.contiguous_format,
+    )
+
+  _H3_FP8_LINEAR_OPS = (dyn_op, preq_op, nt_preq_op)
+  from .tt_common import set_fp8_linear_ops
+  set_fp8_linear_ops(_H3_FP8_LINEAR_OPS)
+  return _H3_FP8_LINEAR_OPS
 _H3_INT8_OPS: tuple | None = None
+_H3_INT8_ULY_OPS: tuple | None = None
 
 
 def get_h3_int8_linear_ops():
@@ -277,6 +387,60 @@ def get_h3_int8_linear_ops():
   return _H3_INT8_OPS
 
 
+def peek_h3_int8_uly_ops() -> tuple | None:
+  """Return already-registered Ulysses INT8 ``to_out`` ops (safe inside Dynamo)."""
+  return _H3_INT8_ULY_OPS
+
+
+def get_h3_int8_uly_ops():
+  """Register ``(preq2d_op, preq_hsd_op)`` for B=1-free Ulysses W8A8 INT8 ``to_out``.
+
+  Must be called eagerly before compiling so ``jax_op`` registration never runs
+  under Dynamo tracing and ops stay at module scope (``DT_AOT_PERSIST``-safe).
+  """
+  global _H3_INT8_ULY_OPS
+  if _H3_INT8_ULY_OPS is not None:
+    return _H3_INT8_ULY_OPS
+
+  import jax
+  import jax.numpy as jnp
+
+  def _preq2d_fn(q_x: jax.Array, x_scale: jax.Array, w_q_t: jax.Array, w_scale: jax.Array) -> jax.Array:
+    acc = jax.lax.dot_general(
+        q_x, w_q_t, (((1,), (0,)), ((), ())), preferred_element_type=jnp.int32
+    )
+    return (acc.astype(jnp.float32) * (x_scale * w_scale)).astype(jnp.bfloat16)
+
+  def _preq_hsd_fn(q_hsd: jax.Array, x_scale: jax.Array, w_q_t: jax.Array, w_scale: jax.Array) -> jax.Array:
+    h, _, d = q_hsd.shape
+    w3 = w_q_t.reshape(h, d, w_q_t.shape[1])
+    acc = jax.lax.dot_general(
+        q_hsd, w3, (((0, 2), (0, 1)), ((), ())), preferred_element_type=jnp.int32
+    )
+    return (acc.astype(jnp.float32) * (x_scale * w_scale)).astype(jnp.bfloat16)
+
+  preq2d_op = torch.tpu.pallas.jax_op("pallas::h3_int8_linear_preq2d_v1", _preq2d_fn)
+  @preq2d_op.register_fake
+  def _fake_preq2d(q_x, x_scale, w_q_t, w_scale):
+    del x_scale, w_scale
+    return torch.empty(
+        (q_x.shape[0], w_q_t.shape[1]),
+        dtype=torch.bfloat16, device=q_x.device, memory_format=torch.contiguous_format,
+    )
+
+  preq_hsd_op = torch.tpu.pallas.jax_op("pallas::h3_int8_linear_preq_hsd_v1", _preq_hsd_fn)
+  @preq_hsd_op.register_fake
+  def _fake_preq_hsd(q_hsd, x_scale, w_q_t, w_scale):
+    del x_scale, w_scale
+    return torch.empty(
+        (q_hsd.shape[1], w_q_t.shape[1]),
+        dtype=torch.bfloat16, device=q_hsd.device, memory_format=torch.contiguous_format,
+    )
+
+  _H3_INT8_ULY_OPS = (preq2d_op, preq_hsd_op)
+  return _H3_INT8_ULY_OPS
+
+
 from .tt_common import (  # noqa: E402
     TpuFastLinear,
     all_gather_wait as _all_gather_wait,
@@ -333,6 +497,9 @@ def convert_block_linears(
     return 0
   if int8 and _H3_INT8_OPS is None:
     get_h3_int8_linear_ops()
+  if (fp8 and fp8_mode == "w8a8" and _H3_FP8_LINEAR_OPS is None
+      and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1"):
+    get_h3_fp8_linear_ops()
   n = 0
   attn = block.attn
   for name in ("to_q", "to_k", "to_v"):
@@ -412,6 +579,8 @@ def convert_transformer_linears(
   int8_op = int8_preq_op = None
   if int8:
     int8_op, int8_preq_op = get_h3_int8_linear_ops()[:2]
+  elif fp8 and fp8_mode == "w8a8" and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1":
+    get_h3_fp8_linear_ops()
   total = 0
   for blk in transformer.transformer_blocks:
     if device is not None:
@@ -621,4 +790,82 @@ def shard_text_encoder(encoder, rank, world, all_reduce, verbose=print):
             flush=True)
     return n
   verbose("  [shard-text] layer stack not found", flush=True)
+  return 0
+
+
+class Int8WeightLinear(torch.nn.Module):
+  """Weight-only INT8 (W8A16) linear matching ``qwen3_vl/jax_text.py``."""
+
+  def __init__(self, linear: torch.nn.Linear, *, row_amax=None, post_fn=None):
+    super().__init__()
+    from .tt_common import quantize_linear_int8_t
+    self.in_features = int(linear.in_features)
+    self.out_features = int(linear.out_features)
+    self._post_fn = post_fn
+    qw_t, w_scale = quantize_linear_int8_t(linear.weight, row_amax=row_amax)
+    self.weight_q_t = torch.nn.Parameter(qw_t, requires_grad=False)
+    self.weight_scale = torch.nn.Parameter(
+        w_scale.reshape(1, -1).contiguous(), requires_grad=False
+    )
+    if linear.bias is not None:
+      self.bias = torch.nn.Parameter(linear.bias.detach().clone(), requires_grad=False)
+    else:
+      self.register_parameter("bias", None)
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    y = torch.matmul(x, self.weight_q_t.to(x.dtype))
+    y = (y.float() * self.weight_scale).to(x.dtype)
+    if self.bias is not None:
+      y = y + self.bias
+    return self._post_fn(y) if self._post_fn is not None else y
+
+
+def quantize_text_encoder_int8(
+    encoder, *, device, all_reduce=None, all_gather=None, verbose=print,
+) -> int:
+  """Convert Qwen3-VL language decoder linears to W8A16 INT8 layer-by-layer.
+
+  Leaves ``embed_tokens`` and the ``visual`` tower in BF16. Call after
+  :func:`shard_text_encoder` and before ``encoder.to(device)`` so full BF16
+  decoder layers never accumulate in HBM.
+  """
+  for attr in ("model.language_model.layers", "language_model.layers",
+               "model.layers", "layers"):
+    node = encoder
+    try:
+      for part in attr.split("."):
+        node = getattr(node, part)
+    except AttributeError:
+      continue
+    n = 0
+    for idx, layer in enumerate(node):
+      attn = getattr(layer, "self_attn", None)
+      mlp = getattr(layer, "mlp", None)
+      if attn is None or mlp is None:
+        continue
+      layer.to(device)
+      for name in ("q_proj", "k_proj", "v_proj"):
+        mod = getattr(attn, name, None)
+        if isinstance(mod, torch.nn.Linear):
+          setattr(attn, name, Int8WeightLinear(mod))
+          n += 1
+      if isinstance(getattr(attn, "o_proj", None), torch.nn.Linear):
+        rmax = _global_row_amax(attn.o_proj.weight, all_gather)
+        attn.o_proj = Int8WeightLinear(attn.o_proj, row_amax=rmax, post_fn=all_reduce)
+        n += 1
+      for name in ("gate_proj", "up_proj"):
+        mod = getattr(mlp, name, None)
+        if isinstance(mod, torch.nn.Linear):
+          setattr(mlp, name, Int8WeightLinear(mod))
+          n += 1
+      if isinstance(getattr(mlp, "down_proj", None), torch.nn.Linear):
+        rmax = _global_row_amax(mlp.down_proj.weight, all_gather)
+        mlp.down_proj = Int8WeightLinear(mlp.down_proj, row_amax=rmax, post_fn=all_reduce)
+        n += 1
+      if (idx + 1) % 10 == 0:
+        torch.accelerator.synchronize()
+    verbose(f"  [text-int8] quantized {n} decoder linears to W8A16 INT8 "
+            "(vision & embed_tokens kept BF16)", flush=True)
+    return n
+  verbose("  [text-int8] layer stack not found", flush=True)
   return 0

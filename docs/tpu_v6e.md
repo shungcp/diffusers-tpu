@@ -155,7 +155,7 @@ On exact H3 Q-slab GEMM shapes on `v6e`, BF16 reaches `843.5 TFLOPS`, FP8 E4M3 d
 
 ## 4. MiniMax-H3-Image on `v6e-8` / `v6e-8` 上的 MiniMax-H3-Image
 
-Warm requests, end to end (text encoding, six DiT steps, decode). / 暖请求,端到端(文本编码、六步 DiT、解码)。
+Warm requests, end to end (text encoding, six DiT steps, decode). Default TP8 launcher below; see [§4.1](#41-replicated-weight-ulysses-8--torch_tpu-4k-parity-2026-12-24--权重复制-ulysses-8-与-torch_tpu-4k-追平) for opt-in `--ulysses` (4K `1.215 s` JAX / `1.234 s` `torch_tpu`, 2K `0.294 s` / `0.307 s`) and tuned `torch_tpu` TP8 (`2.108 s` BF16 / `2.060 s` `--int8`). / 暖请求,端到端(文本编码、六步 DiT、解码)。下表为默认 TP8 启动脚本;可选 `--ulysses`(4K `1.215 s` JAX / `1.234 s` `torch_tpu`,2K `0.294 s` / `0.307 s`)与调优后的 `torch_tpu` TP8(`2.108 s` BF16 / `2.060 s` `--int8`)见 [§4.1](#41-replicated-weight-ulysses-8--torch_tpu-4k-parity-2026-12-24--权重复制-ulysses-8-与-torch_tpu-4k-追平)。
 
 | Size / 尺寸 | JAX | `torchax` | `torch_tpu` |
 | :--- | :---: | :---: | :---: |
@@ -182,6 +182,97 @@ An image is a 4k-16k-row sequence, so eight-way tensor parallelism is communicat
 At 4K (`4736×3552`), neither optimization helps alone: SC offload alone is `3.021 s` e2e (nothing to overlap), `Q-slab k=2` alone without SC is `2.951 s` (TC all-reduce blocks TC compute), `k=2` with `pb=1` is `3.017 s`, `k=3` is `2.747 s`, and `k=4` is `2.853 s` — only pairing SC offload with `Q-slab k=2` (`pb=0`) unlocks **`2.192 s`** (`pad=1024`) / **`2.143 s`** (`pad=512`) / **`2.118 s`** (`pad=256`, `1.31×`, `PSNR 24.46 dB`, `DINOv2 0.9960`). The sweet spot is `~8k` rows per slab: on `4096×4096` edit (`~24k` rows), `k=2` gives `3.474 s` while `k=3` drops `3.710 ->` **`2.935 s`** (`pad=256`, `den 2.567 s`, `PSNR 27.48 dB`, `DINOv2 0.9992`; `pad=512` `2.951 s`, `DINOv2 0.9989`). The same synergy holds on `torch_tpu` (`2.885 s` base, `2.921 s` `--post-attn-pipe` without SC, **`2.633 s`** with SC + `--post-attn-pipe`). At 2K (`4,149` rows), SC offload is slower (`0.681 s` vs `0.615 s`), so `run_h3_image_jax.sh` (`>= 16 MP`, `>= 8` chips; `k=2` t2i, `k=3` with `--reference`) and `run_h3_image_torchtpu.sh` (`>= 4096×4096`) enable the 4K path automatically on `v6e` while keeping 2K on default TC all-reduce.
 
 在 4K（`4736×3552`）下两项必须同时开启：单开 SC 卸载为 `3.021 s`（无计算可重叠），单开 `Q-slab k=2` 不开 SC 为 `2.951 s`（TC all-reduce 阻塞计算），`k=2` + `pb=1` 为 `3.017 s`，`k=3` 为 `2.747 s`，`k=4` 为 `2.853 s`，唯有 SC 卸载 + `Q-slab k=2`（`pb=0`）叠加才降至 **`2.192 s`**（`pad=1024`）/ **`2.143 s`**（`pad=512`）/ **`2.118 s`**（`pad=256`，`1.31×`，`DINOv2 0.9960`）。甜点约为每 slab `8k` 行：`4096×4096` 编辑（约 `24k` 行）下 `k=2` 为 `3.474 s`，`k=3` 从 `3.710` 降至 **`2.935 s`**（`pad=256`，去噪 `2.567 s`，`DINOv2 0.9992`；`pad=512` 为 `2.951 s`）。`torch_tpu` 同理（基线 `2.885 s`，无 SC 单开 `--post-attn-pipe` `2.921 s`，叠加 SC **`2.633 s`**）。2K（`4,149` 行）下 SC 卸载更慢（`0.681 s` vs `0.615 s`），因此 `run_h3_image_jax.sh`（`>= 16 MP`、`>= 8` chip；文生图 `k=2`，带 `--reference` 时 `k=3`）与 `run_h3_image_torchtpu.sh`（`>= 4096×4096`）仅在 `v6e` 4K 时自动开启，2K 保持默认 TC all-reduce。
+
+### 4.1 Replicated-Weight Ulysses 8 & `torch_tpu` 4K Parity (2026-12-24) / 权重复制 Ulysses 8 与 `torch_tpu` 4K 追平
+
+Measured on `v6e-8`, 6 steps, best of steady-state `run 1/2` (edit rows use one `1344×768` reference image; PSNR and `dinov2-base` cosine are against each backend's same-size TP8 BF16 baseline). Versions: JAX `jax 0.12.1`, `libtpu 0.0.55`, `diffusers 0.43.0`; `torch_tpu` `torch 2.15.0+cpu`, `torch-tpu 0.3.0`, `jax 0.12.1`, `libtpu 0.0.55`, `diffusers 0.43.0` (`requirements/torchtpu.txt` remains pinned to `torch_tpu 0.2.0`). All new paths are opt-in; default launcher behavior is unchanged except fixing `apply_rope_full_lane` to keep `rotary = 96` when RoPE tables are padded to 128 lanes and dropping the unused `text_encoder.lm_head` in `torchtpu_h3_image.py`.
+
+测于 `v6e-8`、6 步，取稳态 `run 1/2` 最优（编辑行使用同一张 `1344×768` 参考图；PSNR 与 `dinov2-base` 余弦相似度相对各自后端同尺寸 TP8 BF16 基线）。版本：JAX 为 `jax 0.12.1`、`libtpu 0.0.55`、`diffusers 0.43.0`；`torch_tpu` 为 `torch 2.15.0+cpu`、`torch-tpu 0.3.0`、`jax 0.12.1`、`libtpu 0.0.55`、`diffusers 0.43.0`（`requirements/torchtpu.txt` 仍锁定 `torch_tpu 0.2.0`）。所有新路径均为可选开启；默认路径仅修复了 `apply_rope_full_lane` 在 RoPE 表补齐到 128 通道时应保持 `rotary = 96` 的问题，并在 `torchtpu_h3_image.py` 中释放了未使用的 `text_encoder.lm_head`。
+
+Because `v6e-8` has 32 GiB HBM per chip, replicating all 50 DiT blocks requires `--int8` (`17.94 GiB/chip`; `22.68 GiB` total with `--text-int8`, `27.03 GiB` with BF16 text encoder). In BF16, JAX supports partial replication via `DT_JAX_REPL_BLOCKS` (up to 20/50 pure BF16, or 28/50 with `--text-int8`; 30/50 OOMs). `v32` below means `--xla_tpu_scoped_vmem_limit_kib=32768` (`v6e` only; do not set on `v7x-8`).
+
+由于 `v6e-8` 单卡为 32 GiB HBM，复制全部 50 层 DiT 需要 `--int8`（`17.94 GiB/chip`；配合 `--text-int8` 总占用 `22.68 GiB`，BF16 文本编码器为 `27.03 GiB`）。BF16 下 JAX 可通过 `DT_JAX_REPL_BLOCKS` 部分复制（纯 BF16 20/50 层，加 `--text-int8` 28/50 层，30/50 OOM）。下表 `v32` 指 `--xla_tpu_scoped_vmem_limit_kib=32768`（仅限 `v6e`，不要用于 `v7x-8`）。
+
+**JAX (`v6e-8`)**
+
+| Workload / 场景 | Mode / 模式 | Precision / 精度 | e2e (s) | Warm cond (s) | Denoise (s) | VAE (s) | PSNR (dB) | DINOv2 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 4736x3552 t2i | TP8 baseline | BF16 | 2.118 | 2.106 | 2.030 | 0.064 | — | — |
+| 4736x3552 t2i | TP8 + Q-tail + fast | BF16 | 2.057 | 2.045 | 1.969 | 0.064 | 27.52 | 0.9979 |
+| 4736x3552 t2i | Uly8 (`rb=20/50`) | BF16 | 1.801 | 1.789 | 1.712 | 0.064 | 26.49 | 0.9973 |
+| 4736x3552 t2i | Uly8 (`rb=28/50`) | BF16 + TE INT8 | 1.703 | 1.691 | 1.614 | 0.064 | 23.08 | 0.9955 |
+| 4736x3552 t2i | Uly8 (`pad=256`, no pair) | INT8 + TE BF16 | 1.243 | 1.231 | 1.155 | 0.064 | 20.67 | 0.9917 |
+| 4736x3552 t2i | Uly8 default (`pad=256`) | INT8 + TE INT8 | 1.234 | 1.223 | 1.147 | 0.064 | 24.74 | 0.9958 |
+| 4736x3552 t2i | Uly8 (`pad=128`, `v32`) | INT8 + TE INT8 | **1.215** | **1.203** | **1.135** | 0.056 | 23.90 | 0.9965 |
+| 4096x4096 t2i | Uly8 (`pad=256`) | INT8 + TE INT8 | 1.237 | 1.224 | 1.147 | 0.066 | — | — |
+| 2048x2048 t2i | TP8 baseline | BF16 | 0.615 | 0.605 | 0.583 | 0.018 | — | — |
+| 2048x2048 t2i | Uly8 (`k=1`, `pad=128`, no-SC) | INT8 + TE INT8 | **0.294** | **0.284** | **0.262** | 0.018 | 20.82 | 0.9934 |
+| 4096x4096 edit | TP8 baseline (`k=3`) | BF16 | 2.936 | 2.724 | 2.568 | 0.066 | — | — |
+| 4096x4096 edit | Uly8 (`k=2`, `pad=128`, `v32`) | INT8 + TE INT8 | **1.925** | **1.714** | **1.576** | 0.052 | 26.88 | 0.9970 |
+| 2048x2048 edit | TP8 baseline | BF16 | 1.459 | 1.254 | 1.152 | 0.019 | — | — |
+| 2048x2048 edit | Uly8 (`k=2`, `pad=256`, SC) | INT8 + TE INT8 | **0.768** | **0.555** | **0.456** | 0.018 | 19.73 | 0.9937 |
+
+**`torch_tpu` (`v6e-8`)**
+
+| Workload / 场景 | Mode / 模式 | Precision / 精度 | e2e (s) | Warm cond (s) | Denoise (s) | VAE (s) | PSNR (dB) | DINOv2 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 4736x3552 t2i | TP8 baseline | BF16 | 2.634 | 2.615 | 2.529 | 0.075 | — | — |
+| 4736x3552 t2i | TP8 (`q2`, `g25`, Q-tail) | BF16 | 2.139 | 2.121 | 2.035 | 0.075 | 26.50 | 0.9958 |
+| 4736x3552 t2i | TP8 (`q2`, `g25`, Q-tail, shell) | BF16 | 2.108 | 2.087 | 1.997 | 0.078 | 23.52 | 0.9956 |
+| 4736x3552 t2i | TP8 (`q2`, `g25`, Q-tail, shell) | INT8 | 2.060 | 2.042 | 1.957 | 0.074 | 22.24 | 0.9923 |
+| 4736x3552 t2i | Uly8 (`k=2`, `g25`, `pad=256`, `FAST_MASK=0`) | INT8 + TE INT8 | 1.299 | 1.280 | 1.195 | 0.075 | 21.49 | 0.9967 |
+| 4736x3552 t2i | Uly8 (`k=2`, `g25`, `pad=128`, `v32`, `FAST_MASK`) | INT8 + TE INT8 | 1.265 | 1.245 | 1.167 | 0.068 | 20.85 | 0.9940 |
+| 4736x3552 t2i | + `Q1_BAR=1` | INT8 + TE INT8 | 1.238 | 1.219 | 1.139 | 0.068 | 20.85 | 0.9940 |
+| 4736x3552 t2i | + `Q1_BAR=1`, `S0_BAR=1` | INT8 + TE INT8 | **1.234** | **1.214** | **1.136** | 0.068 | 20.85 | 0.9940 |
+| 2048x2048 t2i | TP8 baseline | BF16 | 0.654 | 0.638 | 0.616 | 0.019 | — | — |
+| 2048x2048 t2i | TP8 (AdaLN + Q-tail) | BF16 | 0.628 | 0.611 | 0.589 | 0.019 | 26.58 | 0.9975 |
+| 2048x2048 t2i | TP8 (AdaLN + Q-tail) | INT8 | 0.589 | 0.573 | 0.552 | 0.019 | 20.78 | 0.9852 |
+| 2048x2048 t2i | Uly8 (`k=1`, `g25`, `pad=128`, no-SC) | INT8 + TE INT8 | **0.307** | **0.288** | **0.264** | 0.021 | 19.45 | 0.9910 |
+| 4096x4096 edit | TP8 baseline | BF16 | 3.626 | 3.392 | 3.193 | 0.076 | — | — |
+| 4096x4096 edit | TP8 (`q3`, `g10`, Q-tail) | BF16 | 2.933 | 2.691 | 2.455 | 0.083 | 22.64 | 0.9865 |
+| 4096x4096 edit | Uly8 (`k=2`, `g25`, `pad=128`, `v32`, `bkv=4096`, `Q1_BAR=1`) | INT8 + TE INT8 | **2.011** | **1.786** | **1.594** | 0.068 | 24.04 | 0.9965 |
+
+What moved the needle (and what was dropped) / 主要收益与放弃项:
+
+- **Ulysses 8 (JAX & `torch_tpu`)**: Replicating DiT blocks (keeping `token_refiner` TP) replaces two full-sequence all-reduces per block with four all-to-alls per slab (`Q/K/V/O`). At 4K, a post-RoPE BHSD barrier prevents duplicate RoPE all-to-alls (`6 -> 4`/slab), `DT_SPLASH_SPLIT_Q_TAIL=1` + `block_kv=4096` trims the short Q-tail, 3D `(H, S_loc, D)` `o_i` quantization avoids `T(1,128)` tiling, and deferring the last slab's `Q` overlaps `89.8%` of SparseCore all-to-all in JAX (`41.4 / 407.4 ms` exposed; Splash + 6 linears are `77.9%` of denoise). At 2K, `k=1` without SparseCore offload wins (TensorCore all-to-all stays in VMEM).
+- **`torch_tpu` parity**: `--ulysses` auto-enables `DT_TT_QKV_SINGLE_QUANT=1`, `DT_TT_IMG_PAD=256`, `DT_TT_PER_BLOCK_STATIC_M=1`, `DT_TT_ULY_DEFER_Q=last` (use `none` to disable; `0` defers slab 0), `DT_TT_ULY_FAST_MASK=1` (drops redundant padding `where`s on `V`, `K`, and `static_m` `Q`, `-16 ms`), and `DT_SPLASH_SPLIT_Q_TAIL=1`, plus adds `--text-int8` (W8A16) and an optional `--text-offload` fallback (not yet benchmarked). `--aot-group 25` triggers XLA call deduplication (`257 -> 73 MB`/group) and compiles faster than `10`. Adding `DT_TT_ULY_Q1_BAR=1` stops XLA from fusing `Q0`/`Q1` `mk_ref` on centered blocks (which pulled `Q1` before `Splash0`), and `DT_TT_ULY_S0_BAR=1` orders `V` before `K` and waits slab-0 all-to-alls before launching slab-1 `V`, bringing 4K denoise to `1.136 s` (`+1 ms` vs JAX). On TP8, `DT_TT_IMG_COMPILE_SHELL=1` compiles the contiguous prologue/epilogue once (`-36 to -38 ms` denoise).
+- **Direct FP8 `jax_op` (`DT_TT_FP8_JAX_OP=1`, default `0`)**: On `torch-tpu 0.3.0` + `libtpu 0.0.55`, `torch._scaled_mm` emits fp32 operand casts before `dot_general` in the compiled HLO, which can prevent native FP8 MXU lowering on newer `libtpu`. `DT_TT_FP8_JAX_OP=1` routes all 6 MiniMax-H3 `torch._scaled_mm` sites (`tt_common.py`, `text_bucket_tt.py`) through module-level `jax_op` `lax.dot_general(f8e4m3fn, f8e4m3fn, preferred_element_type=float32)` (registered eagerly for `DT_AOT_PERSIST`). Verified on `v6e-8`: 1-device smoke `max_abs_diff=0` across `dyn`/`preq`/`nt_preq`, 2K Ulysses FP8 `18.90 dB` / `DINOv2 0.9866` with zero `scaled_mm` and zero fp32 weight converts in the compiled HLO, and bit-identical `DT_AOT_PERSIST` reload (`99.99 dB`, `run 0` `205.4 -> 24.3 s`). `v6e` has no native FP8 MXU (`1.772 s` emulated); native `v7x-8` FP8 speed and end-to-end video FSDP runs are pending.
+- **Tried and dropped**: 4K Ulysses `k=3` (`1.273–1.342 s` JAX, `1.320 s` `torch_tpu`; extra weight reads), 4K TP8 `k=3` (`2.683 s` `torch_tpu`), `pre_bshd` QK-norm (`+59.9 ms`), packed QKV all-to-all (`+139 ms`), `fori_loop` step fusion (`+30 ms`), `DT_JAX_PERM_ROPE=1`, `--block-kv-compute 512`, `torch_tpu` `PAIR_SPLASH` (`+13 ms` vs `FAST_MASK` alone, kept on JAX where it saves `~8–11 ms`), and extra SparseCore overlap-limit flags (`0–1 ms`; `v6e` SC all-to-all stays `max_inflight=1`).
+
+- **中文摘要**：复制 DiT 权重（`token_refiner` 保持 TP）后，每层两次全序列 all-reduce 变为每 slab 四次 all-to-all。4K 下通过 RoPE 后 BHSD 屏障（`6 -> 4` 次/slab）、`DT_SPLASH_SPLIT_Q_TAIL=1` + `block_kv=4096`、3D `o_i` 量化与延迟最后一段 `Q`，JAX 的 SparseCore all-to-all 重叠率达 `89.8%`；2K 保持 `k=1` 不开 SC 卸载。`torch_tpu` 侧 `--ulysses` 默认开启 `FAST_MASK`（去冗余 padding `where`，`-16 ms`）、`DEFER_Q=last` 与 `SPLIT_Q_TAIL=1`，配合 `--aot-group 25`（触发 XLA 去重，`257 -> 73 MB`/组）、`DT_TT_ULY_Q1_BAR=1` 与 `DT_TT_ULY_S0_BAR=1` 将 4K 去噪压到 `1.136 s`（仅比 JAX 慢 `1 ms`）；TP8 下 `DT_TT_IMG_COMPILE_SHELL=1` 省去 `36–38 ms`。可选的 `DT_TT_FP8_JAX_OP=1`（默认 `0`）绕开 `torch-tpu 0.3.0` + `libtpu 0.0.55` 下 `torch._scaled_mm` 的 fp32 操作数升精度，已在 `v6e-8` 验证 HLO、精度与 `DT_AOT_PERSIST` 逐像素热加载（`v7x-8` 原生 FP8 速度与视频 FSDP 端到端待实测）。
+
+Example commands on `v6e-8` / `v6e-8` 复现命令示例 (for `v32`, copy the 4K `LIBTPU_INIT_ARGS` from `scripts/run_h3_image_jax.sh` or `scripts/run_h3_image_torchtpu.sh` and change `scoped_vmem_limit_kib=65536` to `32768`):
+
+```bash
+# JAX 4K Ulysses 8 (default pad=256: 1.234 s; add DT_JAX_QSLAB_ALIGN=128 --pad-sequence-to 128 + v32 for 1.215 s)
+bash scripts/run_h3_image_jax.sh --size 4736x3552 --block-kv 4096 --ulysses --int8 --text-int8
+
+# JAX 4K Ulysses 8 BF16 partial replication (1.801 s pure BF16; 28 + --text-int8 for 1.703 s)
+DT_JAX_REPL_BLOCKS=20 bash scripts/run_h3_image_jax.sh --size 4736x3552 --block-kv 4096 --ulysses
+
+# JAX 2K Ulysses 8 (0.294 s, k=1 no-SC; measured with --xla_jf_spmd_threshold_for_windowed_einsum_mib=1000000 appended to the 2K LIBTPU_INIT_ARGS)
+bash scripts/run_h3_image_jax.sh --size 2048x2048 --pad-sequence-to 128 --ulysses --int8 --text-int8
+
+# JAX 4K edit Ulysses 8 (add v32 for 1.925 s)
+DT_JAX_QSLAB=2 DT_JAX_QSLAB_ALIGN=128 \
+  bash scripts/run_h3_image_jax.sh --size 4096x4096 --reference ref.png \
+  --pad-sequence-to 128 --block-kv 4096 --ulysses --int8 --text-int8
+
+# torch_tpu 4K Ulysses 8 (add v32; DT_SEGMOD_QSLAB_SIZES=8320,8192 matches seq_pad=16512 for 1.234 s, omit for arbitrary prompts)
+DT_SEGMOD_QSLAB=2 DT_SEGMOD_QSLAB_ALIGN=128 DT_TT_IMG_PAD=128 DT_SLAB_CARRY=1 \
+  DT_TT_ULY_Q1_BAR=1 DT_TT_ULY_S0_BAR=1 \
+  bash scripts/run_h3_image_torchtpu.sh --size 4736x3552 --aot-group 25 --ulysses --int8 --text-int8
+
+# torch_tpu 2K Ulysses 8 (0.307 s, k=1 no-SC; pass the 4K LIBTPU_INIT_ARGS without the sparse_core/scheduler flags)
+DT_SEGMOD_QSLAB=0 DT_TT_IMG_PAD=128 DT_OURS_KV_BKV=2048 \
+  bash scripts/run_h3_image_torchtpu.sh --size 2048x2048 --aot-group 25 --ulysses --int8 --text-int8
+
+# torch_tpu 4K TP8 Q-slab + compiled shell (2.108 s BF16; add DT_TT_QKV_SINGLE_QUANT=1 and --int8 for 2.060 s)
+DT_SEGMOD_QSLAB=2 DT_SEGMOD_QSLAB_ALIGN=256 DT_QSLAB_INTERLEAVE=1 DT_SLAB_CARRY=1 \
+  DT_TT_IMG_PAD=256 DT_TT_IMG_ADALN_PRECOMPUTE=1 DT_TT_PER_BLOCK_STATIC_M=1 \
+  DT_SPLASH_SPLIT_Q_TAIL=1 DT_TT_IMG_COMPILE_SHELL=1 \
+  bash scripts/run_h3_image_torchtpu.sh --size 4736x3552 --aot-group 25
+```
 
 Each block then holds two plain all-reduces and nothing else crosses the mesh; on v6e those do not overlap compute (about 40% of a step). Tried and dropped: sequence-parallel stream with the same fixes (4.54 s), Pallas SwiGLU FFN (3.22 s), hand-written collective matmul and XLA flag variants (no change).
 

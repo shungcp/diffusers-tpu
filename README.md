@@ -30,6 +30,10 @@ Newest first. Each entry links a date to what changed.
 
 最新的在最上面。每条记录写明日期和变化。
 
+- **2026-12-24** — **MiniMax-H3-Image `--ulysses` and `torch_tpu` 4K parity on v6e-8.** Opt-in `--ulysses` replicates DiT weights across all 8 chips and swaps TP8 all-reduces for overlapped all-to-all. With `--int8 --text-int8` (so all 50 blocks fit in 32 GiB HBM), 4736x3552 drops to 1.22 s on JAX and 1.23 s on torch_tpu (denoise 1.14 s on both), 2048x2048 drops to 0.29 s and 0.31 s, and 4096x4096 editing drops to 1.93 s and 2.01 s; in BF16, partially replicated JAX reaches 1.80 s (1.70 s with `--text-int8`). On TP8, opt-in Q-slab and a compiled outer shell bring torch_tpu 4K from 2.63 to 2.11 s BF16 (2.06 s `--int8`). Also adds opt-in `DT_TT_FP8_JAX_OP=1` to route torch_tpu FP8 matmuls directly through `lax.dot_general` on `libtpu 0.0.55` (v7x-8 runs pending); measured on `libtpu 0.0.55`, `jax 0.12.1`, and `torch-tpu 0.3.0` (`torch 2.15.0+cpu`). Commands, flags and quality scores are in the [v6e guide](docs/tpu_v6e.md#41-replicated-weight-ulysses-8--torch_tpu-4k-parity-2026-12-24--权重复制-ulysses-8-与-torch_tpu-4k-追平).
+
+  **2026-12-24** — **v6e-8 上 MiniMax-H3-Image 支持 `--ulysses`，`torch_tpu` 4K 追平 JAX。** 可选的 `--ulysses` 将 DiT 权重复制到 8 个 chip，把 TP8 的 all-reduce 换成可重叠的 all-to-all。配合 `--int8 --text-int8`（让全部 50 层放进 32 GiB HBM），4736x3552 在 JAX 和 torch_tpu 上分别降到 1.22 秒和 1.23 秒（去噪均为 1.14 秒），2048x2048 降到 0.29 秒和 0.31 秒，4096x4096 编辑降到 1.93 秒和 2.01 秒；BF16 下 JAX 部分层复制可达 1.80 秒（加 `--text-int8` 为 1.70 秒）。TP8 模式下，可选的 Q-slab 与编译首尾外壳把 torch_tpu 4K 从 2.63 降到 2.11 秒 BF16（`--int8` 2.06 秒）。同时新增可选的 `DT_TT_FP8_JAX_OP=1`，在 `libtpu 0.0.55` 下让 torch_tpu FP8 矩阵乘直接走 `lax.dot_general`（v7x-8 实测待补）；测于 `libtpu 0.0.55`、`jax 0.12.1`、`torch-tpu 0.3.0`（`torch 2.15.0+cpu`）。命令、参数与画质指标见 [v6e 指南](docs/tpu_v6e.md#41-replicated-weight-ulysses-8--torch_tpu-4k-parity-2026-12-24--权重复制-ulysses-8-与-torch_tpu-4k-追平)。
+
 - **2026-12-24** — **MiniMax-H3 W8A8 `--int8` and faster 4K H3-Image on v6e-8.** Adding `--int8` to the Q-slab FSDP path (keeping attention in BF16) brings 768p 345-frame text-to-video from 85.5 to 79.8 s on torch_tpu (86.0 to 81.1 s on JAX, 89.4 to 85.6 s on torchax `--native-dit`), and lossy generation to 19.4 s on torch_tpu and 19.8 s on JAX. On MiniMax-H3-Image at 4K, pairing SparseCore offload with Q-slab drops JAX 4736x3552 from 2.76 to 2.12 s (2.08 s with `--int8`) and 4096x4096 editing from 3.71 to 2.94 s. Multi-run JAX video decode also stays tile-sharded (4.1 -> 1.8 s), and `run_h3_torchax.sh`'s `--vae-tile-overlap-px` flag is fixed; quality scores, the lossy sweep and full tables are in the [v6e guide](docs/tpu_v6e.md#33-w8a8-int8-q-slab-fsdp--multi-run-tile-sharded-vae-2026-12-24--w8a8-int8-q-slab-fsdp-与多轮-tile-分片-vae).
 
   **2026-12-24** — **v6e-8 上 MiniMax-H3 支持 W8A8 `--int8`，4K H3-Image 进一步提速。** 在 Q-slab FSDP 路径中加入 `--int8`（注意力保持 BF16），768p 345 帧文生视频在 torch_tpu 上从 85.5 降到 79.8 秒（JAX 86.0 -> 81.1 秒，torchax `--native-dit` 89.4 -> 85.6 秒），有损模式降到 19.4 秒（torch_tpu）和 19.8 秒（JAX）。MiniMax-H3-Image 4K 联合开启 SparseCore 卸载与 Q-slab 后，JAX 4736x3552 从 2.76 降到 2.12 秒（`--int8` 2.08 秒），4096x4096 编辑从 3.71 降到 2.94 秒。同时 JAX 多轮运行保留 tile 分片解码（4.1 -> 1.8 秒），并修复了 `run_h3_torchax.sh` 的 `--vae-tile-overlap-px` 参数；画质指标、有损档位与完整数据见 [v6e 指南](docs/tpu_v6e.md#33-w8a8-int8-q-slab-fsdp--multi-run-tile-sharded-vae-2026-12-24--w8a8-int8-q-slab-fsdp-与多轮-tile-分片-vae)。
@@ -235,9 +239,9 @@ Measured 2026-11-02 to 2026-11-04 on a TPU v6e-8 (8 chips); warm requests, with 
 
 测于 2026-11-02 至 2026-11-04,TPU v6e-8(8 个 chip);均为热请求时间,模型已加载并编译完成。torch_tpu 一列于 2026-11-21 重测(两次暖请求平均,按每次都是新提示词、新参考图计,不命中两个请求缓存)。
 
-Software: JAX / torchax backend `jax 0.12.1`, **`libtpu 0.0.55`**, `diffusers 0.43.0`, `torch 2.15` + `torchax` main (upgraded 2026-12-21 from `libtpu 0.0.53.2`); `torch_tpu` backend `torch_tpu 0.2.0`, `jax 0.12.1`, **`libtpu 0.0.55`**, `diffusers 0.43.0` (upgraded 2026-12-21 from `libtpu 0.0.53`; see `requirements/`).
+Software: JAX / torchax backend `jax 0.12.1`, **`libtpu 0.0.55`**, `diffusers 0.43.0`, `torch 2.15` + `torchax` main (upgraded 2026-12-21 from `libtpu 0.0.53.2`); `torch_tpu` backend `torch_tpu 0.2.0`, `jax 0.12.1`, **`libtpu 0.0.55`**, `diffusers 0.43.0` (upgraded 2026-12-21 from `libtpu 0.0.53`; `requirements/torchtpu.txt` stays pinned to `0.2.0`, while the 2026-12-24 MiniMax-H3-Image v6e-8 `torch_tpu` rows were measured on `torch-tpu 0.3.0` + `torch 2.15.0+cpu`).
 
-软件版本:JAX / torchax 后端 `jax 0.12.1`、**`libtpu 0.0.55`**、`diffusers 0.43.0`、`torch 2.15` + `torchax` 主干（2026-12-21 自 `libtpu 0.0.53.2` 升级）；`torch_tpu` 后端 `torch_tpu 0.2.0`、`jax 0.12.1`、**`libtpu 0.0.55`**、`diffusers 0.43.0`（2026-12-21 自 `libtpu 0.0.53` 升级；见 `requirements/`）。
+软件版本:JAX / torchax 后端 `jax 0.12.1`、**`libtpu 0.0.55`**、`diffusers 0.43.0`、`torch 2.15` + `torchax` 主干（2026-12-21 自 `libtpu 0.0.53.2` 升级）；`torch_tpu` 后端 `torch_tpu 0.2.0`、`jax 0.12.1`、**`libtpu 0.0.55`**、`diffusers 0.43.0`（2026-12-21 自 `libtpu 0.0.53` 升级；`requirements/torchtpu.txt` 仍锁定 `0.2.0`，2026-12-24 的 MiniMax-H3-Image v6e-8 `torch_tpu` 数据测于 `torch-tpu 0.3.0` + `torch 2.15.0+cpu`）。
 
 ### MiniMax-H3 — 768x1344, 345 frames (14.4 s), 20 steps
 
@@ -306,11 +310,20 @@ v6e-8,暖请求(文本编码器、transformer 与解码器常驻),端到端,含�
 
 | | JAX | torchax | torch_tpu |
 |---|---|---|---|
-| 2048x2048 (4,149 rows / 行) | **0.62 s** | 0.64 s | 0.65 s |
-| 4736x3552 (16,481 rows / 行) | **2.12 s** | 2.80 s | 2.63 s |
-| 4736x3552, `--int8` | **2.08 s** | — | 2.68 s |
-| edit 2048x2048, one reference / 编辑,一张参考图 | **1.15 s** | 1.17 s | 1.32 s |
-| edit 4096x4096, one reference / 编辑,一张参考图 | **2.94 s** | — | — |
+| 2048x2048, BF16 (TP8) | **0.62 s** | 0.64 s | 0.63 s |
+| 2048x2048, `--ulysses --int8 --text-int8` | **0.29 s** | — | 0.31 s |
+| 4736x3552, BF16 (TP8) | **2.06 s** | 2.80 s | 2.11 s |
+| 4736x3552, `--int8` (TP8) | 2.08 s | — | **2.06 s** |
+| 4736x3552, `--ulysses` BF16 (20/50 blocks) | **1.80 s** | — | — |
+| 4736x3552, `--ulysses --int8 --text-int8` | **1.22 s** | — | 1.23 s |
+| edit 2048x2048, BF16 (TP8) / 编辑 | **1.15 s** | 1.17 s | 1.32 s |
+| edit 2048x2048, `--ulysses --int8 --text-int8`¹ | **0.77 s** | — | — |
+| edit 4096x4096, BF16 (TP8)¹ / 编辑 | 2.94 s | — | **2.93 s** |
+| edit 4096x4096, `--ulysses --int8 --text-int8`¹ | **1.93 s** | — | 2.01 s |
+
+`--ulysses` and the tuned TP8 flags are opt-in (default launcher TP8 BF16: JAX 2.12 s and torch_tpu 2.63 s at 4736x3552, torch_tpu 0.65 s at 2048x2048). ¹ Measured with a 1344x768 reference image (same-reference JAX 2048x2048 TP8 BF16 is 1.46 s). Exact commands, denoise/VAE splits and PSNR/DINOv2 scores are in [docs/tpu_v6e.md](docs/tpu_v6e.md#41-replicated-weight-ulysses-8--torch_tpu-4k-parity-2026-12-24--权重复制-ulysses-8-与-torch_tpu-4k-追平).
+
+`--ulysses` 与调优后的 TP8 参数均为可选开启（默认脚本 TP8 BF16：4736x3552 上 JAX 2.12 秒、torch_tpu 2.63 秒，2048x2048 上 torch_tpu 0.65 秒）。¹ 使用 1344x768 参考图实测（同图下 JAX 2048x2048 TP8 BF16 为 1.46 秒）。完整命令、去噪/VAE 拆分与 PSNR/DINOv2 见 [docs/tpu_v6e.md](docs/tpu_v6e.md#41-replicated-weight-ulysses-8--torch_tpu-4k-parity-2026-12-24--权重复制-ulysses-8-与-torch_tpu-4k-追平)。
 
 On 4 chips (a v6e-4) add `--chips 4 --text-int8`: the text encoder is kept on chip in int8 (first 50 layers) beside the bf16 transformer. 2048x2048 in 0.88 s, 4736x3552 in 4.22 s, a one-reference 2048x2048 edit in 1.52 s (measured on a v6e-4). `--text-offload` keeps it in host memory instead and streams it each request (+0.5 s).
 
@@ -679,6 +692,10 @@ bash scripts/run_h3_image_jax.sh --size 4736x3552 --prompt "..."
 bash scripts/run_h3_image_jax.sh --size 4096x4096 --reference ref.png --prompt "Keep everything in <Picture 1> ..."
 bash scripts/run_h3_image_torchax.sh --size 2048x2048 --prompt "..."
 bash scripts/run_h3_image_torchtpu.sh --size 2048x2048 --prompt "..."     # torch_tpu environment
+
+# Opt-in Ulysses 8 on v6e-8 (tuned pad=128 / vmem=32768 flags in docs/tpu_v6e.md §4.1)
+bash scripts/run_h3_image_jax.sh --size 4736x3552 --block-kv 4096 --ulysses --int8 --text-int8 --prompt "..."
+DT_SEGMOD_QSLAB=2 DT_SLAB_CARRY=1 bash scripts/run_h3_image_torchtpu.sh --size 4736x3552 --aot-group 25 --ulysses --int8 --text-int8 --prompt "..."
 ```
 
 Many prompts with the models resident (JAX): one JSON object per line, `{"prompt": ..., "seed": ..., "reference": ["ref.png"]}` (`reference` for edits, which need the process started with `--reference`). Prompts are padded to 64-token buckets, so only a new bucket (or a new reference size) compiles.

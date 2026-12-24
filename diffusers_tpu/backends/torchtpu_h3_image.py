@@ -116,6 +116,16 @@ def parse_args():
   p.add_argument("--post-attn-pipe", action="store_true",
                  help="Enable 2-slab post-attention pipeline overlapping all-reduce "
                       "with MXU work (triggers when S >= 16384, e.g. 4K images).")
+  p.add_argument("--ulysses", action="store_true",
+                 help="Replicated-weight Ulysses sequence parallelism across the TP group "
+                      "(keeps token_refiner TP, precomputes & frees adaln_proj; supports "
+                      "k=1 and k>=2 Q-slab via DT_SEGMOD_QSLAB / DT_SEGMOD_QSLAB_SIZES).")
+  p.add_argument("--text-int8", action="store_true",
+                 help="Quantize Qwen3-VL language decoder linears to weight-only INT8 "
+                      "(W8A16; leaves vision tower and embed_tokens in BF16).")
+  p.add_argument("--text-offload", action="store_true",
+                 help="Park Qwen3-VL text encoder on CPU outside prompt encoding "
+                      "(optional HBM safety fallback for 32 GiB v6e-8).")
   args = p.parse_args()
   if args.size:
     w_str, h_str = args.size.lower().split("x")
@@ -137,6 +147,14 @@ def main():
   os.environ["DT_H3_INT8"] = "1" if args.int8 else "0"
   os.environ["DT_H3_FP8_MODE"] = args.fp8_mode if args.fp8 else "bf16"
   os.environ["DT_H3_PRETRANSPOSE"] = "1" if args.pretranspose else "0"
+  os.environ["DT_TT_ULYSSES"] = "1" if args.ulysses else "0"
+  if args.ulysses:
+    os.environ.setdefault("DT_TT_QKV_SINGLE_QUANT", "1")
+    os.environ.setdefault("DT_TT_IMG_PAD", "256")
+    os.environ.setdefault("DT_TT_PER_BLOCK_STATIC_M", "1")
+    os.environ.setdefault("DT_TT_ULY_DEFER_Q", "last")
+    os.environ.setdefault("DT_TT_ULY_FAST_MASK", "1")
+    os.environ.setdefault("DT_SPLASH_SPLIT_Q_TAIL", "1")
 
   import numpy as np
   import torch
@@ -210,8 +228,27 @@ def main():
       break
     except AttributeError:
       continue
+  import gc
+  if hasattr(text_encoder, "lm_head"):
+    text_encoder.lm_head = None
   tp_h3.shard_text_encoder(text_encoder, tp_rank, tp_size, all_reduce, verbose=say)
-  text_encoder.to(device)
+  if args.text_int8:
+    tp_h3.quantize_text_encoder_int8(
+        text_encoder,
+        device=device,
+        all_reduce=all_reduce if tp_size > 1 else None,
+        all_gather=all_gather if tp_size > 1 else None,
+        verbose=say,
+    )
+  if args.text_offload:
+    text_encoder.to("cpu")
+    torch.accelerator.synchronize()
+    gc.collect()
+  else:
+    text_encoder.to(device)
+    if args.text_int8:
+      torch.accelerator.synchronize()
+      gc.collect()
   say(f"  text encoder loaded & sharded on TPU ({time.perf_counter() - t0:.1f}s)", flush=True)
 
   # -- 2. Load & Shard 50-layer DiT (Resident in HBM) ------------------------
@@ -220,16 +257,111 @@ def main():
       img_snap, subfolder=dit_sub, torch_dtype=dtype, low_cpu_mem_usage=True
   ).eval()
   transformer.requires_grad_(False)
-  tp_h3.shard_transformer(
-      transformer, tp_rank, tp_size, all_reduce,
-      all_gather=all_gather,
-  )
+  _use_uly = bool(args.ulysses and tp_size > 1)
+  if args.ulysses and not _use_uly:
+    say("  [ulysses] tp_size=1; running single-chip without Ulysses", flush=True)
+  if _use_uly:
+    _h0 = transformer.transformer_blocks[0].attn.heads
+    if _h0 % tp_size != 0:
+      raise ValueError(f"--ulysses requires attn.heads ({_h0}) divisible by tp_size ({tp_size})")
+    _n_ref_tp = tp_h3.shard_token_refiner(transformer, tp_rank, tp_size, all_reduce)
+    for _blk in transformer.transformer_blocks:
+      if getattr(_blk, "adaln_proj", None) is not None:
+        tp_h3._adaln(_blk.adaln_proj, tp_rank, tp_size, all_gather)
+    gc.collect()
+    say(f"  [ulysses] replicated DiT blocks (sp={tp_size}), "
+        f"token_refiner TP ({_n_ref_tp} blocks), adaln_proj precompute+free", flush=True)
+  else:
+    tp_h3.shard_transformer(
+        transformer, tp_rank, tp_size, all_reduce,
+        all_gather=all_gather,
+    )
   segmented_mod_tt.install(transformer, verbose=say)
   ours_splash_tt.install(verbose=say)
   ours_splash_tt.prepare_dit_blocks(
       transformer, aot_group=args.aot_group, fixed_m=True, verbose=say
   )
-  if args.fp8 or args.int8 or args.pretranspose:
+  _early_step_tembs = None
+  _early_step_grp_mods = None
+  _uly_has_ref = bool(args.reference)
+  if _use_uly:
+    if args.int8:
+      tp_h3.get_h3_int8_uly_ops()
+    _tr_mod_e = sys.modules[type(transformer).__module__]
+    _mod_num_e = int(getattr(_tr_mod_e, "MINIMAX_H3_MODALITY_NUM", 3))
+    _n_t_e = 2 if _uly_has_ref else 1
+    _ts_e = np.asarray([1.0 - s for s in PDD_SAMPLE_SIGMAS[:-1]], dtype=np.float32)
+    _early_t_vecs = [
+        torch.tensor(
+            [_ts_e[i], np.float32(0.999)] if _uly_has_ref else [_ts_e[i]],
+            dtype=torch.float32, device=device,
+        )
+        for i in range(args.steps)
+    ]
+    transformer.time_proj.to(device)
+    transformer.time_embedder.to(device)
+    _te_dt_e = next(transformer.time_embedder.parameters()).dtype
+    with torch.no_grad():
+      _early_step_tembs = [
+          transformer.time_embedder(transformer.time_proj(_tv).to(_te_dt_e))
+          for _tv in _early_t_vecs
+      ]
+      _all_temb = torch.cat(_early_step_tembs, dim=0)
+    _early_per_blk = []
+    n_conv = 0
+    _n_blk_e = len(transformer.transformer_blocks)
+    for _bi, block in enumerate(transformer.transformer_blocks):
+      with torch.no_grad():
+        _ap = block.adaln_proj.to(device)
+        _early_per_blk.append(torch.stack(_ap(_all_temb), dim=0).contiguous())
+        del _ap
+        block.adaln_proj = None
+      block.to(device)
+      if args.fp8 or args.int8 or args.pretranspose:
+        n_conv += tp_h3.convert_block_linears(
+            block,
+            fp8=args.fp8,
+            int8=args.int8,
+            fp8_mode=args.fp8_mode,
+            pretranspose=args.pretranspose,
+            all_reduce=None,
+            all_gather=None,
+        )
+      block.attn._dt_ulysses = True
+      block.register_buffer(
+          "_dt_rank_idx",
+          torch.tensor([tp_rank], dtype=torch.long, device=device),
+          persistent=False,
+      )
+      torch.accelerator.synchronize()
+      if (_bi + 1) % 5 == 0 or _bi + 1 == _n_blk_e:
+        gc.collect()
+    _grp_e = max(1, int(args.aot_group))
+    _early_step_grp_mods = []
+    for _si in range(args.steps):
+      _r0 = _si * _n_t_e * _mod_num_e
+      _r1 = (_si + 1) * _n_t_e * _mod_num_e
+      if _grp_e == 1:
+        _early_step_grp_mods.append([
+            _early_per_blk[k][:, _r0:_r1, :].clone(memory_format=torch.contiguous_format)
+            for k in range(_n_blk_e)
+        ])
+      else:
+        _early_step_grp_mods.append([
+            torch.stack(
+                [_early_per_blk[k][:, _r0:_r1, :] for k in range(s, min(s + _grp_e, _n_blk_e))],
+                dim=0,
+            ).clone(memory_format=torch.contiguous_format)
+            for s in range(0, _n_blk_e, _grp_e)
+        ])
+    del _early_per_blk, _all_temb, _early_t_vecs
+    transformer.to(device)
+    torch.accelerator.synchronize()
+    gc.collect()
+    say(f"  [ulysses] converted {n_conv} block linears across {_n_blk_e} blocks, "
+        f"freed adaln_proj (fp8={args.fp8}{'/' + args.fp8_mode if args.fp8 else ''}, "
+        f"int8={args.int8}, pretranspose={args.pretranspose})", flush=True)
+  elif args.fp8 or args.int8 or args.pretranspose:
     n_conv = 0
     for block in transformer.transformer_blocks:
       block.to(device)
@@ -523,6 +655,18 @@ def main():
     ref_grids = [(im.height // 16 // 2 * 2, im.width // 16 // 2 * 2) for im in ref_imgs]
     return p_embeds, np.asarray(token_tags, dtype=np.int64), ref_imgs, ref_grids
 
+  if args.text_offload:
+    _encode_prompt_and_refs_inner = encode_prompt_and_refs
+
+    def encode_prompt_and_refs():
+      text_encoder.to(device)
+      try:
+        return _encode_prompt_and_refs_inner()
+      finally:
+        text_encoder.to("cpu")
+        torch.accelerator.synchronize()
+        gc.collect()
+
   # The tiled reference encode, compiled: all tiles (same size) as one batch
   # through one program instead of ~8,000 eager ops. GroupNorm and the
   # single-frame causal convs work per sample, so batching changes nothing.
@@ -687,6 +831,122 @@ def main():
       float(sigmas_np[i] - sigmas_np[i + 1]) for i in range(args.steps)
   ]
 
+  if max(1, int(args.aot_group)) == 1 and (
+      int(os.environ.get("DT_SEGMOD_QSLAB", "0")) >= 2
+      or bool(os.environ.get("DT_SEGMOD_QSLAB_SIZES", "").strip())
+  ):
+    os.environ["DT_SLAB_CARRY"] = "0"
+  _img_pad = int(os.environ.get("DT_TT_IMG_PAD", "0"))
+  if _use_uly:
+    _img_pad = 256 if _img_pad <= 0 else math.lcm(_img_pad, tp_size)
+    os.environ["DT_TT_IMG_PAD"] = str(_img_pad)
+  _img_adaln = _use_uly or (os.environ.get("DT_TT_IMG_ADALN_PRECOMPUTE", "0") == "1")
+  _img_fast = _use_uly or _img_adaln or (_img_pad > 0) or (os.environ.get("DT_TT_IMG_HOIST", "0") == "1")
+  if _img_fast:
+    import sys as _sys
+    _tr_mod = _sys.modules[type(transformer).__module__]
+    _mod_num = int(getattr(_tr_mod, "MINIMAX_H3_MODALITY_NUM", 3))
+    seq_pad = (-(-seq // _img_pad) * _img_pad) if _img_pad > 0 else seq
+    if seq_pad > seq:
+      _npad = seq_pad - seq
+      _pos_p = np.pad(pos_np, ((0, _npad), (0, 0)), mode="constant")
+      _tags_p = np.pad(tags_np.astype(np.int64), (0, _npad), mode="edge")
+      _step_p = np.pad(row_step_np, (0, _npad), mode="edge")
+      pos_pad = torch.from_numpy(_pos_p).to(device=device, dtype=torch.float32)
+      tags_pad = torch.from_numpy(_tags_p).to(device=device)
+      ts_pad = torch.from_numpy(_step_p).to(device=device)
+      kv_mask = torch.tensor([seq], dtype=torch.int32, device=device)
+      ours_splash_tt.TEXT_BUCKET_N = _img_pad
+    else:
+      pos_pad, tags_pad, ts_pad, kv_mask = position_ids, token_tags, timestep_indices, None
+    _pi_dt = next(transformer.proj_in.parameters()).dtype
+    _ce_dt = next(transformer.context_embedder.parameters()).dtype
+    _te_dt = next(transformer.time_embedder.parameters()).dtype
+    _grp_sz = max(1, int(args.aot_group))
+    _n_blk = len(transformer.transformer_blocks)
+    with torch.no_grad():
+      rotary_emb_pad = transformer.rope(pos_pad)
+      adaln_indices_pad = ts_pad * _mod_num + tags_pad
+      _n_txt = int(len(txt_idx_np))
+      _contig_ti = bool(
+          _n_txt + len(img_idx_np) == seq
+          and np.array_equal(txt_idx_np, np.arange(_n_txt))
+          and np.array_equal(img_idx_np, np.arange(_n_txt, seq))
+      )
+      _uly_gcuts = _uly_lcuts = _uly_ranges = _uly_ts_loc = None
+      rotary_emb_in = rotary_emb_pad
+      if _use_uly:
+        assert (n_ref > 0) == _uly_has_ref, f"n_ref={n_ref} vs --reference={_uly_has_ref}"
+        _uly_gcuts = segmented_mod_tt.compute_ulysses_cuts(seq_pad, tp_size)
+        if seq_pad - seq > _uly_gcuts[-1] - _uly_gcuts[-2]:
+          raise ValueError(
+              f"Ulysses pad ({seq_pad - seq}) exceeds last slab "
+              f"({_uly_gcuts[-1] - _uly_gcuts[-2]}) for gcuts={_uly_gcuts}"
+          )
+        segmented_mod_tt.set_ulysses_cuts(_uly_gcuts)
+        _uly_lcuts = tuple(c // tp_size for c in _uly_gcuts)
+        _uly_ranges = tuple(
+            (_uly_gcuts[_i] + tp_rank * (_uly_lcuts[_i + 1] - _uly_lcuts[_i]),
+             _uly_gcuts[_i] + (tp_rank + 1) * (_uly_lcuts[_i + 1] - _uly_lcuts[_i]))
+            for _i in range(len(_uly_gcuts) - 1)
+        )
+        _rc, _rs = rotary_emb_pad
+        rotary_emb_in = (
+            torch.cat([_rc[_g0:_g1] for _g0, _g1 in _uly_ranges], dim=0).contiguous(),
+            torch.cat([_rs[_g0:_g1] for _g0, _g1 in _uly_ranges], dim=0).contiguous(),
+        )
+        _uly_ts_loc = torch.cat(
+            [ts_pad[_g0:_g1] for _g0, _g1 in _uly_ranges], dim=0
+        ).contiguous()
+      if seq_pad > seq or _use_uly:
+        segmented_mod_tt.install.warmup(adaln_indices_pad, force=True)
+        _extra = [lambda _r=segmented_mod_tt._RUNS: ("seg_runs", _r)]
+        if _use_uly:
+          _extra.append(lambda _g=_uly_gcuts, _s=tp_size: ("uly", _s, _g))
+        dit_aot.KEY_EXTRA = list(aot_dit.AotBlocks.KEY_EXTRA) + _extra
+      if _use_uly:
+        _step_tembs = _early_step_tembs
+        _step_grp_mods = _early_step_grp_mods
+      else:
+        _step_tembs = []
+        _step_grp_mods = []
+        for _tv in t_vecs:
+          _tb = transformer.time_embedder(transformer.time_proj(_tv).to(_te_dt))
+          _step_tembs.append(_tb)
+          if _img_adaln:
+            _bm = [torch.stack(blk.adaln_proj(_tb), dim=0) for blk in transformer.transformer_blocks]
+            if _grp_sz == 1:
+              _step_grp_mods.append([_m.contiguous() for _m in _bm])
+            else:
+              _step_grp_mods.append([
+                  torch.stack(_bm[s:s + _grp_sz], dim=0).contiguous()
+                  for s in range(0, _n_blk, _grp_sz)
+              ])
+          else:
+            _step_grp_mods.append(None)
+    _shell_head = _shell_tail = None
+    if (not _use_uly and _contig_ti
+        and os.environ.get("DT_TT_IMG_COMPILE_SHELL", "0") == "1"):
+      _npad_s = seq_pad - seq
+
+      def _tp_head(rows_, txt_e_):
+        ie = transformer.proj_in(rows_.to(_pi_dt)).to(txt_e_.dtype)
+        if _npad_s > 0:
+          pz = txt_e_.new_zeros((txt_e_.shape[0], _npad_s, txt_e_.shape[-1]))
+          return torch.cat([txt_e_, ie, pz], dim=1)
+        return torch.cat([txt_e_, ie], dim=1)
+
+      def _tp_tail(x_, tb_, ts_, po_w_, po_b_):
+        xn = transformer.norm_out(x_[:, :seq] if _npad_s > 0 else x_, tb_, ts_)
+        return torch.nn.functional.linear(xn.to(po_w_.dtype), po_w_, po_b_)[:, _n_txt:seq].contiguous()
+
+      _shell_head = torch.compile(_tp_head, backend="tpu", dynamic=False)
+      _shell_tail = torch.compile(_tp_tail, backend="tpu", dynamic=False)
+    say(f"  [img-fast] seq {seq} -> {seq_pad}, adaln_precompute={_img_adaln}, "
+        f"qslab={os.environ.get('DT_SEGMOD_QSLAB', '0')}, aot_group={_grp_sz}"
+        + (f", ulysses={tp_size}, gcuts={_uly_gcuts}" if _use_uly else "")
+        + (", compile_shell=1" if _shell_head is not None else ""), flush=True)
+
   u8_host = None
   for run_idx in range(args.runs):
     prof_ctx = None
@@ -715,20 +975,92 @@ def main():
 
     t_den0 = time.perf_counter()
     with torch.no_grad():
-      for i in range(args.steps):
-        dv = transformer(
-            hidden_states=rows,
-            encoder_hidden_states=prompt_embeds,
-            timestep=t_vecs[i],
-            timestep_indices=timestep_indices,
-            token_tags=token_tags,
-            position_ids=position_ids,
-            image_indices=image_indices,
-            text_indices=text_indices,
-            pdd_step_index=i,
-            return_dict=False,
-        )[0]
-        rows[:, n_ref:] = rows[:, n_ref:].float() + dt_scalars[i] * dv[:, n_ref:].float()
+      if _img_fast:
+        _txt_e = transformer.token_refiner(
+            transformer.context_embedder(prompt_embeds.to(_ce_dt))
+        )
+        _pad_z = (
+            _txt_e.new_zeros((_txt_e.shape[0], seq_pad - seq, _txt_e.shape[-1]))
+            if (not _use_uly and _shell_head is None and _contig_ti and seq_pad > seq) else None
+        )
+        for i in range(args.steps):
+          if _use_uly and _contig_ti:
+            _parts = []
+            for _g0, _g1 in _uly_ranges:
+              if _g0 < _n_txt:
+                _parts.append(_txt_e[:, _g0:min(_g1, _n_txt)])
+              _i0, _i1 = max(_g0, _n_txt), min(_g1, seq)
+              if _i1 > _i0:
+                _parts.append(
+                    transformer.proj_in(rows[:, _i0 - _n_txt:_i1 - _n_txt].to(_pi_dt))
+                    .to(_txt_e.dtype)
+                )
+              if _g1 > seq:
+                _parts.append(_txt_e.new_zeros((_txt_e.shape[0], _g1 - max(_g0, seq), _txt_e.shape[-1])))
+            _x = _parts[0].contiguous() if len(_parts) == 1 else torch.cat(_parts, dim=1)
+          elif _shell_head is not None:
+            _x = _shell_head(rows, _txt_e)
+          else:
+            _img_e = transformer.proj_in(rows.to(_pi_dt)).to(_txt_e.dtype)
+            if _contig_ti:
+              _x = torch.cat([_txt_e, _img_e] if _pad_z is None else [_txt_e, _img_e, _pad_z], dim=1)
+            else:
+              _x = _txt_e.new_zeros((_txt_e.shape[0], seq_pad, _txt_e.shape[-1]))
+              _x = _x.index_copy(1, text_indices, _txt_e)
+              _x = _x.index_copy(1, image_indices, _img_e)
+            if _use_uly:
+              _x = torch.cat([_x[:, _g0:_g1] for _g0, _g1 in _uly_ranges], dim=1).contiguous()
+          _tb = _step_tembs[i]
+          _gm = _step_grp_mods[i]
+          for _bi, _blk in enumerate(transformer.transformer_blocks):
+            _t_in = _gm[_bi // _grp_sz] if (_gm is not None and _bi % _grp_sz == 0) else _tb
+            if kv_mask is not None:
+              _x = _blk(_x, _t_in, adaln_indices_pad, rotary_emb_in, attention_mask=kv_mask)
+            else:
+              _x = _blk(_x, _t_in, adaln_indices_pad, rotary_emb_in)
+          if isinstance(_x, list):
+            _x = torch.cat(_x, dim=1)
+          _po = transformer.pdd_proj_out[i]
+          _po_dt = next(_po.parameters()).dtype
+          if _use_uly:
+            _xn = transformer.norm_out(_x, _tb, _uly_ts_loc)
+            _v_loc = _po(_xn.to(_po_dt))
+            _v_all = all_gather(_v_loc, dim=0)
+            if len(_uly_lcuts) == 2:
+              _v_full = _v_all.reshape(1, seq_pad, -1)
+            else:
+              _v_full = torch.cat([
+                  _v_all[:, _uly_lcuts[_si]:_uly_lcuts[_si + 1], :].reshape(
+                      1, _uly_gcuts[_si + 1] - _uly_gcuts[_si], -1
+                  )
+                  for _si in range(len(_uly_lcuts) - 1)
+              ], dim=1)
+            dv = _v_full[:, _n_txt:seq] if _contig_ti else _v_full.index_select(1, image_indices)
+          elif _shell_tail is not None:
+            dv = _shell_tail(
+                _x, _tb, timestep_indices, _po.weight.detach(),
+                _po.bias.detach() if _po.bias is not None else None,
+            )
+          else:
+            _xn = transformer.norm_out(_x[:, :seq] if seq_pad > seq else _x, _tb, timestep_indices)
+            _xi = _xn[:, _n_txt:seq] if _contig_ti else _xn.index_select(1, image_indices)
+            dv = _po(_xi.to(_po_dt))
+          rows[:, n_ref:] = rows[:, n_ref:].float() + dt_scalars[i] * dv[:, n_ref:].float()
+      else:
+        for i in range(args.steps):
+          dv = transformer(
+              hidden_states=rows,
+              encoder_hidden_states=prompt_embeds,
+              timestep=t_vecs[i],
+              timestep_indices=timestep_indices,
+              token_tags=token_tags,
+              position_ids=position_ids,
+              image_indices=image_indices,
+              text_indices=text_indices,
+              pdd_step_index=i,
+              return_dict=False,
+          )[0]
+          rows[:, n_ref:] = rows[:, n_ref:].float() + dt_scalars[i] * dv[:, n_ref:].float()
       gen_rows = rows[:, n_ref:] if n_ref else rows
       z_4d = (
           gen_rows.reshape(1, latent_h // 2, latent_w // 2, 24, 2, 2)

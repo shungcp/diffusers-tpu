@@ -451,11 +451,17 @@ def _build_modules():
     whole vregs. The arithmetic is identical (~4% faster on the torchax
     backend).
     """
-    rotary, head_dim = cos.shape[-1], x.shape[-1]
-    cos = jnp.pad(cos.astype(x.dtype), ((0, 0), (0, head_dim - rotary)),
-                  constant_values=1.0)[None, :, None, :]
-    sin = jnp.pad(sin.astype(x.dtype), ((0, 0), (0, head_dim - rotary)),
-                  constant_values=0.0)[None, :, None, :]
+    head_dim = x.shape[-1]
+    if cos.shape[-1] == head_dim:
+      cos = cos.astype(x.dtype)[None, :, None, :]
+      sin = sin.astype(x.dtype)[None, :, None, :]
+      rotary = 96
+    else:
+      rotary = cos.shape[-1]
+      cos = jnp.pad(cos.astype(x.dtype), ((0, 0), (0, head_dim - rotary)),
+                    constant_values=1.0)[None, :, None, :]
+      sin = jnp.pad(sin.astype(x.dtype), ((0, 0), (0, head_dim - rotary)),
+                    constant_values=0.0)[None, :, None, :]
     rotate = jnp.asarray(rotate_half_matrix(rotary, head_dim), x.dtype)
     return x * cos + (x @ rotate) * sin
 
@@ -602,7 +608,7 @@ def _build_modules():
                    for t in jax.lax.map(one, (xs, cs, ss)))
       else:
         qkv_mode = os.environ.get("DT_JAX_QKV_MODE", "").strip().lower()
-        if qkv_mode == "fsdp":
+        if qkv_mode == "fsdp" and rope is not None and x.shape[1] >= 1024:
           # FSDP Q/K/V: keep linear + QK-norm + RoPE sequence-sharded so XLA
           # prefetches W_q/W_k/W_v over ICI during attention, then all-to-all
           # to head-sharded layout after RoPE.
@@ -951,11 +957,24 @@ def _build_modules():
                 and _is_plain_linear(getattr(self.ff, "out", None)))
                or use_fsdp_ffn_q)
       )
-      use_fsdp_qkv = (not whole_stream and qkv_mode == "fsdp"
-                      and self.attn.w_qkv is None
-                      and _is_plain_linear(self.attn.to_q)
-                      and _is_plain_linear(self.attn.to_k)
-                      and _is_plain_linear(self.attn.to_v))
+      use_fsdp_qkv_q = (
+          not whole_stream and qkv_mode == "fsdp"
+          and self.attn.w_qkv is None
+          and _is_q_linear(self.attn.to_q)
+          and _is_q_linear(self.attn.to_k)
+          and _is_q_linear(self.attn.to_v)
+          and (self.attn.to_q.weight[...].dtype
+               == self.attn.to_k.weight[...].dtype
+               == self.attn.to_v.weight[...].dtype)
+      )
+      use_fsdp_qkv = (
+          not whole_stream and qkv_mode == "fsdp"
+          and self.attn.w_qkv is None
+          and ((_is_plain_linear(self.attn.to_q)
+                and _is_plain_linear(self.attn.to_k)
+                and _is_plain_linear(self.attn.to_v))
+               or use_fsdp_qkv_q)
+      )
       use_fused_qkv = (not use_fsdp_qkv) and (self.attn.w_qkv is not None)
       use_q_qkv = (
           not use_fsdp_qkv and not use_fused_qkv
@@ -978,6 +997,22 @@ def _build_modules():
         w_k = _wsc(self.attn.to_k.weight[...], None, None)
         w_v = _wsc(self.attn.to_v.weight[...], None, None)
         w_q = _wsc(self.attn.to_q.weight[...], None, None)
+        if use_fsdp_qkv_q:
+          ws_k = _wsc(self.attn.to_k.weight_scale[...], None)
+          ws_v = _wsc(self.attn.to_v.weight_scale[...], None)
+          ws_q = _wsc(self.attn.to_q.weight_scale[...], None)
+      _uly_v_bar = (os.environ.get("DT_JAX_ULY_V_BAR", "1") == "1")
+      _uly_o_quant = (os.environ.get("DT_JAX_ULY_O_QUANT", "0") == "1")
+      _uly_defer_raw = os.environ.get("DT_JAX_ULY_DEFER_Q", "").strip().lower()
+      _ns = len(slab_specs)
+      _uly_defer_set = set()
+      if use_fsdp_qkv and _ns >= 2 and _uly_defer_raw and _uly_defer_raw != "none":
+        if _uly_defer_raw == "last":
+          _uly_defer_set = {_ns - 1}
+        elif _uly_defer_raw == "rest":
+          _uly_defer_set = set(range(1, _ns))
+        else:
+          _uly_defer_set = {int(t) % _ns for t in _uly_defer_raw.split(",") if t.strip()}
 
       # Phase A: per-slab norm1 + modulation + QKV + QK-norm + RoPE directly
       # in `(B, H, S_i, D)` layout (eliminates `H=7->8` sublane padding waste
@@ -997,20 +1032,63 @@ def _build_modules():
         sh = h1_i.shape[:-1] + (self.attn.heads, self.attn.head_dim)
         if use_fsdp_qkv:
           h1_s = _wsc(h1_i, None, "tp", None)
-          kx = _wsc(_dot_nt(h1_s, w_k), None, "tp", None)
-          k_n = self.attn.norm_k(kx.reshape(sh))
-          k_t = (apply_rope_bhsd(jnp.swapaxes(k_n, 1, 2), *rope_i, permuted=True)
-                 if (rope_i is not None and perm_rope)
-                 else jnp.swapaxes(turn(k_n, *rope_i) if rope_i is not None else k_n, 1, 2))
-          k_i = _wsc(k_t, None, "tp", None, None)
-          vx = _wsc(_dot_nt(h1_s, w_v), None, "tp", None)
-          v_i = _wsc(jnp.swapaxes(vx.reshape(sh), 1, 2), None, "tp", None, None)
-          qx = _wsc(_dot_nt(h1_s, w_q), None, "tp", None)
-          q_n = self.attn.norm_q(qx.reshape(sh))
-          q_t = (apply_rope_bhsd(jnp.swapaxes(q_n, 1, 2), *rope_i, permuted=True)
-                 if (rope_i is not None and perm_rope)
-                 else jnp.swapaxes(turn(q_n, *rope_i) if rope_i is not None else q_n, 1, 2))
-          q_i = _wsc(q_t, None, "tp", None, None)
+          if use_fsdp_qkv_q:
+            # Quantize h1 once locally on each rank's S_i/tp shard; Q/K skip
+            # the positive per-token act scale (RMSNorm is scale-invariant).
+            _qkv_i8 = (w_q.dtype == jnp.int8)
+            q_max = jnp.float32(127.0) if _qkv_i8 else jnp.float32(448.0)
+            h1_f32 = h1_s.astype(jnp.float32)
+            row_max = jnp.maximum(
+                jnp.max(jnp.abs(h1_f32), axis=-1, keepdims=True), jnp.float32(1e-12))
+            h1_sc_s = row_max / q_max
+            inv_sc = q_max / row_max
+            if _qkv_i8:
+              q_h1_s = jnp.clip(jnp.round(h1_f32 * inv_sc), -q_max, q_max).astype(jnp.int8)
+            else:
+              q_h1_s = jnp.clip(h1_f32 * inv_sc, -q_max, q_max).astype(jnp.float8_e4m3fn)
+            q_h1_s = _wsc(q_h1_s, None, "tp", None)
+            def _uq(wq_, ws_, *, apply_act_scale=True):
+              _pref = jnp.int32 if _qkv_i8 else jnp.float32
+              acc = jax.lax.dot_general(
+                  q_h1_s, wq_, (((q_h1_s.ndim - 1,), (1,)), ((), ())),
+                  preferred_element_type=_pref).astype(jnp.float32)
+              y = acc * (h1_sc_s * ws_) if apply_act_scale else (acc * ws_)
+              # Per-tensor barrier keeps each dot single-output bf16 without
+              # serializing K/V/Q all-to-all launches behind all three GEMMs.
+              return jax.lax.optimization_barrier(
+                  _wsc(y.astype(h1_i.dtype), None, "tp", None))
+            kx = _uq(w_k, ws_k, apply_act_scale=False)
+            vx = _uq(w_v, ws_v, apply_act_scale=True)
+            qx = _uq(w_q, ws_q, apply_act_scale=False)
+          else:
+            kx = _wsc(_dot_nt(h1_s, w_k), None, "tp", None)
+            vx = _wsc(_dot_nt(h1_s, w_v), None, "tp", None)
+            qx = _wsc(_dot_nt(h1_s, w_q), None, "tp", None)
+          _ri_loc = (
+              None if rope_i is None
+              else (_wsc(rope_i[0], "tp", None), _wsc(rope_i[1], "tp", None))
+          )
+          def _uly_qk(tx, norm_fn, *, defer_a2a=False):
+            # Transpose to (B, H, S_i/tp, D) locally, run norm + RoPE in BHSD,
+            # and barrier post-RoPE so GSPMD emits one A2A instead of pushing
+            # duplicate A2As into both branches of `x * cos + (x @ R) * sin`.
+            t_sw = _wsc(jnp.swapaxes(tx.reshape(sh), 1, 2), None, None, "tp", None)
+            if use_fsdp_qkv_q:
+              t_sw = jax.lax.optimization_barrier(t_sw)
+            t_n = norm_fn(t_sw)
+            t_t = (apply_rope_bhsd(t_n, *_ri_loc, permuted=perm_rope)
+                   if _ri_loc is not None else t_n)
+            t_loc = jax.lax.optimization_barrier(
+                _wsc(t_t.astype(h1_i.dtype), None, None, "tp", None))
+            if defer_a2a:
+              return ("loc", t_loc)
+            return _wsc(t_loc, None, "tp", None, None)
+          k_i = _uly_qk(kx, self.attn.norm_k)
+          v_sw = jnp.swapaxes(vx.reshape(sh), 1, 2)
+          if _uly_v_bar:
+            v_sw = jax.lax.optimization_barrier(_wsc(v_sw, None, None, "tp", None))
+          v_i = _wsc(v_sw, None, "tp", None, None)
+          q_i = _uly_qk(qx, self.attn.norm_q, defer_a2a=(_si in _uly_defer_set))
         elif use_fused_qkv:
           h1_rep = h1_i if (whole_stream or prefetched_h1 is not None) else _wsc(h1_i, None, None, None)
           y_qkv = _wsc(_dot_nt(h1_rep, self.attn.w_qkv[...]), None, None, "tp")
@@ -1113,7 +1191,19 @@ def _build_modules():
       trim_len = static_seq_len if dyn_kv else (
           true_len if isinstance(true_len, int) else None
       )
-      if trim_len is not None:
+      _use_static_kv = (
+          not dyn_kv
+          and trim_len is not None
+          and getattr(sdpa, "accepts_static_kv_len", False)
+          and os.environ.get("DT_JAX_ULY_STATIC_KV", "0") == "1"
+      )
+      _skv_len = None
+      if _use_static_kv:
+        K = jnp.concatenate(ks, axis=2)
+        V = jnp.concatenate(vs, axis=2)
+        if trim_len < K.shape[2]:
+          _skv_len = int(trim_len)
+      elif trim_len is not None:
         ks_t, vs_t = [], []
         for k_i, v_i, (s_i, e_i, _, _, _) in zip(ks, vs, slab_specs):
           if s_i >= trim_len:
@@ -1130,6 +1220,16 @@ def _build_modules():
       else:
         K = jnp.concatenate(ks, axis=2)
         V = jnp.concatenate(vs, axis=2)
+
+      if use_fsdp_qkv and _uly_defer_set:
+        # Hold deferred Q A2A(s) until K/V finish so they overlap the first
+        # slab's SplashAttention instead of blocking K/V on SparseCore.
+        _d_idxs = [_di for _di, _qv in enumerate(qs) if isinstance(_qv, tuple)]
+        if _d_idxs:
+          _packed = jax.lax.optimization_barrier((K, V, *(qs[_di][1] for _di in _d_idxs)))
+          K, V = _packed[0], _packed[1]
+          for _dj, _di in enumerate(_d_idxs):
+            qs[_di] = _wsc(_packed[2 + _dj], None, "tp", None, None)
 
       # Under a mathematically proven static Cauchy-Schwarz bound (`static_m`),
       # K-centering and runtime norm reductions are redundant and skipped.
@@ -1149,10 +1249,16 @@ def _build_modules():
               (K.astype(jnp.float32) ** 2).sum(axis=-1)
           ).max(axis=(0, 2))
       elif _hoist_kv and _static_m is None:
-        K = K - jnp.mean(K, axis=2, keepdims=True)
-        k_norm_max = jnp.sqrt(
-            (K.astype(jnp.float32) ** 2).sum(axis=-1)
-        ).max(axis=(0, 2))
+        if _skv_len is not None:
+          K = K - jnp.mean(K[:, :, :_skv_len, :], axis=2, keepdims=True)
+          k_norm_max = jnp.sqrt(
+              (K[:, :, :_skv_len, :].astype(jnp.float32) ** 2).sum(axis=-1)
+          ).max(axis=(0, 2))
+        else:
+          K = K - jnp.mean(K, axis=2, keepdims=True)
+          k_norm_max = jnp.sqrt(
+              (K.astype(jnp.float32) ** 2).sum(axis=-1)
+          ).max(axis=(0, 2))
 
       # Phase B: per-slab attention -> to_out -> residual + norm2 + FFN -> residual.
       _slab_sdpa_fn = getattr(sdpa, "for_slab", None)
@@ -1169,6 +1275,46 @@ def _build_modules():
         next_h1_reps = []
       else:
         next_h1_reps = None
+      _pair_splash = (
+          use_fsdp_qkv
+          and _ns >= 2
+          and _pipe_lag == 0
+          and getattr(sdpa, "accepts_keep_heads_out", False)
+          and os.environ.get("DT_JAX_ULY_PAIR_SPLASH", "0") == "1"
+      )
+      _pre_os = None
+      if _pair_splash:
+        _order = [i for i in range(_ns) if i not in _uly_defer_set] + [
+            i for i in range(_ns) if i in _uly_defer_set
+        ]
+        _pre_os = [None] * _ns
+        _prev_i = None
+        for _oi in _order:
+          _si0, _ei0, _, _, _ = slab_specs[_oi]
+          _qi0 = qs[_oi]
+          if dyn_kv and _static_m is None:
+            _qi0 = jnp.where((jnp.arange(_si0, _ei0) < true_len)[None, None, :, None], _qi0, 0)
+          _at0 = _slab_sdpa_fn(_si0, _ei0) if _slab_sdpa_fn is not None else sdpa
+          _kw0 = {"kv_len": true_len} if dyn_kv else (
+              {"static_kv_len": _skv_len} if _skv_len is not None else {}
+          )
+          _kw0["keep_heads_out"] = True
+          if _static_m is not None:
+            _oraw = _at0(_qi0, K, V, pre_centered_k=True, static_m=_static_m,
+                         pre_scaled=self.attn.q_pre_scaled, **_kw0)
+          elif _hoist_kv:
+            _oraw = _at0(_qi0, K, V, pre_centered_k=True, k_norm_max=k_norm_max,
+                         q_norm_max=_static_q_ub,
+                         pre_scaled=self.attn.q_pre_scaled, **_kw0)
+          elif self.attn.q_pre_scaled:
+            _oraw = _at0(_qi0, K, V, pre_scaled=True, **_kw0)
+          else:
+            _oraw = _at0(_qi0, K, V, **_kw0)
+          if _prev_i is not None:
+            _pp, _oraw = jax.lax.optimization_barrier((_pre_os[_prev_i], _oraw))
+            _pre_os[_prev_i] = _pp
+          _pre_os[_oi] = _wsc(_oraw, None, None, "tp", None)
+          _prev_i = _oi
       out_slabs = []
       for _idx, (x_i, q_i, (s_i, e_i, seg_i, _, idx_i)) in enumerate(zip(xs_normed, qs, slab_specs)):
         if _pipe_lag > 0 and _idx >= _pipe_lag:
@@ -1187,8 +1333,12 @@ def _build_modules():
         if dyn_kv and _static_m is None:
           q_i = jnp.where((jnp.arange(s_i, e_i) < true_len)[None, None, :, None], q_i, 0)
         _attn = _slab_sdpa_fn(s_i, e_i) if _slab_sdpa_fn is not None else sdpa
-        _kv_kw = {"kv_len": true_len} if dyn_kv else {}
-        if _static_m is not None:
+        _kv_kw = {"kv_len": true_len} if dyn_kv else (
+            {"static_kv_len": _skv_len} if _skv_len is not None else {}
+        )
+        if _pre_os is not None:
+          o_i = _pre_os[_idx]
+        elif _static_m is not None:
           o_i = _attn(q_i, K, V, pre_centered_k=True, static_m=_static_m,
                       pre_scaled=self.attn.q_pre_scaled, **_kv_kw)
         elif _hoist_kv:
@@ -1199,15 +1349,43 @@ def _build_modules():
           o_i = _attn(q_i, K, V, pre_scaled=True, **_kv_kw)
         else:
           o_i = _attn(q_i, K, V, **_kv_kw)
-        o_i = jnp.swapaxes(o_i, 1, 2).reshape(x_i.shape[:-1] + (-1,))
-        if use_fsdp_out_q:
-          att_i = _wsc(_dot_nt_q(_wsc(o_i.astype(x_i.dtype), None, "tp", None), w_out, ws_out),
-                       None, "tp", None)
-        elif use_fsdp_out:
-          att_i = _wsc(_dot_nt(_wsc(o_i.astype(x_i.dtype), None, "tp", None), w_out),
+        if use_fsdp_out_q and _uly_o_quant and o_i.shape[0] == 1:
+          o_3d = _wsc(o_i[0].astype(x_i.dtype), None, "tp", None)
+          _o_i8 = (w_out.dtype == jnp.int8)
+          _o_qmax = jnp.float32(127.0) if _o_i8 else jnp.float32(448.0)
+          _o_rmax = jnp.maximum(
+              jnp.max(jnp.abs(o_3d), axis=(0, 2)).astype(jnp.float32),
+              jnp.float32(1e-12),
+          )
+          _o_sc = (_o_rmax / _o_qmax)[:, None]
+          _o_inv = (_o_qmax / _o_rmax)[None, :, None]
+          if _o_i8:
+            _qo = jnp.clip(
+                jnp.round(o_3d.astype(jnp.float32) * _o_inv), -_o_qmax, _o_qmax
+            ).astype(jnp.int8)
+            _o_pref = jnp.int32
+          else:
+            _qo = jnp.clip(
+                o_3d.astype(jnp.float32) * _o_inv, -_o_qmax, _o_qmax
+            ).astype(jnp.float8_e4m3fn)
+            _o_pref = jnp.float32
+          _qo2 = jnp.swapaxes(_qo, 0, 1).reshape(o_3d.shape[1], -1)
+          _o_acc = jax.lax.dot_general(
+              _qo2, w_out, (((1,), (1,)), ((), ())),
+              preferred_element_type=_o_pref,
+          ).astype(jnp.float32)
+          att_i = _wsc((_o_acc * _o_sc * ws_out).astype(x_i.dtype)[None, :, :],
                        None, "tp", None)
         else:
-          att_i = _wsc(self.attn.to_out(o_i.astype(x_i.dtype)), *stream_spec)
+          o_i = jnp.swapaxes(o_i, 1, 2).reshape(x_i.shape[:-1] + (-1,))
+          if use_fsdp_out_q:
+            att_i = _wsc(_dot_nt_q(_wsc(o_i.astype(x_i.dtype), None, "tp", None), w_out, ws_out),
+                         None, "tp", None)
+          elif use_fsdp_out:
+            att_i = _wsc(_dot_nt(_wsc(o_i.astype(x_i.dtype), None, "tp", None), w_out),
+                         None, "tp", None)
+          else:
+            att_i = _wsc(self.attn.to_out(o_i.astype(x_i.dtype)), *stream_spec)
         x_i = _wsc(
             x_i + apply_slab(att_i, seg_i, idx_i,
                              lambda t, ix, ii: t * rows_slab(gate_msa, ix, ii)),
@@ -1257,6 +1435,13 @@ def _build_modules():
       self.ff = FeedForward(hidden_size, ffn_dim, dtype=dtype, rngs=rngs)
 
     def __call__(self, x, sdpa=None, text_len=None):
+      if _tp_size() > 1 and os.environ.get("DT_JAX_QKV_MODE", "").strip().lower() == "fsdp":
+        x = _wsc(x, None, None, None)
+        a = _wsc(self.attn(_wsc(self.norm1(x), None, None, None), None, sdpa, text_len),
+                 None, None, None)
+        x = _wsc(x + a, None, None, None)
+        f = _wsc(self.ff(_wsc(self.norm2(x), None, None, None)), None, None, None)
+        return _wsc(x + f, None, None, None)
       x = x + self.attn(self.norm1(x), None, sdpa, text_len)
       return x + self.ff(self.norm2(x))
 
@@ -1427,7 +1612,7 @@ def _build_modules():
                  text_indices, sdpa=None, segments=None, seq_len=None,
                  text_len=None, adaln_mods=None, pdd_step=None, scan_blocks=None,
                  video_contiguous=False, precomputed_rope=None,
-                 precomputed_text=None):
+                 precomputed_text=None, text_then_video=False):
       """`seq_len` / `text_len` (optional, traced scalars): true lengths of
       the packed sequence / text. When given, inputs use bucketed shapes and
       attention masks by the true length (`jax_server`)."""
@@ -1470,17 +1655,24 @@ def _build_modules():
         text_embeds = self.token_refiner(text_embeds, sdpa, text_len)
 
       dtype = text_embeds.dtype
-      x = jnp.zeros((text_embeds.shape[0], padded, text_embeds.shape[-1]),
-                    dtype)
-      x = x.at[:, text_indices].set(text_embeds)
-      if video_contiguous:
-        # The image rows are one block starting at `video_indices[0]`: a
-        # dynamic-update-slice instead of a scatter (a much smaller program
-        # for the TPU backend to generate).
-        x = jax.lax.dynamic_update_slice(
-            x, video_embeds.astype(dtype), (0, video_indices[0], 0))
+      if text_then_video and audio is None:
+        _parts = [text_embeds, video_embeds.astype(dtype)]
+        _rem_p = padded - (text_embeds.shape[1] + video_embeds.shape[1])
+        if _rem_p > 0:
+          _parts.append(jnp.zeros((text_embeds.shape[0], _rem_p, text_embeds.shape[-1]), dtype))
+        x = jnp.concatenate(_parts, axis=1)
       else:
-        x = x.at[:, video_indices].set(video_embeds.astype(dtype))
+        x = jnp.zeros((text_embeds.shape[0], padded, text_embeds.shape[-1]),
+                      dtype)
+        x = x.at[:, text_indices].set(text_embeds)
+        if video_contiguous:
+          # The image rows are one block starting at `video_indices[0]`: a
+          # dynamic-update-slice instead of a scatter (a much smaller program
+          # for the TPU backend to generate).
+          x = jax.lax.dynamic_update_slice(
+              x, video_embeds.astype(dtype), (0, video_indices[0], 0))
+        else:
+          x = x.at[:, video_indices].set(video_embeds.astype(dtype))
       if self.audio_proj_in is not None and audio is not None:
         audio_embeds = self.audio_proj_in(audio.astype(jnp.float32))
         x = x.at[:, audio_indices].set(audio_embeds.astype(dtype))
@@ -1521,21 +1713,22 @@ def _build_modules():
                   and os.environ.get("DT_JAX_QSLAB_INT8", "1") == "1")
           )
       )
+      _qkv_mode = os.environ.get("DT_JAX_QKV_MODE", "tp").strip().lower()
+      _whole_stream = (_STREAM == "whole") or (_qkv_mode == "whole")
+      _allow_k1 = (_qkv_mode == "fsdp" and not _whole_stream and _qslab_k == 1)
       _qslab_ok = (
-          (_qslab_k > 1 or bool(_qslab_custom))
+          (_qslab_k > 1 or _allow_k1 or bool(_qslab_custom))
           and _tp_size() > 1
           and scan_blocks is None
           and sdpa is not None
           and (seq_len is None or getattr(sdpa, "accepts_kv_len", False))
-          and padded >= 2 * _qslab_align
+          and padded >= (1 if _allow_k1 else 2) * _qslab_align
           and (padded % _qslab_align == 0 or bool(_qslab_custom))
           and os.environ.get("DT_PALLAS_FFN") != "1"
           and (not _quant_weights or _q_qslab_ok or os.environ.get("DT_JAX_QSLAB_FORCE") == "1")
       )
       if _qslab_ok:
-        _slab_carry = os.environ.get("DT_JAX_SLAB_CARRY", "1") == "1"
-        _qkv_mode = os.environ.get("DT_JAX_QKV_MODE", "tp").strip().lower()
-        _whole_stream = (_STREAM == "whole") or (_qkv_mode == "whole")
+        _slab_carry = (os.environ.get("DT_JAX_SLAB_CARRY", "1") == "1")
         _ffn_tp = os.environ.get("DT_JAX_FFN_TP", "0") == "1"
         _qslab_sched = os.environ.get("DT_JAX_QSLAB_SCHEDULE", "flat")
         _bounds = _make_qslabs(padded, _qslab_k, _qslab_align, _qslab_custom,
@@ -1551,7 +1744,23 @@ def _build_modules():
           # Build initial packed `x` replicated so slicing into 6 sequence-sharded
           # slabs is a pure local slice with zero TC collective-permute ops.
           x = _wsc(x, None, None, None)
-        _x_slabs = [_wsc(x[:, s_i:e_i, :], *_stream_spec) for s_i, e_i in _bounds]
+          if os.environ.get("DT_JAX_REPL_X0_BAR", "0") in ("1", "2"):
+            x = jax.lax.optimization_barrier(x)
+        if (not _whole_stream
+            and os.environ.get("DT_JAX_REPL_X0_BAR", "0") == "2"
+            and all((e_i - s_i) % _tp_size() == 0 for s_i, e_i in _bounds)):
+          _P = jax.sharding.PartitionSpec
+          _tp_n = _tp_size()
+          _x_slabs = [
+              jax.shard_map(
+                  lambda _t, _s=s_i, _l=(e_i - s_i) // _tp_n: jax.lax.dynamic_slice_in_dim(
+                      _t, _s + jax.lax.axis_index("tp") * _l, _l, axis=1),
+                  in_specs=_P(), out_specs=_P(None, "tp", None), check_vma=False,
+              )(x)
+              for s_i, e_i in _bounds
+          ]
+        else:
+          _x_slabs = [_wsc(x[:, s_i:e_i, :], *_stream_spec) for s_i, e_i in _bounds]
         _xblk_h1_jax = (
             _slab_carry
             and not _whole_stream
@@ -1586,6 +1795,23 @@ def _build_modules():
           if not _slab_carry and _i + 1 < _n_blks:
             _x_full = jnp.concatenate(_x_slabs, axis=1)
             _x_slabs = [_wsc(_x_full[:, s_i:e_i, :], *_stream_spec) for s_i, e_i in _bounds]
+        if (not _whole_stream and len(_x_slabs) > 1
+            and self.pdd_proj_out is not None and self.audio_proj_out is None
+            and not os.environ.get("DT_DUMP_BLOCKS")
+            and os.environ.get("DT_JAX_SLAB_EPILOGUE", "0") == "1"):
+          idx = 0 if pdd_step is None else pdd_step
+          w = jnp.stack([h.weight[...] for h in self.pdd_proj_out])[idx]
+          b = jnp.stack([h.bias[...] for h in self.pdd_proj_out])[idx]
+          _v_slabs = []
+          for _xi, (_si, _ei) in zip(_x_slabs, _bounds):
+            _xn = self.norm_out(_xi, temb, timestep_indices[_si:_ei]).astype(jnp.float32)
+            _vo = jnp.einsum("...i,oi->...o", _xn, w.astype(_xn.dtype)) + b.astype(_xn.dtype)
+            _v_slabs.append(_wsc(_vo, None, None, None))
+          vid_out = jnp.concatenate(_v_slabs, axis=1)
+          if video_contiguous:
+            return jax.lax.dynamic_slice_in_dim(
+                vid_out, video_indices[0], video_indices.shape[0], axis=1)
+          return jnp.take(vid_out, video_indices, axis=1)
         x = jnp.concatenate(_x_slabs, axis=1)
       else:
         for _i, block in enumerate(self.transformer_blocks if scan_blocks is None else ()):
@@ -2463,6 +2689,86 @@ def quantize_transformer_int8(model, mesh=None):
   return _quantize_transformer(
       model, q_dtype=jnp.int8, q_max=127.0, round_vals=True,
       tag="int8", mesh=mesh)
+
+
+def replicate_transformer_weights(model, mesh, max_blocks=None):
+  """Replicate the 6 big DiT block Linears to `P()` for Ulysses SP (zero weight AG).
+
+  Runs on-device via ICI block-by-block after TP load (and optional FP8/INT8
+  quantization) so peak HBM never holds an unquantized replicated copy.
+  When `max_blocks` is smaller than `len(blocks)`, replicated blocks are spaced
+  evenly so remaining FSDP blocks overlap their weight all-gathers under
+  neighboring replicated blocks; tiny 1-D `weight_scale`s are always replicated.
+  """
+  import functools
+  import jax
+  from flax import nnx
+  from jax.sharding import NamedSharding, PartitionSpec as P
+
+  if mesh is None or tp_axis_size(mesh) <= 1:
+    return model
+  blocks = model.transformer_blocks
+  n = len(blocks)
+  if max_blocks is None or max_blocks >= n:
+    chosen = set(range(n))
+  elif max_blocks <= 0:
+    chosen = set()
+  else:
+    chosen = {(k * n) // max_blocks for k in range(max_blocks)}
+  targets = (
+      ("attn", "to_q"), ("attn", "to_k"), ("attn", "to_v"),
+      ("attn", "to_out"), ("ff", "proj"), ("ff", "out"),
+  )
+  rep_fns = {}
+  def _to_rep(arr):
+    sh = getattr(arr, "sharding", None)
+    mem_kind = getattr(sh, "memory_kind", None)
+    if mem_kind == "pinned_host":
+      return arr, False
+    if sh is not None and getattr(sh, "is_fully_replicated", False):
+      return arr, False
+    fn = rep_fns.get(mem_kind)
+    if fn is None:
+      rep_sh = NamedSharding(mesh, P(), memory_kind=mem_kind)
+      @functools.partial(jax.jit, out_shardings=rep_sh)
+      def fn(x):
+        return x
+      rep_fns[mem_kind] = fn
+    return fn(arr), True
+
+  rep_bytes = 0
+  for i, blk in enumerate(blocks):
+    do_w = i in chosen
+    old_arrs, new_arrs = [], []
+    for pa, la in targets:
+      lin = getattr(getattr(blk, pa), la, None)
+      if lin is None:
+        continue
+      if do_w:
+        w = lin.weight[...]
+        nw, changed = _to_rep(w)
+        if changed:
+          lin.weight = nnx.Param(nw)
+          old_arrs.append(w)
+          new_arrs.append(nw)
+        lin.row_tp_w8a8 = False
+        rep_bytes += int(nw.nbytes)
+      if lin.weight_scale is not None and lin.weight_scale[...] is not None:
+        ws = lin.weight_scale[...]
+        nws, changed = _to_rep(ws)
+        if changed:
+          lin.weight_scale = nnx.data(nnx.Param(nws))
+          old_arrs.append(ws)
+          new_arrs.append(nws)
+    if new_arrs:
+      jax.block_until_ready(new_arrs)
+      for oa in old_arrs:
+        if hasattr(oa, "delete") and not oa.is_deleted():
+          oa.delete()
+  used = (jax.local_devices()[0].memory_stats() or {}).get("bytes_in_use", 0) / 2**30
+  print(f"  [ulysses] replicated {len(chosen)}/{n} blocks "
+        f"({rep_bytes / 2**30:.2f} GiB/dev), HBM in use {used:.2f} GiB", flush=True)
+  return model
 
 
 def interleave_swiglu_weights(model, mesh=None):

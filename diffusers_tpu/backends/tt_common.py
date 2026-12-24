@@ -317,6 +317,7 @@ def quantize_linear_int8_oi(
 
 
 _INT8_LINEAR_OPS: tuple | None = None
+_FP8_LINEAR_OPS: tuple | None = None
 
 
 def set_int8_linear_ops(ops: tuple) -> None:
@@ -327,6 +328,16 @@ def set_int8_linear_ops(ops: tuple) -> None:
 
 def get_int8_linear_ops() -> tuple | None:
   return _INT8_LINEAR_OPS
+
+
+def set_fp8_linear_ops(ops: tuple) -> None:
+  """Register module-level W8A8 FP8 jax_ops (kept off nn.Module so AOT pickling succeeds)."""
+  global _FP8_LINEAR_OPS
+  _FP8_LINEAR_OPS = ops
+
+
+def get_fp8_linear_ops() -> tuple | None:
+  return _FP8_LINEAR_OPS
 
 
 class TpuFastLinear(torch.nn.Module):
@@ -363,6 +374,13 @@ class TpuFastLinear(torch.nn.Module):
     self._fp8_mode = fp8_mode
     self._keep_oi = bool(keep_oi)
     self._post_fn = post_fn
+    if (fp8 and fp8_mode == "w8a8"
+        and _FP8_LINEAR_OPS is None
+        and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1"
+        and not torch.compiler.is_compiling()
+        and getattr(getattr(torch, "tpu", None), "pallas", None) is not None):
+      from .tp_h3 import get_h3_fp8_linear_ops
+      get_h3_fp8_linear_ops()
     if fp8 or int8:
       if keep_oi:
         qw_oi, w_scale = (
@@ -399,9 +417,9 @@ class TpuFastLinear(torch.nn.Module):
       self, qx: torch.Tensor, x_scale: torch.Tensor, *, out_dtype: torch.dtype
   ) -> torch.Tensor:
     """Matmul from pre-quantized ``(qx, x_scale)`` (1-byte activation AG path)."""
-    w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
     w_sc = self.weight_scale if self.weight_scale.ndim == 2 else self.weight_scale.unsqueeze(0)
     if self._int8:
+      w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
       _ops = _INT8_LINEAR_OPS
       assert _ops is not None, "W8A8 INT8 ops not registered; call get_h3_int8_linear_ops() first"
       y = _ops[1](qx, x_scale, w_q_t, w_sc)
@@ -409,14 +427,28 @@ class TpuFastLinear(torch.nn.Module):
         y = y.to(out_dtype)
     else:
       orig_shape = qx.shape
-      y2 = torch._scaled_mm(
-          qx.reshape(-1, self.in_features),
-          w_q_t,
-          scale_a=x_scale.reshape(-1, 1),
-          scale_b=w_sc,
-          out_dtype=out_dtype,
-      )
-      y = y2.reshape(*orig_shape[:-1], self.out_features)
+      if qx.device.type != "cpu" and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1":
+        # Direct FP8 lax.dot_general via jax_op avoids torch._scaled_mm fp32 upcast.
+        _f8_ops = _FP8_LINEAR_OPS
+        assert _f8_ops is not None, "W8A8 FP8 ops not registered; call get_h3_fp8_linear_ops() first"
+        xs = (x_scale if (x_scale.ndim == qx.ndim and x_scale.shape[-1] == 1)
+              else x_scale.reshape(*orig_shape[:-1], 1))
+        if self.weight_q_t is not None:
+          y = _f8_ops[1](qx, xs, self.weight_q_t, w_sc)
+        else:
+          y = _f8_ops[2](qx, xs, self.weight_q_oi, w_sc)
+        if out_dtype != torch.bfloat16:
+          y = y.to(out_dtype)
+      else:
+        w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
+        y2 = torch._scaled_mm(
+            qx.reshape(-1, self.in_features),
+            w_q_t,
+            scale_a=x_scale.reshape(-1, 1),
+            scale_b=w_sc,
+            out_dtype=out_dtype,
+        )
+        y = y2.reshape(*orig_shape[:-1], self.out_features)
     return y + self.bias if self.bias is not None else y
 
   def forward_local(self, x: torch.Tensor) -> torch.Tensor:
@@ -434,10 +466,10 @@ class TpuFastLinear(torch.nn.Module):
         acc = torch.matmul(qx, w_q_t.float())
         y = (acc * x_scale * w_sc).to(x.dtype)
     elif self._fp8:
-      w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
       w_sc = self.weight_scale if self.weight_scale.ndim == 2 else self.weight_scale.unsqueeze(0)
       orig_shape = x.shape
       if self._fp8_mode == "w8a16":
+        w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
         if x.device.type != "cpu":
           y = (torch.matmul(x, w_q_t.to(x.dtype)).float() * w_sc).to(x.dtype)
         else:
@@ -445,20 +477,36 @@ class TpuFastLinear(torch.nn.Module):
           y = (acc * w_sc).to(x.dtype)
       else:
         if x.device.type != "cpu":
-          x2 = x.reshape(-1, self.in_features)
-          x32 = x2.float()
-          row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
-          x_scale = row_max / 448.0
-          qx = (x32 * (448.0 / row_max)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-          y2 = torch._scaled_mm(
-              qx,
-              w_q_t,
-              scale_a=x_scale,
-              scale_b=w_sc,
-              out_dtype=x.dtype,
-          )
-          y = y2.reshape(*orig_shape[:-1], self.out_features)
+          if os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1":
+            _f8_ops = _FP8_LINEAR_OPS
+            assert _f8_ops is not None, "W8A8 FP8 ops not registered; call get_h3_fp8_linear_ops() first"
+            if self.weight_q_t is not None:
+              y = _f8_ops[0](x, self.weight_q_t, w_sc)
+            else:
+              x32 = x.float()
+              row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+              x_scale = row_max / 448.0
+              qx = (x32 * (448.0 / row_max)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+              y = _f8_ops[2](qx, x_scale, self.weight_q_oi, w_sc)
+              if x.dtype != torch.bfloat16:
+                y = y.to(x.dtype)
+          else:
+            w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
+            x2 = x.reshape(-1, self.in_features)
+            x32 = x2.float()
+            row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+            x_scale = row_max / 448.0
+            qx = (x32 * (448.0 / row_max)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            y2 = torch._scaled_mm(
+                qx,
+                w_q_t,
+                scale_a=x_scale,
+                scale_b=w_sc,
+                out_dtype=x.dtype,
+            )
+            y = y2.reshape(*orig_shape[:-1], self.out_features)
         else:
+          w_q_t = self.weight_q_t if self.weight_q_t is not None else self.weight_q_oi.t()
           x32 = x.float()
           row_max = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
           x_scale = row_max / 448.0

@@ -83,6 +83,7 @@ _Q_PRESCALED: bool = False
 _FIXED_M: bool = True
 _ROT_TPU = None
 _BHSD_MODE: str = "full"
+_GET_I8_OPS = None
 
 
 def _lin(mod, x):
@@ -146,7 +147,9 @@ def _op_for(bq: int, bkv: int, fixed_m: bool, *, pre_scaled: bool = False,
           + ("_vt" if in_vmem_t else "")
           + ("_ps" if pre_scaled else "")
           + sm_tag
-          + (f"_fo_{fixed_only}" if (fixed_m and static_m is None and fixed_only != "0") else ""))
+          + (f"_fo_{fixed_only}" if (fixed_m and static_m is None and fixed_only != "0") else "")
+          + (f"_sqt{os.environ.get('DT_SPLASH_SPLIT_Q_TAIL', '0')}"
+             if os.environ.get("DT_SPLASH_SPLIT_Q_TAIL", "0") in ("1", "2") else ""))
   op = torch.tpu.pallas.jax_op(name, fn)
   op_kn = None if static_m is not None else torch.tpu.pallas.jax_op(name + "_kn", fn_kn)
 
@@ -553,6 +556,293 @@ def run_qslab_item_bhsd(pkg, idx: int):
   return o.to(q_dtype)
 
 
+def ulysses_prepare_qkv(attn, norm_slabs, rotary_emb, attention_mask, sp: int, group_name: str):
+  """Local QKV + norm + RoPE with 3 separate async A2As/slab (V, K, Q order).
+
+  Each ``norm_slabs[i]`` is ``(1, l_i, C)`` (rank ``r``'s slice of global slab
+  ``i`` of length ``L_i = sp * l_i``). ``rotary_emb`` holds the rank-local
+  ``(cos_loc, sin_loc)`` concatenated in the same slab order. Waits ``V`` and
+  ``K`` A2As to assemble global ``(1, h_loc, S_tot, D)`` while leaving ``Q``
+  A2As in flight (waited lazily per slab in :func:`run_ulysses_qslab_bhsd`).
+  """
+  torch = _TORCH
+  _a2a_fn = torch.ops._c10d_functional.all_to_all_single
+  _wait = torch.ops._c10d_functional.wait_tensor
+  k_n = len(norm_slabs)
+  h_tot = attn.heads
+  h_loc = h_tot // sp
+  d = getattr(attn, "head_dim", 128)
+  _sp = [1] * sp
+  dev = norm_slabs[0].device
+  q_dtype = norm_slabs[0].dtype
+  l_cuts = [0]
+  for xi in norm_slabs:
+    l_cuts.append(l_cuts[-1] + xi.shape[1])
+  g_cuts = [c * sp for c in l_cuts]
+  S_tot = g_cuts[-1]
+
+  kvmask = (attention_mask is not None and attention_mask.numel() == 1
+            and not attention_mask.dtype.is_floating_point)
+
+  cos128 = sin128 = cos_b = sin_b = None
+  use_full_rope = False
+  rotary_dim = 0
+  if rotary_emb is not None:
+    cos, sin = rotary_emb
+    rotary_dim = cos.shape[-1]
+    if _BHSD_MODE == "full" and _ROT_TPU is not None and d == 128 and rotary_dim == 128:
+      use_full_rope = True
+      cos128 = cos if cos.ndim == 4 else cos[None, None, :, :]
+      sin128 = sin if sin.ndim == 4 else sin[None, None, :, :]
+    elif _BHSD_MODE == "full" and _ROT_TPU is not None and d == 128 and rotary_dim == 96:
+      use_full_rope = True
+      cos128 = torch.nn.functional.pad(cos.to(q_dtype), (0, 32), value=1.0)[None, None, :, :]
+      sin128 = torch.nn.functional.pad(sin.to(q_dtype), (0, 32), value=0.0)[None, None, :, :]
+    else:
+      cos_b = cos.to(q_dtype)[None, None, :, :]
+      sin_b = sin.to(q_dtype)[None, None, :, :]
+
+  norm_mode = os.environ.get("DT_TT_ULY_NORM", "pre_bhsd").strip().lower()
+  defer_raw = os.environ.get("DT_TT_ULY_DEFER_Q", "").strip().lower()
+  d_idxs = []
+  if k_n >= 2 and defer_raw and defer_raw != "none":
+    if defer_raw == "last":
+      d_idxs = [k_n - 1]
+    elif defer_raw == "rest":
+      d_idxs = list(range(1, k_n))
+    elif defer_raw == "rest0":
+      d_idxs = list(range(0, k_n - 1))
+    else:
+      for tok in defer_raw.split(","):
+        ts = tok.strip()
+        if ts:
+          di = int(ts) % k_n
+          if di not in d_idxs:
+            d_idxs.append(di)
+
+  use_sq = False
+  qdt = None
+  if (not attn.fused_projections
+      and dev.type != "cpu"
+      and os.environ.get("DT_TT_QKV_SINGLE_QUANT", "1") == "1"):
+    wqt0 = getattr(attn.to_q, "weight_q_t", None)
+    if wqt0 is not None and wqt0.dtype in (torch.int8, torch.float8_e4m3fn):
+      qdt = wqt0.dtype
+      use_sq = all(
+          getattr(getattr(attn, nm, None), "weight_q_t", None) is not None
+          and getattr(attn, nm).weight_q_t.dtype == qdt
+          and (qdt == torch.int8
+               or getattr(getattr(attn, nm), "_fp8_mode", "w8a8") == "w8a8")
+          for nm in ("to_q", "to_k", "to_v")
+      )
+  ns_op = None
+  if (use_sq and qdt == torch.int8
+      and getattr(attn.to_q, "_int8", False)
+      and getattr(attn.to_k, "_int8", False)
+      and attn.to_q.bias is None and attn.to_k.bias is None
+      and q_dtype == torch.bfloat16
+      and getattr(attn.norm_q, "bias", None) is None
+      and getattr(attn.norm_k, "bias", None) is None
+      and _GET_I8_OPS is not None):
+    _i8_ops = _GET_I8_OPS()
+    if _i8_ops is not None and len(_i8_ops) >= 4:
+      ns_op = _i8_ops[3]
+  if ns_op is not None:
+    wq_t = attn.to_q.weight_q_t
+    wk_t = attn.to_k.weight_q_t
+    wsq = (attn.to_q.weight_scale if attn.to_q.weight_scale.ndim == 2
+           else attn.to_q.weight_scale.unsqueeze(0))
+    wsk = (attn.to_k.weight_scale if attn.to_k.weight_scale.ndim == 2
+           else attn.to_k.weight_scale.unsqueeze(0))
+
+  def _local_qk(tx, norm_fn, l_i, a, b):
+    if norm_mode == "pre_bshd" and (rotary_emb is None or use_full_rope):
+      t = norm_fn(tx.reshape(l_i, h_tot, d))
+      if rotary_emb is not None:
+        cs = cos128[0, 0, a:b, :].unsqueeze(1)
+        sn = sin128[0, 0, a:b, :].unsqueeze(1)
+        t = t * cs + (t @ _ROT_TPU) * sn
+      return t.transpose(0, 1).contiguous().view(sp, h_loc, l_i, d)
+    t = norm_fn(tx.reshape(1, l_i, h_tot, d).transpose(1, 2))
+    if rotary_emb is not None:
+      if use_full_rope:
+        cs, sn = cos128[:, :, a:b, :], sin128[:, :, a:b, :]
+        t = t * cs + (t @ _ROT_TPU) * sn
+      else:
+        cs, sn = cos_b[:, :, a:b, :], sin_b[:, :, a:b, :]
+        tr, tp = t[..., :rotary_dim], t[..., rotary_dim:]
+        t1, t2 = tr.chunk(2, dim=-1)
+        t = torch.cat((tr * cs + torch.cat((-t2, t1), dim=-1) * sn, tp), dim=-1)
+    return t.reshape(sp, h_loc, l_i, d).contiguous()
+
+  _opt_bar = getattr(getattr(torch.ops, "tpu", None), "_optimization_barrier", None)
+  s0_bar = (os.environ.get("DT_TT_ULY_S0_BAR", "0").strip()
+            if (k_n >= 2 and _opt_bar is not None and not attn.fused_projections) else "0")
+  _tw = lambda x: x[1] if isinstance(x, tuple) else _wait(x)
+
+  def _emit_v(idx, v_send):
+    if s0_bar in ("1", "2") and idx > 0:
+      p = idx - 1
+      if p not in d_idxs:
+        vp, kp, qp, v_send = _opt_bar([_tw(v_reqs[p]), _tw(k_reqs[p]), _tw(q_items[p]), v_send])
+        q_items[p] = ("done", qp)
+      else:
+        vp, kp, v_send = _opt_bar([_tw(v_reqs[p]), _tw(k_reqs[p]), v_send])
+      v_reqs[p], k_reqs[p] = ("done", vp), ("done", kp)
+    v_reqs.append(_a2a_fn(v_send, _sp, _sp, group_name))
+
+  v_reqs, k_reqs, q_items = [], [], []
+  for idx, xi in enumerate(norm_slabs):
+    _vf = (s0_bar == "2") or (s0_bar == "1" and idx > 0)
+    a, b = l_cuts[idx], l_cuts[idx + 1]
+    l_i = b - a
+    if attn.fused_projections:
+      qx, kx, vx = attn.to_qkv(xi).chunk(3, dim=-1)
+      v_send = vx.reshape(l_i, h_tot, d).transpose(0, 1).contiguous().view(sp, h_loc, l_i, d)
+      v_reqs.append(_a2a_fn(v_send, _sp, _sp, group_name))
+      k_reqs.append(_a2a_fn(_local_qk(kx, attn.norm_k, l_i, a, b), _sp, _sp, group_name))
+      q_send = _local_qk(qx, attn.norm_q, l_i, a, b)
+    elif use_sq:
+      x32 = xi.float()
+      rmax = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+      if qdt == torch.int8:
+        sx = rmax / 127.0
+        q_in = (x32 * (127.0 / rmax)).round().clamp(-127.0, 127.0).to(torch.int8)
+      else:
+        sx = rmax / 448.0
+        q_in = (x32 * (448.0 / rmax)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+      vx = attn.to_v.forward_preq(q_in, sx, out_dtype=q_dtype)
+      v_send = vx.reshape(l_i, h_tot, d).transpose(0, 1).contiguous().view(sp, h_loc, l_i, d)
+      if _vf:
+        v_send, q_in = _opt_bar([v_send, q_in])
+      _emit_v(idx, v_send)
+      kx = (ns_op(q_in, wk_t, wsk) if ns_op is not None
+            else attn.to_k.forward_preq(q_in, sx, out_dtype=q_dtype))
+      k_send = _local_qk(kx, attn.norm_k, l_i, a, b)
+      if not _vf:
+        k_reqs.append(_a2a_fn(k_send, _sp, _sp, group_name))
+      qx = (ns_op(q_in, wq_t, wsq) if ns_op is not None
+            else attn.to_q.forward_preq(q_in, sx, out_dtype=q_dtype))
+      q_send = _local_qk(qx, attn.norm_q, l_i, a, b)
+    else:
+      vx = attn.to_v(xi)
+      v_send = vx.reshape(l_i, h_tot, d).transpose(0, 1).contiguous().view(sp, h_loc, l_i, d)
+      if _vf:
+        v_send, xi = _opt_bar([v_send, xi])
+      _emit_v(idx, v_send)
+      kx = attn.to_k(xi)
+      k_send = _local_qk(kx, attn.norm_k, l_i, a, b)
+      if not _vf:
+        k_reqs.append(_a2a_fn(k_send, _sp, _sp, group_name))
+      qx = attn.to_q(xi)
+      q_send = _local_qk(qx, attn.norm_q, l_i, a, b)
+    if _vf:
+      if idx == 0 and 0 not in d_idxs:
+        vi, k_send, q_send = _opt_bar([_tw(v_reqs[idx]), k_send, q_send])
+      else:
+        vi, k_send = _opt_bar([_tw(v_reqs[idx]), k_send])
+      v_reqs[idx] = ("done", vi)
+      k_reqs.append(_a2a_fn(k_send, _sp, _sp, group_name))
+    if idx in d_idxs:
+      q_items.append(q_send)
+    else:
+      q_items.append(_a2a_fn(q_send, _sp, _sp, group_name))
+
+  vs = [
+      _tw(v_reqs[i]).permute(1, 0, 2, 3).reshape(1, h_loc, g_cuts[i + 1] - g_cuts[i], d)
+      for i in range(k_n)
+  ]
+  ks = [
+      _tw(k_reqs[i]).permute(1, 0, 2, 3).reshape(1, h_loc, g_cuts[i + 1] - g_cuts[i], d)
+      for i in range(k_n)
+  ]
+
+  _pre_scaled = getattr(attn, "_dt_q_prescaled", False)
+  _static_m = getattr(attn, "_dt_static_m", None)
+  use_sm = (_static_m is not None and _FIXED_M and _pre_scaled and _OP_SM100 is not None)
+  keep_last = keep_tail = None
+  t_start = 0
+  hoist_kn = (_FIXED_M and not use_sm
+              and os.environ.get("DT_SPLASH_HOIST_KNORM", "1") == "1")
+  if kvmask:
+    kv = attention_mask.reshape(1).to(torch.int32)
+    a_last, b_last = g_cuts[-2], g_cuts[-1]
+    z = torch.zeros((), dtype=ks[0].dtype, device=dev)
+    fast_mask = (os.environ.get("DT_TT_ULY_FAST_MASK", "0") == "1"
+                 and not PV_FP8
+                 and (not (_FIXED_M and not use_sm)
+                      or (hoist_kn and 0 < TEXT_BUCKET_N < S_tot)))
+    if fast_mask:
+      # splash.py sets pos >= kv to DEFAULT_MASK_VALUE (-0.7*FLT_MAX), so exp2 -> 0
+      # and finite padded K/V contribute 0; mask only the tail for k_sum/k_norm.
+      key = ks[0] if k_n == 1 else torch.cat(ks, dim=2)
+      if _FIXED_M and not use_sm:
+        t_start = S_tot - TEXT_BUCKET_N
+        keep_tail = (torch.arange(t_start, S_tot, device=dev) < kv)[None, None, :, None]
+        k_sum = (key[:, :, :t_start, :].float().sum(dim=-2, keepdim=True)
+                 + torch.where(keep_tail, key[:, :, t_start:, :], z).float().sum(dim=-2, keepdim=True))
+        key = key - (k_sum / kv.float()).to(key.dtype)
+        keep_last = (torch.arange(a_last, b_last, device=dev) < kv)[None, None, :, None]
+    else:
+      keep_last = (torch.arange(a_last, b_last, device=dev) < kv)[None, None, :, None]
+      ks[-1] = torch.where(keep_last, ks[-1], z)
+      vs[-1] = torch.where(keep_last, vs[-1], z)
+      if _FIXED_M and not use_sm:
+        k_sum = ks[0].float().sum(dim=-2, keepdim=True)
+        for ki in ks[1:]:
+          k_sum = k_sum + ki.float().sum(dim=-2, keepdim=True)
+        mean = (k_sum / kv.float()).to(ks[0].dtype)
+        ks_c = [ki - mean for ki in ks[:-1]] + [torch.where(keep_last, ks[-1] - mean, z)]
+        key = ks_c[0] if k_n == 1 else torch.cat(ks_c, dim=2)
+      else:
+        key = ks[0] if k_n == 1 else torch.cat(ks, dim=2)
+    value = vs[0] if k_n == 1 else torch.cat(vs, dim=2)
+    okv = _select_kv_op(S_tot, use_sm=use_sm, pre_scaled=_pre_scaled)
+  else:
+    kv = None
+    key = ks[0] if k_n == 1 else torch.cat(ks, dim=2)
+    if _FIXED_M and not use_sm:
+      key = key - key.mean(dim=-2, keepdim=True)
+    value = vs[0] if k_n == 1 else torch.cat(vs, dim=2)
+    okv = _OP_SM100 if use_sm else (_OP_PS if _pre_scaled else _OP)
+
+  if d_idxs:
+    _opt_bar = getattr(getattr(torch.ops, "tpu", None), "_optimization_barrier", None)
+    if _opt_bar is not None:
+      _packed = _opt_bar([key, value] + [q_items[di] for di in d_idxs])
+      key, value = _packed[0], _packed[1]
+      for dj, di in enumerate(d_idxs):
+        q_items[di] = _a2a_fn(_packed[2 + dj], _sp, _sp, group_name)
+    else:
+      for di in d_idxs:
+        q_items[di] = _a2a_fn(q_items[di], _sp, _sp, group_name)
+
+  if hoist_kn and keep_tail is not None:
+    kn_h = key[:, :, :t_start, :].float().square().sum(dim=-1).amax(dim=(0, 2))
+    kn_t = torch.where(keep_tail, key[:, :, t_start:, :], z).float().square().sum(dim=-1).amax(dim=(0, 2))
+    k_norm = torch.maximum(kn_h, kn_t).sqrt()
+  elif hoist_kn:
+    k_norm = key.float().square().sum(dim=-1).sqrt().amax(dim=(0, 2))
+  else:
+    k_norm = None
+  order = [i for i in range(k_n) if i not in d_idxs] + [i for i in range(k_n) if i in d_idxs]
+  return (q_items, key, value, kv, okv, g_cuts, q_dtype, k_norm, keep_last, h_loc, d, order)
+
+
+def run_ulysses_qslab_bhsd(pkg, idx: int, k_norm_override=None):
+  """Wait slab ``idx``'s Q A2A and run SplashAttention -> ``(1, h_loc, L_i, D)``."""
+  torch = _TORCH
+  q_items, key, value, kv, okv, g_cuts, q_dtype, k_norm, keep_last, h_loc, d, _ = pkg
+  L_i = g_cuts[idx + 1] - g_cuts[idx]
+  qi_it = q_items[idx]
+  q_recv = qi_it[1] if isinstance(qi_it, tuple) else torch.ops._c10d_functional.wait_tensor(qi_it)
+  qi = q_recv.permute(1, 0, 2, 3).reshape(1, h_loc, L_i, d)
+  if keep_last is not None and idx == len(q_items) - 1:
+    qi = torch.where(keep_last, qi, torch.zeros((), dtype=qi.dtype, device=qi.device))
+  o = _call_slab_op(okv, qi, key, value, kv, k_norm if k_norm_override is None else k_norm_override)
+  return o.to(q_dtype)
+
+
 def _use_kv_last_only(seq: int, bkv: int) -> bool:
   """True when runtime KV padding is guaranteed to sit solely inside the final KV block."""
   if os.environ.get("DT_SPLASH_KV_MASK_LAST_ONLY", "1") != "1":
@@ -662,7 +952,9 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
   global _OP_KV_PS_KN, _OP_KV4_PS_KN, _OP_KV_LO_PS_KN, _OP_KV4_LO_PS_KN
   global _OP_SM100, _OP_KV_SM100, _OP_KV4_SM100, _OP_KV_LO_SM100, _OP_KV4_LO_SM100
   global _OP_VAE, _OP_VAE_SM12
-  global _FIXED_M, _ROT_TPU, _BHSD_MODE
+  global _FIXED_M, _ROT_TPU, _BHSD_MODE, _GET_I8_OPS
+  from diffusers_tpu.backends.tt_common import get_int8_linear_ops as _gi8
+  _GET_I8_OPS = _gi8
   _TORCH = torch
   _OP, _OP_KV, _OP_KV4, _OP_KV_LO, _OP_KV4_LO = op, op_kv, op_kv4, op_kv_lo, op_kv4_lo
   _OP_KN, _OP_KV_KN, _OP_KV4_KN, _OP_KV_LO_KN, _OP_KV4_LO_KN = (
@@ -903,6 +1195,29 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
               _qx = _qx[:, :_li]
               _sx = _sx[:, :_li]
             _preq = (_qx, _sx, _odt)
+          if (_preq is None
+              and not attn.fused_projections
+              and xi.device.type != "cpu"
+              and os.environ.get("DT_TT_QKV_SINGLE_QUANT", "0") == "1"):
+            _wqt0 = getattr(attn.to_q, "weight_q_t", None)
+            if _wqt0 is not None and _wqt0.dtype in (torch.int8, torch.float8_e4m3fn):
+              _qdt0 = _wqt0.dtype
+              if all(
+                  getattr(getattr(attn, _nm, None), "weight_q_t", None) is not None
+                  and getattr(attn, _nm).weight_q_t.dtype == _qdt0
+                  and (_qdt0 == torch.int8
+                       or getattr(getattr(attn, _nm), "_fp8_mode", "w8a8") == "w8a8")
+                  for _nm in ("to_q", "to_k", "to_v")
+              ):
+                _x32 = xi.float()
+                _rmax = _x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+                if _qdt0 == torch.int8:
+                  _sx0 = _rmax / 127.0
+                  _qx0 = (_x32 * (127.0 / _rmax)).round().clamp(-127.0, 127.0).to(torch.int8)
+                else:
+                  _sx0 = _rmax / 448.0
+                  _qx0 = (_x32 * (448.0 / _rmax)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                _preq = (_qx0, _sx0, xi.dtype)
           a, b = cuts[idx], cuts[idx + 1]
           if _preq is not None:
             _qx, _sx, _odt = _preq

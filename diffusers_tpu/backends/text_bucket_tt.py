@@ -604,11 +604,16 @@ def _install_block(transformer, verbose):
           _wait = torch.ops._c10d_functional.wait_tensor
           _q_dt = _q_out_t.dtype if _quant_w8a8 else None
           _is_i8 = (_q_dt == torch.int8)
-          _i8_dyn_op = _i8_nt_preq_op = None
+          _q_dyn_op = _q_nt_preq_op = None
           if _is_i8:
             from diffusers_tpu.backends.tp_h3 import get_h3_int8_linear_ops
             _i8_ops = get_h3_int8_linear_ops()
-            _i8_dyn_op, _i8_nt_preq_op = _i8_ops[0], _i8_ops[2]
+            _q_dyn_op, _q_nt_preq_op = _i8_ops[0], _i8_ops[2]
+          elif _q_dt == torch.float8_e4m3fn and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1":
+            from diffusers_tpu.backends.tt_common import get_fp8_linear_ops
+            _f8_ops = get_fp8_linear_ops()
+            assert _f8_ops is not None, "W8A8 FP8 ops not registered; call get_h3_fp8_linear_ops() first"
+            _q_dyn_op, _q_nt_preq_op = _f8_ops[0], _f8_ops[2]
 
           def _ag_1d_pad(s1d):
             # Pad 1D f32 scale vectors to a multiple of 256 elements (1024 B)
@@ -814,8 +819,8 @@ def _install_block(transformer, verbose):
             oi_recv = _wait(a2a_reqs[p])
             oi_flat = oi_recv.permute(2, 0, 1, 3).reshape(1, L_loc, h_tot * 128)
             if _quant_w8a8:
-              if _is_i8:
-                att_loc = _i8_dyn_op(oi_flat, Wo_full, to_out_lin.weight_scale)
+              if _q_dyn_op is not None:
+                att_loc = _q_dyn_op(oi_flat, Wo_full, to_out_lin.weight_scale)
               else:
                 q_oi, s_oi = _quant_act(oi_flat)
                 att_loc = torch._scaled_mm(
@@ -826,11 +831,14 @@ def _install_block(transformer, verbose):
               h_loc_x = fsdp_res_fns[p](rs_loc[p], gate_msa, att_loc)
               n_loc = fsdp_mod_fns[p](self.norm2(h_loc_x), scale_mlp, shift_mlp)
               qn_loc, sn_loc = _quant_act(n_loc)
-              if _is_i8:
-                val_ff = _i8_nt_preq_op(qn_loc, sn_loc, Wp_v_full, Sp_v_full)
-                gate_ff = _i8_nt_preq_op(qn_loc, sn_loc, Wp_g_full, Sp_g_full)
+              if _q_nt_preq_op is not None:
+                val_ff = _q_nt_preq_op(qn_loc, sn_loc, Wp_v_full, Sp_v_full)
+                gate_ff = _q_nt_preq_op(qn_loc, sn_loc, Wp_g_full, Sp_g_full)
+                if n_loc.dtype != torch.bfloat16:
+                  val_ff = val_ff.to(n_loc.dtype)
+                  gate_ff = gate_ff.to(n_loc.dtype)
                 mid = val_ff * torch.nn.functional.silu(gate_ff)
-                ff_loc = _i8_dyn_op(mid, Wfo_full, ff_out_lin.weight_scale)
+                ff_loc = _q_dyn_op(mid, Wfo_full, ff_out_lin.weight_scale)
               else:
                 qn_2d = qn_loc.reshape(-1, n_loc.shape[-1])
                 sn_2d = sn_loc.reshape(-1, 1)

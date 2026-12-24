@@ -823,6 +823,7 @@ def attention(
     static_m: float | None = None,
     fixed_m_only: bool | str | None = None,
     transpose_out: bool | None = None,
+    static_kv_len: int | None = None,
 ) -> jax.Array:
   """Device-local custom splash attention, normalized.
 
@@ -925,44 +926,65 @@ def attention(
     def _kernel_3d(q_3d, k_3d, v_3d):
       # vmap strips the batch axis: q_3d is (heads, seq, dim), shape[1]=seq.
       q_orig_len = q_3d.shape[1]
-      kv_orig_len = k_3d.shape[1]
-      bsizes = _local_blocks(
-          q_orig_len, kv_orig_len, block_q, block_kv, block_kv_compute
-      )
-      do_t = bool(
-          eff_transpose_out
-          and v_3d.shape[-1] % 128 == 0
-          and bsizes.block_q % NUM_SUBLANES == 0
-      )
-      # Q cast back to bf16 for the 2x MXU path (K/V already bf16 or e4m3;
-      # kernel accumulates f32). mk_in is closed over, so it stays unmapped
-      # under the vmap — matching the kernel's prefetch operand.
-      out = _splash_attention_forward(
-          q_3d.astype(jnp.bfloat16),
-          k_3d,
-          v_3d,
-          mk_in,
-          bsizes,
-          q_seq_len=q_orig_len,
-          kv_seq_len=kv_orig_len,
-          use_fixed_m=use_fixed_m,
-          qk_fp8=qk_fp8,
-          pv_fp8=pv_fp8,
-          pv_recenter=pv_recenter,
-          dynamic_kv=kv_len is not None,
-          kv_mask_all=kv_mask_all,
-          kv_mask_last_only=kv_mask_last_only,
-          unroll=unroll,
-          use_vmem_scratch=eff_vmem_scratch,
-          use_cost_estimate=use_cost_estimate,
-          fixed_m_only=f_only,
-          transpose_out=do_t,
-          static_m=kernel_static_m,
-      )
-      if not do_t:
-        # Output is (heads, dim, seq) — transpose back to (heads, seq, dim)
-        out = jnp.swapaxes(out, 1, 2)
-      return out[:, :q_orig_len, ...]
+      if static_kv_len is not None and block_kv <= static_kv_len < k_3d.shape[1]:
+        kv_orig_len = int(static_kv_len)
+      elif static_kv_len is not None and static_kv_len < k_3d.shape[1]:
+        k_3d = k_3d[:, :int(static_kv_len), :]
+        v_3d = v_3d[:, :int(static_kv_len), :]
+        kv_orig_len = int(static_kv_len)
+      else:
+        kv_orig_len = k_3d.shape[1]
+
+      def _run_q_chunk(qc):
+        ql = qc.shape[1]
+        bsizes = _local_blocks(
+            ql, kv_orig_len, block_q, block_kv, block_kv_compute
+        )
+        do_t = bool(
+            eff_transpose_out
+            and v_3d.shape[-1] % 128 == 0
+            and bsizes.block_q % NUM_SUBLANES == 0
+        )
+        # Q cast back to bf16 for the 2x MXU path (K/V already bf16 or e4m3;
+        # kernel accumulates f32). mk_in is closed over, so it stays unmapped
+        # under the vmap — matching the kernel's prefetch operand.
+        out = _splash_attention_forward(
+            qc.astype(jnp.bfloat16),
+            k_3d,
+            v_3d,
+            mk_in,
+            bsizes,
+            q_seq_len=ql,
+            kv_seq_len=kv_orig_len,
+            use_fixed_m=use_fixed_m,
+            qk_fp8=qk_fp8,
+            pv_fp8=pv_fp8,
+            pv_recenter=pv_recenter,
+            dynamic_kv=kv_len is not None,
+            kv_mask_all=kv_mask_all,
+            kv_mask_last_only=kv_mask_last_only,
+            unroll=unroll,
+            use_vmem_scratch=eff_vmem_scratch,
+            use_cost_estimate=use_cost_estimate,
+            fixed_m_only=f_only,
+            transpose_out=do_t,
+            static_m=kernel_static_m,
+        )
+        if not do_t:
+          # Output is (heads, dim, seq) — transpose back to (heads, seq, dim)
+          out = jnp.swapaxes(out, 1, 2)
+        return out[:, :ql, ...]
+
+      _sqt = os.environ.get("DT_SPLASH_SPLIT_Q_TAIL", "0")
+      if _sqt in ("1", "2") and block_q >= 512 and q_orig_len > block_q:
+        rem = q_orig_len % block_q
+        lim = (block_q // 2) if _sqt == "1" else ((3 * block_q) // 4)
+        if 0 < rem <= lim:
+          return jnp.concatenate(
+              [_run_q_chunk(q_3d[:, :-rem, :]), _run_q_chunk(q_3d[:, -rem:, :])],
+              axis=1,
+          )
+      return _run_q_chunk(q_3d)
 
     return jax.vmap(_kernel_3d, in_axes=(0, 0, 0), out_axes=0)(q_in, k_in, v_in)
 
