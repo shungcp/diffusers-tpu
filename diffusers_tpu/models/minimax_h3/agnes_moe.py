@@ -65,6 +65,16 @@ EXPERTS = 8
 
 
 def _snapshot(path):
+  from ...hub import is_gcs, join_path, stage_metadata
+  if is_gcs(path):
+    path = path.rstrip("/")
+    meta = stage_metadata(path)
+    if os.path.isdir(os.path.join(meta, "FL2VA")) or os.path.exists(os.path.join(meta, "init.json")):
+      return path
+    hits = sorted(glob.glob(os.path.join(meta, "snapshots", "*")))
+    if hits:
+      return join_path(path, "snapshots", os.path.basename(hits[0]))
+    raise FileNotFoundError(f"no Agnes-Video-H3-MoE snapshot at {path}")
   path = os.path.expanduser(path)
   if os.path.isdir(os.path.join(path, "FL2VA")) or os.path.exists(os.path.join(path, "init.json")):
     return path
@@ -74,13 +84,29 @@ def _snapshot(path):
   raise FileNotFoundError(f"no Agnes-Video-H3-MoE snapshot at {path}")
 
 
-def _tensor_reader(transformer_dir):
-  from safetensors import safe_open
-  index = os.path.join(transformer_dir, "diffusion_pytorch_model.safetensors.index.json")
-  wm = json.load(open(index))["weight_map"]
+def _tensor_reader(transformer_dir, prefetch_names=None):
+  from ...hub import is_gcs, join_path, stage_metadata
+  from ...safetensors_io import safe_open, stream_tensors
+  meta = stage_metadata(transformer_dir)
+  index = os.path.join(meta, "diffusion_pytorch_model.safetensors.index.json")
+  with open(index) as f:
+    wm = json.load(f)["weight_map"]
+
+  cached = {}
+  if is_gcs(transformer_dir) and prefetch_names:
+    import contextlib
+    names = list(prefetch_names)
+    shards = sorted({join_path(transformer_dir, wm[n]) for n in names})
+    with contextlib.closing(
+        stream_tensors(shards, framework="pt", tensor_names=names,
+                       owned=False)) as it:
+      cached = {k: v.clone() for k, v in it}
 
   def get(name):
-    with safe_open(os.path.join(transformer_dir, wm[name]), "pt") as f:
+    t = cached.pop(name, None)
+    if t is not None:
+      return t.float()
+    with safe_open(join_path(transformer_dir, wm[name]), "pt") as f:
       return f.get_tensor(name).float()
   return get
 
@@ -454,14 +480,21 @@ def install(transformer, snapshot, base_transformer_dir, mesh, dtype=None, verbo
   import jax.numpy as jnp
   import torch
   from jax.sharding import NamedSharding, PartitionSpec as P
-  from safetensors import safe_open
+  from ...hub import join_path, stage_metadata
+  from ...safetensors_io import load_file
   t0 = time.perf_counter()
   dtype = dtype or jnp.bfloat16
   snap = _snapshot(snapshot)
-  init = json.load(open(os.path.join(snap, "init.json")))
-  with safe_open(os.path.join(snap, "step-60.safetensors"), "pt") as f:
-    lora_all = {k: f.get_tensor(k).float() for k in f.keys()}
-  get_base = _tensor_reader(base_transformer_dir)
+  with open(os.path.join(stage_metadata(snap), "init.json")) as f:
+    init = json.load(f)
+  lora_all = {k: v.float() for k, v in load_file(
+      join_path(snap, "step-60.safetensors"), framework="pt").items()}
+  base_names = [
+      f"transformer_blocks.{layer}.{suffix}"
+      for layer in MOE_LAYERS
+      for suffix in ("ff.net.0.proj.weight", "ff.net.2.weight")
+  ]
+  get_base = _tensor_reader(base_transformer_dir, prefetch_names=base_names)
   from ...distributed import local_hbm_gib, make_global_array
 
   tp = dict(mesh.shape).get("tp", 1)

@@ -36,6 +36,8 @@ import numpy as np
 
 def parse_args():
   ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--model-id", default="MiniMaxAI/MiniMax-H3",
+                  help="Cached Hugging Face repo ID, local snapshot dir, or gs:// URI")
   ap.add_argument("--prompt", default="a red fox trotting through snow")
   ap.add_argument("--sparse-window", type=int, default=0,
                   help="lossy: temporal-window block-sparse attention (same layout and "
@@ -299,6 +301,7 @@ def _load_dit(args, snapshot, mesh, dtype, dit_host, wc):
   `(transformer, trunk, pika, adaln modulation on the host or None)`."""
   import os
   from flax import nnx
+  from ...hub import is_gcs, join_path
   from . import jax_dit as dit
   _wc = wc
   pika = None
@@ -322,8 +325,11 @@ def _load_dit(args, snapshot, mesh, dtype, dit_host, wc):
                for i in range(len(_sv) - 1)]
   _dc = None
   if _wc:
+    _pa = args.pika_adapter or ""
+    _pa_tag = (_pa.rstrip("/").rsplit("/", 1)[-1] if is_gcs(_pa)
+               else os.path.basename(os.path.normpath(_pa)))
     _dc = os.path.join(_wc, "dit_" + "_".join(filter(None, [
-        trunk, os.path.basename(os.path.normpath(args.pika_adapter or "")) or "base",
+        trunk, _pa_tag or "base",
         "int8" if args.int8_weights else "",
         f"adaln{len(_levels)}" if _levels is not None else "",
         "bf16w" if args.bf16_weights else ""])))
@@ -338,9 +344,10 @@ def _load_dit(args, snapshot, mesh, dtype, dit_host, wc):
     if _dc:
       dit.CACHE_WRITE["dir"] = _dc
     # Only when building: a cached start then needs no transformer shard.
+    trunk_dir = join_path(snapshot, trunk)
     if _levels is not None:
-      adaln_temb = dit.host_temb(os.path.join(snapshot, trunk), _levels)
-    dit.load_transformer(transformer, os.path.join(snapshot, trunk),
+      adaln_temb = dit.host_temb(trunk_dir, _levels)
+    dit.load_transformer(transformer, trunk_dir,
                          mesh=mesh, memory_kind=dit_host,
                          round_bf16=args.bf16_weights, lora=lora,
                          int8=args.int8_weights, adaln_temb=adaln_temb)
@@ -495,7 +502,10 @@ def main():
           f"(mesh={dict(mesh.shape)})  dtype={args.dtype}"
           f"  offload={args.offload}", flush=True)
 
-  snapshot = dit.find_snapshot()
+  from ...hub import join_path, resolve_snapshot, stage_metadata
+
+  snapshot = resolve_snapshot(args.model_id)
+  meta_dir = stage_metadata(snapshot)
   began = time.perf_counter()
   # Host-resident weights are the only way this fits a v6e-1 or a v5e.
   # Offloading and sharding are independent: weights keep their usual mesh
@@ -537,8 +547,9 @@ def main():
   # -- text ------------------------------------------------------------
   from transformers import AutoTokenizer
 
-  text_dir = os.path.join(snapshot, "text_encoder")
-  tokenizer = AutoTokenizer.from_pretrained(os.path.join(snapshot, "tokenizer"))
+  text_dir = join_path(snapshot, "text_encoder")
+  tokenizer = AutoTokenizer.from_pretrained(
+      os.path.join(meta_dir, "tokenizer"), local_files_only=True)
   # Abstract, not concrete: a concrete build would allocate 24 GiB of zeros
   # on chip 0 before any weight is read.
   encoder, cfg_text = jtext.build(text_dir, dtype=dtype, abstract=True)
@@ -754,18 +765,17 @@ def main():
   import torch as _torch
   tgen = _torch.Generator().manual_seed(args.seed)
   if args.reference:
-    import glob as _glob
-    from ...safetensors_io import safe_open as _safe_open
+    from ...safetensors_io import stream_matching as _stream_matching
     import torch as _torch
 
     began_enc = time.perf_counter()
-    vae_dir = os.path.join(snapshot, "vae")
-    _params = {}
-    for shard in sorted(_glob.glob(os.path.join(vae_dir, "*.safetensors"))):
-      with _safe_open(shard, framework="pt") as reader:
-        for k in reader.keys():
-          if k.startswith(("encoder.", "quant_conv.")):
-            _params[k] = reader.get_tensor(k).to(_torch.float32).numpy()
+    vae_dir = join_path(snapshot, "vae")
+    _params = {
+        k: val.to(_torch.float32).numpy().copy()
+        for k, val in _stream_matching(
+            vae_dir, lambda k: k.startswith(("encoder.", "quant_conv.")),
+            framework="pt")
+    }
     _ecfg = jvae.encoder_config(vae_dir)
     _enc = jvae.Encoder3d(dtype=jnp.float32, rngs=nnx.Rngs(0), **_ecfg)
     jvae.load_encoder(_enc, _params, mesh=mesh,
@@ -788,7 +798,7 @@ def main():
         return nnx.merge(_qg, qs)(nnx.merge(_eg, es)(tile))
 
     import json as _json
-    with open(os.path.join(vae_dir, "config.json")) as f:
+    with open(os.path.join(meta_dir, "vae", "config.json")) as f:
       _vcfg = _json.load(f)
     _ENC_ONE[0] = _encode_one
     # Whole-encode jit (DT_ENC_JIT, on by default): 2.8 -> 0.5 s for a
@@ -944,7 +954,7 @@ def main():
       # 1 chunk: 1.0 s, c915).
       args.decode_chunk_batch = 4
       os.environ["DT_DECODE_CHUNK_BATCH"] = "4"
-    agnes_moe.install(transformer, args.moe, os.path.join(snapshot, trunk), mesh)
+    agnes_moe.install(transformer, args.moe, join_path(snapshot, trunk), mesh)
   _pv_fp8_opt = args.pv_fp8 or os.environ.get("DT_PV_FP8") == "1"
   _qk_fp8_opt = args.qk_fp8 or os.environ.get("DT_QK_FP8") == "1"
   dit.optimize_for_inference(
@@ -1613,27 +1623,25 @@ def main():
       decoder = nnx.eval_shape(
           lambda: jvae.ViTDecoder(**jvae.CONFIG, dtype=dec_dtype,
                                   rngs=nnx.Rngs(0)))
-      from ...safetensors_io import safe_open
-      import glob as _glob
+      from ...safetensors_io import stream_matching
 
       # The reference decodes `decoder(post_quant_conv(z))`; skipping
       # post_quant_conv silently breaks real-weight output.
       post_q = jvae.PostQuantConv(jvae.CONFIG["in_channels"], dtype=dec_dtype,
                                   rngs=nnx.Rngs(0))
       params, pq_seen = {}, 0
-      for shard in sorted(_glob.glob(os.path.join(snapshot, "vae",
-                                                  "*.safetensors"))):
-        with safe_open(shard, framework="flax") as reader:
-          for k in reader.keys():
-            if k.startswith("decoder."):
-              params[k] = reader.get_tensor(k)
-            elif k.startswith("post_quant_conv."):
-              leaf = getattr(post_q, k.split(".")[-1])
-              leaf.value = _put_rep(
-                  np.asarray(reader.get_tensor(k),
-                             dtype=jnp.dtype(leaf.value.dtype)).reshape(
-                                 leaf.value.shape))
-              pq_seen += 1
+      for k, val in stream_matching(
+          join_path(snapshot, "vae"),
+          lambda k: k.startswith(("decoder.", "post_quant_conv.")),
+          framework="flax"):
+        if k.startswith("decoder."):
+          params[k] = val
+        else:
+          leaf = getattr(post_q, k.split(".")[-1])
+          leaf.value = _put_rep(
+              np.asarray(val, dtype=jnp.dtype(leaf.value.dtype)).reshape(
+                  leaf.value.shape))
+          pq_seen += 1
       if pq_seen != 2:
         raise ValueError(f"post_quant_conv should have 2 tensors, read {pq_seen}")
       # DT_DECODE_TILE_SHARD=1 (default): replicate decoder weights and shard
@@ -1660,7 +1668,7 @@ def main():
     # Un-normalise the latents before decoding, as the reference does.
     import json as _json
 
-    with open(os.path.join(snapshot, "vae", "config.json")) as f:
+    with open(os.path.join(meta_dir, "vae", "config.json")) as f:
       vae_cfg = _json.load(f)
     lat_mean = _put_rep(
         np.asarray(vae_cfg["latents_mean"], np.float32).reshape(1, -1, 1, 1, 1),

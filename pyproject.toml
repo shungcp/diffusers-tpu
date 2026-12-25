@@ -8,6 +8,9 @@ requires-python = ">=3.12"
 # Backend-specific, pinned environments live in requirements/*.txt.
 dependencies = ["diffusers", "transformers>=5.17", "huggingface-hub", "numpy"]
 
+[project.optional-dependencies]
+gcs = ["runai-model-streamer[gcs]>=0.18.1"]
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

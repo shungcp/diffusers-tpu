@@ -30,6 +30,10 @@ Newest first. Each entry links a date to what changed.
 
 最新的在最上面。每条记录写明日期和变化。
 
+- **2026-12-25** — **Direct `gs://` checkpoint streaming for MiniMax-H3 and MiniMax-H3-Image.** The JAX, torch_tpu and torchax H3 pipelines now accept `--model-id gs://...` (and flat local snapshot directories) without GCSFuse, streaming safetensors via the optional `runai-model-streamer[gcs]>=0.18.1` extra. On multi-rank torch_tpu, local rank 0 downloads each shard once per host, shares it through a ~2 GiB unlinked `/dev/shm` `mmap` buffer coordinated with `gloo`, and slices TP weights on load; `DT_AOT_PERSIST` keys stay shared with local runs. Verified bit-identical to local weights (video, audio and images, same steady-state inference speed) on v6e-8 for H3 video and H3-Image with `runai-model-streamer 0.18.1` (`jax 0.12.1`, `torch-tpu 0.3.0`, `torch 2.15.0+cpu`, `libtpu 0.0.55`). `jax_server`, Pika-H3-Flex and Agnes-Video-H3-MoE are also wired for `gs://` (not yet live-tested, along with v7x-8); other model families still load from local paths. Usage is in [Setup](#setup--安装), and tuning knobs are in [docs/jax_h3_env.md](docs/jax_h3_env.md) and [docs/torch_tpu_h3_env.md](docs/torch_tpu_h3_env.md).
+
+  **2026-12-25** — **MiniMax-H3 与 MiniMax-H3-Image 支持直接从 `gs://` 流式加载权重。** JAX、torch_tpu 和 torchax 三套 H3 pipeline 现已支持 `--model-id gs://...`（以及扁平本地快照目录），无需 GCSFuse，通过可选依赖 `runai-model-streamer[gcs]>=0.18.1` 直接流式读取 safetensors。多 rank 的 torch_tpu 由每台主机的 local rank 0 只下载一次，经 `gloo` 协调的约 2 GiB 即时 unlink `/dev/shm` `mmap` 缓冲共享，并在加载时按 TP 切分；`DT_AOT_PERSIST` 缓存键与本地运行共用。已在 v6e-8 上对 H3 视频与 H3-Image 验证与本地权重逐位一致（画面、音频与图片，稳态推理速度一致），测于 `runai-model-streamer 0.18.1`（`jax 0.12.1`、`torch-tpu 0.3.0`、`torch 2.15.0+cpu`、`libtpu 0.0.55`）。`jax_server`、Pika-H3-Flex 与 Agnes-Video-H3-MoE 也已接入 `gs://`（与 v7x-8 一样尚待真机实测）；其他模型目前仍从本地路径加载。用法见 [安装](#setup--安装)，环境变量见 [docs/jax_h3_env.md](docs/jax_h3_env.md) 与 [docs/torch_tpu_h3_env.md](docs/torch_tpu_h3_env.md)。
+
 - **2026-12-24** — **MiniMax-H3-Image `--ulysses` and `torch_tpu` 4K parity on v6e-8.** Opt-in `--ulysses` replicates DiT weights across all 8 chips and swaps TP8 all-reduces for overlapped all-to-all. With `--int8 --text-int8` (so all 50 blocks fit in 32 GiB HBM), 4736x3552 drops to 1.22 s on JAX and 1.23 s on torch_tpu (denoise 1.14 s on both), 2048x2048 drops to 0.29 s and 0.31 s, and 4096x4096 editing drops to 1.93 s and 2.01 s; in BF16, partially replicated JAX reaches 1.80 s (1.70 s with `--text-int8`). On TP8, opt-in Q-slab and a compiled outer shell bring torch_tpu 4K from 2.63 to 2.11 s BF16 (2.06 s `--int8`). Also adds opt-in `DT_TT_FP8_JAX_OP=1` to route torch_tpu FP8 matmuls directly through `lax.dot_general` on `libtpu 0.0.55` (v7x-8 runs pending); measured on `libtpu 0.0.55`, `jax 0.12.1`, and `torch-tpu 0.3.0` (`torch 2.15.0+cpu`). Commands, flags and quality scores are in the [v6e guide](docs/tpu_v6e.md#41-replicated-weight-ulysses-8--torch_tpu-4k-parity-2026-12-24--权重复制-ulysses-8-与-torch_tpu-4k-追平).
 
   **2026-12-24** — **v6e-8 上 MiniMax-H3-Image 支持 `--ulysses`，`torch_tpu` 4K 追平 JAX。** 可选的 `--ulysses` 将 DiT 权重复制到 8 个 chip，把 TP8 的 all-reduce 换成可重叠的 all-to-all。配合 `--int8 --text-int8`（让全部 50 层放进 32 GiB HBM），4736x3552 在 JAX 和 torch_tpu 上分别降到 1.22 秒和 1.23 秒（去噪均为 1.14 秒），2048x2048 降到 0.29 秒和 0.31 秒，4096x4096 编辑降到 1.93 秒和 2.01 秒；BF16 下 JAX 部分层复制可达 1.80 秒（加 `--text-int8` 为 1.70 秒）。TP8 模式下，可选的 Q-slab 与编译首尾外壳把 torch_tpu 4K 从 2.63 降到 2.11 秒 BF16（`--int8` 2.06 秒）。同时新增可选的 `DT_TT_FP8_JAX_OP=1`，在 `libtpu 0.0.55` 下让 torch_tpu FP8 矩阵乘直接走 `lax.dot_general`（v7x-8 实测待补）；测于 `libtpu 0.0.55`、`jax 0.12.1`、`torch-tpu 0.3.0`（`torch 2.15.0+cpu`）。命令、参数与画质指标见 [v6e 指南](docs/tpu_v6e.md#41-replicated-weight-ulysses-8--torch_tpu-4k-parity-2026-12-24--权重复制-ulysses-8-与-torch_tpu-4k-追平)。
@@ -591,6 +595,17 @@ The torch_tpu backend needs its own environment with Python 3.14: `requirements/
 
 torch_tpu 后端需要单独的 Python 3.14 环境:`requirements/torchtpu.txt`。
 
+To stream MiniMax-H3 or MiniMax-H3-Image weights straight from a same-region GCS bucket (no GCSFuse, no local Hugging Face copy), install the optional `gcs` extra in either environment and pass `--model-id gs://...`. Only configs, tokenizers, index files and the video `audio_vae` (~605 MB) are cached locally; on torch_tpu, weights are downloaded once per host and sliced on load. Other models still require local weights, and `--reference` / `--out` stay local paths. See [docs/jax_h3_env.md](docs/jax_h3_env.md) and [docs/torch_tpu_h3_env.md](docs/torch_tpu_h3_env.md) for `DT_GCS_*` and memory-limit settings.
+
+若要直接从同区域 GCS bucket 流式加载 MiniMax-H3 或 MiniMax-H3-Image 权重（无需 GCSFuse，也不必保留本地 Hugging Face 副本），在对应环境安装可选的 `gcs` 依赖并传入 `--model-id gs://...`。本地仅缓存配置、tokenizer、索引文件和视频 `audio_vae`（约 605 MB）；torch_tpu 下每台主机只下载一次并在加载时按 TP 切分。其他模型目前仍需本地权重，`--reference` 和 `--out` 保持本地路径。`DT_GCS_*` 与内存上限参数见 [docs/jax_h3_env.md](docs/jax_h3_env.md) 与 [docs/torch_tpu_h3_env.md](docs/torch_tpu_h3_env.md)。
+
+```bash
+pip install --extra-index-url https://download.pytorch.org/whl/cpu "runai-model-streamer[gcs]>=0.18.1"
+bash scripts/run_h3_jax.sh t2va --model-id gs://my-bucket/models/MiniMax-H3 --prompt "..."
+bash scripts/run_h3_image_jax.sh --model-id gs://my-bucket/models/MiniMax-H3-Image \
+  --text-model-id gs://my-bucket/models/MiniMax-H3 --size 2048x2048 --prompt "..."
+```
+
 ---
 
 ## Run MiniMax-H3 / 运行 MiniMax-H3
@@ -711,9 +726,9 @@ A reference reused across requests is preprocessed and VAE-encoded once (a repea
 
 同一张参考图被多个请求复用时,预处理与 VAE 编码只做一次(v6e-8 上重复编辑 1.23 -> 1.10 秒,输出不变)。参考图编码按 tile 数编译(`--enc-tile-bucket 32`),不再按图像尺寸。新的参考图形状仍要编译一次视觉塔与 transformer(v6e-8 上约 80–120 秒,磁盘缓存供之后的进程复用)。v6e-8 上新形状约 10–20 秒编译完(原来 80–120 秒):各程序并行编译(`--parallel-compile`);transformer、文本与视觉各层改为对堆叠权重的 scan,每个只编译一层(`--scan-layers`,8 个及以上 chip 时开启;HBM 多一份这些权重,每个请求慢约 1–2%);每个程序单独设 scoped VMEM 上限,不用脚本的 64 MiB——上限装得下整块激活作为一个分块时,后端会多生成一个这样的版本再丢弃(2048x2048 文生图 step 29 -> 9 秒、每请求 0.632 -> 0.599 秒;文本+视觉塔 19 -> 7 秒;参考图编码 24 -> 8 秒;可用 `DT_STEP_VMEM_KIB`、`DT_TV_VMEM_KIB`、`DT_ENC_VMEM_KIB` 覆盖,后两者设 `0` 沿用全局值)。激活超过 64 MiB 的新形状(4736x3552、长编辑)先用 32 MiB 的 step 程序立即服务,同时后台编译更快的 64 MiB 程序,编好后切换(`DT_STEP_FAST_KIB`,`0` 关闭;7040 行编辑首个请求 21.6 -> 17.7 秒)。若希望更多参考图形状共用程序,可用更粗的补齐,每个编辑请求约慢 8%:`--text-bucket-edit 512 --ref-bucket 1024 --vision-bucket 1024`(默认 64 / 512 / 关,每个请求保持全速)。
 
-The text encoder is the same file as MiniMax-H3's (the Hub deduplicates it), and the prompt is used verbatim.
+The text encoder is the same file as MiniMax-H3's (the Hub deduplicates it), and the prompt is used verbatim. When loading from a `gs://` prefix or local directory that omits `text_encoder/` weights, pass `--text-model-id` pointing at MiniMax-H3.
 
-文本编码器与 MiniMax-H3 是同一个文件(Hub 会去重),提示词原样使用。
+文本编码器与 MiniMax-H3 是同一个文件(Hub 会去重),提示词原样使用。若从省略了 `text_encoder/` 权重的 `gs://` 路径或本地目录加载，请用 `--text-model-id` 指向 MiniMax-H3。
 
 ---
 

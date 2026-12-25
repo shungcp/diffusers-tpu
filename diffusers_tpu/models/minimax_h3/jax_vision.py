@@ -24,7 +24,6 @@ The checkpoint keeps the tower under `model.visual.` inside
 shards, so the vision tower can be fetched without the other 62 GiB.
 """
 
-import glob
 import json
 import os
 
@@ -43,7 +42,9 @@ SHARD = "model-00014-of-00014.safetensors"
 
 def config_from(text_encoder_dir):
   """Read the tower's shape off the checkpoint rather than assuming it."""
-  with open(os.path.join(text_encoder_dir, "config.json")) as f:
+  from ...hub import stage_metadata
+
+  with open(os.path.join(stage_metadata(text_encoder_dir), "config.json")) as f:
     cfg = json.load(f)["vision_config"]
   out = dict(qwen_vision.DEFAULTS)
   out.update(
@@ -78,9 +79,9 @@ def load(model, text_encoder_dir, mesh=None, spec_fn=None, place=None,
   error rather than a warning, to catch silently skipped weights.
   """
   from jax.sharding import NamedSharding
-  from ...safetensors_io import safe_open
+  from ...safetensors_io import list_shards, stream_matching
 
-  shards = sorted(glob.glob(os.path.join(text_encoder_dir, "*.safetensors")))
+  shards = list_shards(text_encoder_dir)
   if not shards:
     raise FileNotFoundError(f"no safetensors in {text_encoder_dir}")
 
@@ -98,32 +99,30 @@ def load(model, text_encoder_dir, mesh=None, spec_fn=None, place=None,
 
   if (place is None
       and mesh is not None and spec_fn is not None):
-    return _load_parallel(model, shards, mesh, spec_fn, memory_kind, resolve)
+    return _load_parallel(model, shards, mesh, spec_fn, memory_kind, resolve,
+                          text_encoder_dir=text_encoder_dir)
 
   from ...distributed import make_global_array
 
   loaded = 0
-  for shard in shards:
-    with safe_open(shard, framework="flax") as reader:
-      for key in reader.keys():
-        if not key.startswith(PREFIX):
-          continue
-        name = key[len(PREFIX):]
-        param = resolve(name)
-        want = param.value if hasattr(param, "value") else param[...]
-        value = reader.get_tensor(key).astype(want.dtype).reshape(want.shape)
-        if place is not None:
-          value = make_global_array(value, place)
-        elif mesh is not None and spec_fn is not None:
-          value = make_global_array(
-              value,
-              NamedSharding(mesh, spec_fn(name.split("."), value.ndim),
-                            memory_kind=memory_kind))
-        if hasattr(param, "value"):
-          param.value = value
-        else:
-          param[...] = value
-        loaded += 1
+  for key, value in stream_matching(
+      text_encoder_dir, lambda k: k.startswith(PREFIX), framework="flax"):
+    name = key[len(PREFIX):]
+    param = resolve(name)
+    want = param.value if hasattr(param, "value") else param[...]
+    value = value.astype(want.dtype).reshape(want.shape)
+    if place is not None:
+      value = make_global_array(value, place)
+    elif mesh is not None and spec_fn is not None:
+      value = make_global_array(
+          value,
+          NamedSharding(mesh, spec_fn(name.split("."), value.ndim),
+                        memory_kind=memory_kind))
+    if hasattr(param, "value"):
+      param.value = value
+    else:
+      param[...] = value
+    loaded += 1
 
   expected = len(jax.tree.leaves(nnx.state(model, nnx.Param)))
   if loaded != expected:
@@ -131,7 +130,8 @@ def load(model, text_encoder_dir, mesh=None, spec_fn=None, place=None,
   return loaded
 
 
-def _load_parallel(model, shards, mesh, spec_fn, memory_kind, resolve):
+def _load_parallel(model, shards, mesh, spec_fn, memory_kind, resolve,
+                   text_encoder_dir=None):
   """Parallel version of `load`.
 
   All 351 tensors live in one shard, so work is split per tensor across 16
@@ -144,40 +144,52 @@ def _load_parallel(model, shards, mesh, spec_fn, memory_kind, resolve):
   import torch
   from jax.sharding import NamedSharding
   from ...distributed import make_global_array
-  from ...safetensors_io import safe_open
-
-  keys = []
-  for shard in shards:
-    with safe_open(shard, framework="pt") as reader:
-      keys += [(shard, k) for k in reader.keys() if k.startswith(PREFIX)]
+  from ...hub import is_gcs
+  from ...safetensors_io import safe_open, select_shards, stream_tensors
 
   def want_of(param):
     return param.value if hasattr(param, "value") else param[...]
 
-  def work(chunk):
-    out = []
-    readers = {}
-    try:
-      for shard, key in chunk:
-        if shard not in readers:
-          readers[shard] = safe_open(shard, framework="pt").__enter__()
-        name = key[len(PREFIX):]
-        want = want_of(resolve(name))
-        t = readers[shard].get_tensor(key)
-        arr = (t.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
-               if t.dtype == torch.bfloat16 else t.numpy())
-        arr = arr.astype(np.dtype(want.dtype), copy=False).reshape(want.shape)
-        out.append((name, make_global_array(arr, NamedSharding(
-            mesh, spec_fn(name.split("."), arr.ndim), memory_kind=memory_kind))))
-    finally:
-      for r in readers.values():
-        r.__exit__(None, None, None)
-    return out
+  def one_tensor(key, t):
+    name = key[len(PREFIX):]
+    want = want_of(resolve(name))
+    arr = (t.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+           if t.dtype == torch.bfloat16 else t.numpy())
+    arr = arr.astype(np.dtype(want.dtype), copy=False).reshape(want.shape)
+    return (name, make_global_array(arr, NamedSharding(
+        mesh, spec_fn(name.split("."), arr.ndim), memory_kind=memory_kind)))
 
-  n = 16
-  chunks = [keys[i::n] for i in range(n)]
-  with cf.ThreadPoolExecutor(max_workers=n) as ex:
-    results = list(ex.map(work, chunks))
+  if is_gcs(shards[0]):
+    from .jax_dit import _map_bounded
+    needed, names = select_shards(
+        text_encoder_dir, shards, lambda k: k.startswith(PREFIX))
+    workers = int(os.environ.get("DT_LOAD_THREADS", "4"))
+    results = [_map_bounded(
+        stream_tensors(needed, framework="pt", tensor_names=names),
+        one_tensor, workers)]
+  else:
+    keys = []
+    for shard in shards:
+      with safe_open(shard, framework="pt") as reader:
+        keys += [(shard, k) for k in reader.keys() if k.startswith(PREFIX)]
+
+    def work(chunk):
+      out = []
+      readers = {}
+      try:
+        for shard, key in chunk:
+          if shard not in readers:
+            readers[shard] = safe_open(shard, framework="pt").__enter__()
+          out.append(one_tensor(key, readers[shard].get_tensor(key)))
+      finally:
+        for r in readers.values():
+          r.__exit__(None, None, None)
+      return out
+
+    n = 16
+    chunks = [keys[i::n] for i in range(n)]
+    with cf.ThreadPoolExecutor(max_workers=n) as ex:
+      results = list(ex.map(work, chunks))
   loaded = 0
   for out in results:
     for name, value in out:

@@ -29,6 +29,15 @@ def _divide(a, b):
   return a // b
 
 
+def _slice_column_tensor(t, rank, world, halves=1):
+  per = _divide(t.shape[0], halves)
+  piece = _divide(per, world)
+  return torch.cat([
+      t[h * per + rank * piece: h * per + (rank + 1) * piece]
+      for h in range(halves)
+  ])
+
+
 def _column(linear, rank, world, *, halves=1):
   """Keep this rank's slice of the output features.
 
@@ -37,32 +46,31 @@ def _column(linear, rank, world, *, halves=1):
   gate and rank 1 all of the up, which is not the same function. Each
   half is sliced separately and the pieces re-joined.
   """
-  out, _ = linear.weight.shape
-  per = _divide(out, halves)
-  piece = _divide(per, world)
-  rows = torch.cat([
-      linear.weight.data[h * per + rank * piece: h * per + (rank + 1) * piece]
-      for h in range(halves)
-  ])
+  if getattr(linear, "_dt_tp_spec", None) is not None:
+    return
+  rows = _slice_column_tensor(linear.weight.data, rank, world, halves=halves)
   linear.weight.data = rows
   if linear.bias is not None:
-    linear.bias.data = torch.cat([
-        linear.bias.data[h * per + rank * piece: h * per + (rank + 1) * piece]
-        for h in range(halves)
-    ])
+    linear.bias.data = _slice_column_tensor(
+        linear.bias.data, rank, world, halves=halves)
   linear.out_features = rows.shape[0]
+  linear._dt_tp_spec = ("col", rank, world, halves)
 
 
 def _row(linear, rank, world, all_reduce):
   """Keep this rank's slice of the input features and sum the outputs."""
-  _, inp = linear.weight.shape
-  piece = _divide(inp, world)
-  linear.weight.data = linear.weight.data[:, rank * piece:(rank + 1) * piece]
-  linear.in_features = piece
-  # The bias must not be added once per rank.
-  if linear.bias is not None and rank != 0:
-    linear.bias.data = torch.zeros_like(linear.bias.data)
-  linear.register_forward_hook(lambda _m, _i, out: all_reduce(out))
+  if getattr(linear, "_dt_tp_spec", None) is None:
+    _, inp = linear.weight.shape
+    piece = _divide(inp, world)
+    linear.weight.data = linear.weight.data[:, rank * piece:(rank + 1) * piece]
+    linear.in_features = piece
+    # The bias must not be added once per rank.
+    if linear.bias is not None and rank != 0:
+      linear.bias.data = torch.zeros_like(linear.bias.data)
+    linear._dt_tp_spec = ("row", rank, world)
+  if all_reduce is not None and not getattr(linear, "_dt_tp_hooked", False):
+    linear.register_forward_hook(lambda _m, _i, out: all_reduce(out))
+    linear._dt_tp_hooked = True
 
 
 def _adaln(module, rank, world, all_gather):
@@ -87,13 +95,21 @@ def _adaln(module, rank, world, all_gather):
   """
   linear = module.linear
   _column(linear, rank, world)
-  linear.register_forward_hook(
-      lambda _m, _i, out: all_gather(out, dim=-1)
-  )
+  if all_gather is not None and not getattr(linear, "_dt_tp_hooked", False):
+    linear.register_forward_hook(
+        lambda _m, _i, out: all_gather(out, dim=-1)
+    )
+    linear._dt_tp_hooked = True
 
 
-def shard_transformer(transformer, rank, world, all_reduce, all_gather=None):
-  """Slice every block of a stock H3 transformer across `world` ranks."""
+def shard_transformer(transformer, rank, world, all_reduce, all_gather=None, *,
+                      shard_adaln=False):
+  """Slice every block of a stock H3 transformer across `world` ranks.
+
+  Idempotent when called first on a meta model with `all_reduce=None` (to
+  pre-slice shapes before streaming weights) and again after `init_parallel_2d`
+  to attach the collective forward hooks.
+  """
   if world == 1:
     return 0
   done = 0
@@ -102,9 +118,11 @@ def shard_transformer(transformer, rank, world, all_reduce, all_gather=None):
     for name in ("to_q", "to_k", "to_v"):
       _column(getattr(attn, name), rank, world)
     _row(attn.to_out[0], rank, world, all_reduce)
-    attn.heads = _divide(attn.heads, world)
-    if hasattr(attn, "inner_dim"):
-      attn.inner_dim = _divide(attn.inner_dim, world)
+    if not getattr(attn, "_dt_tp_sliced", False):
+      attn.heads = _divide(attn.heads, world)
+      if hasattr(attn, "inner_dim"):
+        attn.inner_dim = _divide(attn.inner_dim, world)
+      attn._dt_tp_sliced = True
     # `ff` is diffusers' FeedForward with activation_fn="swiglu":
     # net[0] is the activation holding the projection, net[2] the
     # output linear.
@@ -113,7 +131,8 @@ def shard_transformer(transformer, rank, world, all_reduce, all_gather=None):
     if proj is not None:
       _column(proj, rank, world, halves=2)
     _row(block.ff.net[2], rank, world, all_reduce)
-    if all_gather is not None and getattr(block, "adaln_proj", None) is not None:
+    if ((all_gather is not None or shard_adaln)
+        and getattr(block, "adaln_proj", None) is not None):
       _adaln(block.adaln_proj, rank, world, all_gather)
     done += 1
   return done
@@ -652,6 +671,32 @@ def _make_collectives(group_size: int, device_group, group_name: str):
   return _all_reduce, _all_gather
 
 
+def _resolve_dp_size(world: int, local_world: int, dp_size: int | None) -> int:
+  if dp_size is not None:
+    return int(dp_size)
+  if world > 8:
+    if 0 < local_world <= 8 and world % local_world == 0:
+      return world // local_world
+    if world % 8 == 0:
+      return world // 8
+  return 1
+
+
+def peek_tp_rank_size(dp_size: int | None = None) -> tuple[int, int]:
+  """Return `(tp_rank, tp_size)` from env without initializing `tpu_dist`."""
+  if _PARALLEL_2D_STATE is not None and (
+      dp_size is None or int(dp_size) == _PARALLEL_2D_STATE["dp_size"]):
+    return _PARALLEL_2D_STATE["tp_rank"], _PARALLEL_2D_STATE["tp_size"]
+  rank = int(os.environ.get("RANK", "0"))
+  world = int(os.environ.get("WORLD_SIZE", "1"))
+  local_world = int(os.environ.get("LOCAL_WORLD_SIZE", str(world)) or str(world))
+  outer = _resolve_dp_size(world, local_world, dp_size)
+  if world % outer != 0:
+    raise AssertionError(f"outer_size={outer} must divide WORLD_SIZE={world}")
+  inner = world // max(1, min(outer, world))
+  return rank % inner, inner
+
+
 def init_parallel_2d(dp_size: int | None = None) -> dict:
   """Initialize a 2D ``(dp, tp)`` ``tpu_dist`` process mesh, keeping ``tp`` intra-host.
 
@@ -673,18 +718,7 @@ def init_parallel_2d(dp_size: int | None = None) -> dict:
 
   world = int(os.environ.get("WORLD_SIZE", "1"))
   local_world = int(os.environ.get("LOCAL_WORLD_SIZE", str(world)) or str(world))
-  if dp_size is None:
-    if world > 8:
-      if 0 < local_world <= 8 and world % local_world == 0:
-        outer = world // local_world
-      elif world % 8 == 0:
-        outer = world // 8
-      else:
-        outer = 1
-    else:
-      outer = 1
-  else:
-    outer = int(dp_size)
+  outer = _resolve_dp_size(world, local_world, dp_size)
 
   mesh2d = _init_tpu_dist_2d(outer_size=outer, require_exact=True)
   global_rank = mesh2d["rank"]
@@ -791,6 +825,69 @@ def shard_text_encoder(encoder, rank, world, all_reduce, verbose=print):
     return n
   verbose("  [shard-text] layer stack not found", flush=True)
   return 0
+
+
+def find_text_layers(encoder):
+  """Return the Qwen3-VL decoder layer `ModuleList`, or `None`."""
+  for attr in ("model.language_model.layers", "language_model.layers",
+               "model.layers", "layers"):
+    node = encoder
+    try:
+      for part in attr.split("."):
+        node = getattr(node, part)
+      return node
+    except AttributeError:
+      continue
+  return None
+
+
+def prepare_text_gather(encoder, rank, world):
+  """Pre-slice meta text-layer params for `LayerwiseOffloadManager.gather`."""
+  if world <= 1:
+    return 0
+  layers = find_text_layers(encoder)
+  if layers is None:
+    return 0
+  count = 0
+  for layer in layers:
+    for module in layer.modules():
+      for attr, param in list(module.named_parameters(recurse=False)):
+        if (param.dim() >= 1 and param.shape[0] % world == 0
+            and param.numel() * param.element_size() >= (1 << 20)):
+          full = torch.Size(param.shape)
+          n = param.shape[0] // world
+          param.data = param.data[rank * n:(rank + 1) * n]
+          gspec = getattr(module, "_dt_gather_spec", None)
+          if gspec is None:
+            gspec = {}
+            module._dt_gather_spec = gspec
+          gspec[attr] = (rank, world, full)
+          count += 1
+  return count
+
+
+def slice_tp_tensor(model, name, tensor):
+  """Slice a full checkpoint tensor to match a pre-sharded meta module."""
+  mod_name, _, attr = name.rpartition(".")
+  mod = model.get_submodule(mod_name) if mod_name else model
+  spec = getattr(mod, "_dt_tp_spec", None)
+  if spec is not None:
+    if spec[0] == "col" and attr in ("weight", "bias"):
+      _, rank, world, halves = spec
+      return _slice_column_tensor(tensor, rank, world, halves=halves)
+    if spec[0] == "row":
+      _, rank, world = spec
+      if attr == "weight":
+        piece = _divide(tensor.shape[1], world)
+        return tensor[:, rank * piece:(rank + 1) * piece].contiguous()
+      if attr == "bias" and rank != 0:
+        return torch.zeros_like(tensor)
+  gspec = getattr(mod, "_dt_gather_spec", None)
+  if gspec is not None and attr in gspec:
+    rank, world, _ = gspec[attr]
+    n = _divide(tensor.shape[0], world)
+    return tensor[rank * n:(rank + 1) * n].clone()
+  return tensor
 
 
 class Int8WeightLinear(torch.nn.Module):

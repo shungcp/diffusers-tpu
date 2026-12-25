@@ -2057,12 +2057,15 @@ def load_lora(adapter_dir):
   import json
   import os
 
-  from safetensors.torch import load_file
+  from ...hub import join_path, stage_metadata
+  from ...safetensors_io import load_file
 
-  with open(os.path.join(adapter_dir, "manifest.json")) as f:
+  meta_dir = stage_metadata(adapter_dir)
+  with open(os.path.join(meta_dir, "manifest.json")) as f:
     manifest = json.load(f)
   scale = float(manifest["alpha"]) / float(manifest["rank"])
-  state = load_file(os.path.join(adapter_dir, "adapter.safetensors"))
+  state = load_file(join_path(adapter_dir, "adapter.safetensors"),
+                    framework="pt")
   out = {}
   for key, a in state.items():
     if ".lora_A." not in key:
@@ -2251,17 +2254,23 @@ def host_temb(transformer_dir, levels_per_step, freq_dim=256):
   import os
 
   import numpy as np
+  from ...hub import join_path, stage_metadata
   from ...safetensors_io import safe_open
 
-  index = json.load(open(os.path.join(
-      transformer_dir, "diffusion_pytorch_model.safetensors.index.json")))
-  w = {}
+  meta_dir = stage_metadata(transformer_dir)
+  with open(os.path.join(
+      meta_dir, "diffusion_pytorch_model.safetensors.index.json")) as f:
+    index = json.load(f)
+  by_shard = {}
   for k in ("linear_1.weight", "linear_1.bias", "linear_2.weight",
             "linear_2.bias"):
     key = "time_embedder." + k
-    with safe_open(os.path.join(transformer_dir, index["weight_map"][key]),
-                   framework="np") as r:
-      w[k] = r.get_tensor(key).astype(np.float64)
+    by_shard.setdefault(index["weight_map"][key], []).append((k, key))
+  w = {}
+  for fname, items in by_shard.items():
+    with safe_open(join_path(transformer_dir, fname), framework="np") as r:
+      for k, key in items:
+        w[k] = r.get_tensor(key).astype(np.float64)
   half = freq_dim // 2
   freqs = np.exp(-np.log(10000.0) * np.arange(half, dtype=np.float32) / half)
   out = []
@@ -2311,15 +2320,12 @@ def load_transformer(model, transformer_dir, mesh=None, verbose=False,
   device, which only suits a single chip (jit rejects single-device
   arrays against a multi-device mesh).
   """
-  import glob
-  import os
-
   import jax
   import jax.numpy as jnp
   from flax import nnx
-  from ...safetensors_io import safe_open
+  from ...safetensors_io import list_shards, stream_tensors
 
-  shards = sorted(glob.glob(os.path.join(transformer_dir, "*.safetensors")))
+  shards = list_shards(transformer_dir)
   if not shards:
     raise FileNotFoundError(f"no safetensors in {transformer_dir}")
 
@@ -2338,41 +2344,38 @@ def load_transformer(model, transformer_dir, mesh=None, verbose=False,
     raise NotImplementedError("lora= needs the parallel loader (a mesh)")
 
   loaded = 0
-  for shard in shards:
-    with safe_open(shard, framework="flax") as reader:
-      for key in reader.keys():
-        name = key
-        for old, new in _RENAMES:
-          name = name.replace(old, new)
-        param = resolve(name)
-        # `nnx.eval_shape` leaves each `Param` holding a
-        # `ShapeDtypeStruct`, which is not subscriptable; `.value`
-        # works for both that and a real array.
-        want = param.value if hasattr(param, "value") else param[...]
-        value = reader.get_tensor(key)
-        if round_bf16 and value.dtype == jnp.float32:
-          # Match the torchax backend, whose
-          # `from_pretrained(torch_dtype=torch.bfloat16)` also rounds the
-          # float32 `proj_in` and output heads, so outputs are comparable.
-          value = value.astype(jnp.bfloat16)
-        value = value.astype(want.dtype)
-        value = value.reshape(want.shape)
-        if place is not None:
-          from ...distributed import make_global_array
-          value = make_global_array(value, place)
-        elif mesh is not None:
-          from ...distributed import make_global_array
-          # `memory_kind` may be a callable deciding per tensor, so only as
-          # many weights as needed are offloaded to host memory.
-          kind = memory_kind(name) if callable(memory_kind) else memory_kind
-          value = make_global_array(
-              value, jax.sharding.NamedSharding(mesh, _spec_for(name),
-                                                memory_kind=kind))
-        if hasattr(param, "value"):
-          param.value = value
-        else:
-          param[...] = value
-        loaded += 1
+  for key, value in stream_tensors(shards, framework="flax"):
+    name = key
+    for old, new in _RENAMES:
+      name = name.replace(old, new)
+    param = resolve(name)
+    # `nnx.eval_shape` leaves each `Param` holding a
+    # `ShapeDtypeStruct`, which is not subscriptable; `.value`
+    # works for both that and a real array.
+    want = param.value if hasattr(param, "value") else param[...]
+    if round_bf16 and value.dtype == jnp.float32:
+      # Match the torchax backend, whose
+      # `from_pretrained(torch_dtype=torch.bfloat16)` also rounds the
+      # float32 `proj_in` and output heads, so outputs are comparable.
+      value = value.astype(jnp.bfloat16)
+    value = value.astype(want.dtype)
+    value = value.reshape(want.shape)
+    if place is not None:
+      from ...distributed import make_global_array
+      value = make_global_array(value, place)
+    elif mesh is not None:
+      from ...distributed import make_global_array
+      # `memory_kind` may be a callable deciding per tensor, so only as
+      # many weights as needed are offloaded to host memory.
+      kind = memory_kind(name) if callable(memory_kind) else memory_kind
+      value = make_global_array(
+          value, jax.sharding.NamedSharding(mesh, _spec_for(name),
+                                            memory_kind=kind))
+    if hasattr(param, "value"):
+      param.value = value
+    else:
+      param[...] = value
+    loaded += 1
 
   expected = len(jax.tree.leaves(nnx.state(model, nnx.Param)))
   if loaded != expected:
@@ -2380,6 +2383,43 @@ def load_transformer(model, transformer_dir, mesh=None, verbose=False,
   if verbose:
     print(f"loaded {loaded} tensors from {len(shards)} shards")
   return model
+
+
+def _map_bounded(stream, fn, workers, max_inflight=None):
+  """Apply `fn(key, tensor)` over a stream with bounded in-flight futures.
+
+  `SafetensorsStreamer(..., owned=True)` keeps each yielded CPU tensor alive
+  until dropped; capping `pending` prevents unbounded host RAM when CPU work
+  (LoRA, AdaLN, int8) or H2D lags GCS. `fn` must not call multi-host `jax.jit`
+  because stream completion order is non-deterministic across hosts.
+  """
+  import concurrent.futures as cf
+
+  workers = max(1, int(workers))
+  cap = max(1, int(max_inflight)) if max_inflight is not None else workers * 2
+  out = []
+  pending = set()
+  close = getattr(stream, "close", None)
+  try:
+    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+      try:
+        for key, val in stream:
+          pending.add(ex.submit(fn, key, val))
+          del val
+          if len(pending) >= cap:
+            done, pending = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
+            for fut in done:
+              out.append(fut.result())
+        for fut in cf.as_completed(pending):
+          out.append(fut.result())
+      except BaseException:
+        for fut in pending:
+          fut.cancel()
+        raise
+  finally:
+    if close is not None:
+      close()
+  return out
 
 
 def _load_transformer_parallel(model, shards, mesh, memory_kind, resolve,
@@ -2400,66 +2440,69 @@ def _load_transformer_parallel(model, shards, mesh, memory_kind, resolve,
   import torch
   from flax import nnx
   from ...distributed import make_global_array
-  from ...safetensors_io import safe_open
-
-  want_dtypes = {}
+  from ...hub import is_gcs
+  from ...safetensors_io import safe_open, stream_tensors
 
   def target(name):
     param = resolve(name)
     want = param.value if hasattr(param, "value") else param[...]
     return param, want
 
+  def one_tensor(key, t):
+    name = key
+    for old, new in _RENAMES:
+      name = name.replace(old, new)
+    _, want = target(name)
+    t = _merge_lora(key, t, lora)
+    if key in (lora or {}):
+      merged.append(key)
+    kind = memory_kind(name) if callable(memory_kind) else memory_kind
+    if adaln_temb is not None and ".adaln_proj.linear." in key:
+      b = int(key.split(".")[1])
+      if key.endswith(".weight"):
+        return (name, ("adaln_w", b, _adaln_mods(t, adaln_temb)))
+      return (name, ("adaln_b", b, t.float().numpy().copy()))
+    if int8 and key.startswith("transformer_blocks.") and key.endswith(
+        _INT8_TARGETS):
+      q, sc = _quantize_int8(t)
+      cache_put(name, q.numpy().reshape(want.shape))
+      cache_put(name[:-len("weight")] + "weight_scale", sc.numpy())
+      value = make_global_array(
+          q.numpy().reshape(want.shape),
+          jax.sharding.NamedSharding(mesh, _spec_for(name), memory_kind=kind))
+      s_name = name[:-len("weight")] + "weight_scale"
+      scale = make_global_array(
+          sc.numpy(),
+          jax.sharding.NamedSharding(mesh, _spec_for(s_name), memory_kind=kind))
+      return (name, (value, scale))
+    if t.dtype == torch.bfloat16:
+      arr = t.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+    else:
+      arr = t.numpy()
+    arr = arr.astype(np.dtype(want.dtype), copy=False).reshape(want.shape)
+    cache_put(name, arr)
+    value = make_global_array(
+        arr, jax.sharding.NamedSharding(mesh, _spec_for(name),
+                                        memory_kind=kind))
+    return (name, value)
+
   def one_shard(shard):
-    out = []
     with safe_open(shard, framework="pt") as reader:
-      for key in reader.keys():
-        name = key
-        for old, new in _RENAMES:
-          name = name.replace(old, new)
-        _, want = target(name)
-        t = _merge_lora(key, reader.get_tensor(key), lora)
-        if key in (lora or {}):
-          merged.append(key)
-        kind = memory_kind(name) if callable(memory_kind) else memory_kind
-        if adaln_temb is not None and ".adaln_proj.linear." in key:
-          b = int(key.split(".")[1])
-          if key.endswith(".weight"):
-            out.append((name, ("adaln_w", b, _adaln_mods(t, adaln_temb))))
-          else:
-            out.append((name, ("adaln_b", b, t.float().numpy())))
-          continue
-        if int8 and key.startswith("transformer_blocks.") and key.endswith(
-            _INT8_TARGETS):
-          q, sc = _quantize_int8(t)
-          cache_put(name, q.numpy().reshape(want.shape))
-          cache_put(name[:-len("weight")] + "weight_scale", sc.numpy())
-          value = make_global_array(
-              q.numpy().reshape(want.shape),
-              jax.sharding.NamedSharding(mesh, _spec_for(name), memory_kind=kind))
-          s_name = name[:-len("weight")] + "weight_scale"
-          scale = make_global_array(
-              sc.numpy(),
-              jax.sharding.NamedSharding(mesh, _spec_for(s_name), memory_kind=kind))
-          out.append((name, (value, scale)))
-          continue
-        if t.dtype == torch.bfloat16:
-          arr = t.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
-        else:
-          arr = t.numpy()
-        arr = arr.astype(np.dtype(want.dtype), copy=False).reshape(want.shape)
-        cache_put(name, arr)
-        value = make_global_array(
-            arr, jax.sharding.NamedSharding(mesh, _spec_for(name),
-                                            memory_kind=kind))
-        out.append((name, value))
-    return out
+      return [one_tensor(key, reader.get_tensor(key)) for key in reader.keys()]
 
   merged = []
   # A small host (v5e-1: 47 GB) cannot hold fourteen shards' worth of
   # float32 temporaries at once; DT_LOAD_THREADS bounds them.
-  workers = int(os.environ.get("DT_LOAD_THREADS", len(shards)))
-  with cf.ThreadPoolExecutor(max_workers=workers) as ex:
-    results = list(ex.map(one_shard, shards))
+  if is_gcs(shards[0]):
+    # One SafetensorsStreamer across all shards (its own C++ pool fetches in
+    # parallel); bounded consumer pool handles CPU-only prep + H2D placement.
+    workers = int(os.environ.get("DT_LOAD_THREADS", min(len(shards), 8)))
+    results = [_map_bounded(stream_tensors(shards, framework="pt"),
+                            one_tensor, workers)]
+  else:
+    workers = int(os.environ.get("DT_LOAD_THREADS", len(shards)))
+    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+      results = list(ex.map(one_shard, shards))
   if lora and len(merged) != len(lora):
     raise ValueError(f"LoRA merged into {len(merged)} of {len(lora)} modules")
   if lora:

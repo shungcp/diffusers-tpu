@@ -63,6 +63,8 @@ def find_snapshot(model_id=MODEL_ID):
   honours `HF_HOME` / `HF_HUB_CACHE` and works on a machine that has never
   seen this model.
   """
+  if os.path.isdir(model_id):
+    return model_id
   from huggingface_hub import snapshot_download
 
   return snapshot_download(model_id)

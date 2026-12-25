@@ -156,6 +156,18 @@ def main():
     os.environ.setdefault("DT_TT_ULY_FAST_MASK", "1")
     os.environ.setdefault("DT_SPLASH_SPLIT_Q_TAIL", "1")
 
+  from ..hub import (
+      is_gcs,
+      join_path,
+      local_rank_info,
+      require_runai_gcs,
+      stage_metadata,
+  )
+  if is_gcs(args.model_id) or is_gcs(args.text_model_id):
+    # Fail fast on missing [gcs] deps and resolve GOOGLE_CLOUD_PROJECT before
+    # torch_tpu / libtpu initializes.
+    require_runai_gcs()
+
   import numpy as np
   import torch
   import torch_tpu  # noqa: F401
@@ -189,19 +201,26 @@ def main():
   say = (lambda *a, **k: print(*a, **k)) if rank == 0 else (lambda *a, **k: None)
   dtype = torch.bfloat16
 
+  from ..safetensors_io import load_torch_model_from_gcs
+
   began = time.perf_counter()
-  if rank == 0:
-    img_snap, text_dir = _resolve_snapshots(args.model_id, args.text_model_id)
+  local_rank, _ = local_rank_info()
+  if local_rank == 0:
+    img_snap, text_dir = _resolve_snapshots(
+        args.model_id, args.text_model_id, allow_gcs=True)
+    img_meta = stage_metadata(img_snap)
   if world > 1:
     import torch.distributed as dist
     dist.barrier()
-  if rank != 0:
-    img_snap, text_dir = _resolve_snapshots(args.model_id, args.text_model_id)
+  if local_rank != 0:
+    img_snap, text_dir = _resolve_snapshots(
+        args.model_id, args.text_model_id, allow_gcs=True)
+    img_meta = stage_metadata(img_snap)
 
-  vae_sub = "vae_diffusers" if os.path.isdir(os.path.join(img_snap, "vae_diffusers")) else "vae"
+  vae_sub = "vae_diffusers" if os.path.isdir(os.path.join(img_meta, "vae_diffusers")) else "vae"
   dit_sub = (
       "transformer_diffusers"
-      if os.path.isdir(os.path.join(img_snap, "transformer_diffusers"))
+      if os.path.isdir(os.path.join(img_meta, "transformer_diffusers"))
       else "transformer"
   )
 
@@ -211,11 +230,31 @@ def main():
 
   # -- 1. Load & Shard Qwen3-VL Text Encoder (Resident in HBM) ---------------
   t0 = time.perf_counter()
-  tokenizer = AutoTokenizer.from_pretrained(os.path.join(img_snap, "tokenizer"))
-  processor = AutoProcessor.from_pretrained(os.path.join(img_snap, "processor"))
-  text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
-      text_dir, torch_dtype=dtype, low_cpu_mem_usage=True
-  ).eval()
+  tokenizer = AutoTokenizer.from_pretrained(
+      os.path.join(img_meta, "tokenizer"), local_files_only=True)
+  processor = AutoProcessor.from_pretrained(
+      os.path.join(img_meta, "processor"), local_files_only=True)
+  if is_gcs(text_dir):
+    def _prep_text(m):
+      layers = tp_h3.find_text_layers(m)
+      if layers is not None and len(layers) > args.text_layers:
+        del layers[args.text_layers:]
+      if hasattr(m, "lm_head"):
+        m.lm_head = None
+      if tp_size > 1:
+        tp_h3.shard_text_encoder(
+            m, tp_rank, tp_size, None, verbose=lambda *a, **k: None)
+
+    text_encoder = load_torch_model_from_gcs(
+        Qwen3VLForConditionalGeneration, text_dir, dtype=dtype,
+        prepare_fn=_prep_text,
+        transform_fn=tp_h3.slice_tp_tensor if tp_size > 1 else None,
+        shared=True,
+    )
+  else:
+    text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+        text_dir, torch_dtype=dtype, low_cpu_mem_usage=True
+    ).eval()
   text_encoder.requires_grad_(False)
   # Truncate to 51 layers (layers 0..50) before sharding/moving to TPU
   for attr in ("model.language_model.layers", "language_model.layers", "model.layers"):
@@ -253,11 +292,27 @@ def main():
 
   # -- 2. Load & Shard 50-layer DiT (Resident in HBM) ------------------------
   t0 = time.perf_counter()
-  transformer = MiniMaxH3ImageTransformer2DModel.from_pretrained(
-      img_snap, subfolder=dit_sub, torch_dtype=dtype, low_cpu_mem_usage=True
-  ).eval()
-  transformer.requires_grad_(False)
   _use_uly = bool(args.ulysses and tp_size > 1)
+  if is_gcs(img_snap):
+    def _prep_dit(m):
+      if _use_uly:
+        for _blk in m.transformer_blocks:
+          if getattr(_blk, "adaln_proj", None) is not None:
+            tp_h3._adaln(_blk.adaln_proj, tp_rank, tp_size, None)
+      elif tp_size > 1:
+        tp_h3.shard_transformer(m, tp_rank, tp_size, None, shard_adaln=True)
+
+    transformer = load_torch_model_from_gcs(
+        MiniMaxH3ImageTransformer2DModel, join_path(img_snap, dit_sub),
+        dtype=dtype, prepare_fn=_prep_dit,
+        transform_fn=tp_h3.slice_tp_tensor if tp_size > 1 else None,
+        shared=True,
+    )
+  else:
+    transformer = MiniMaxH3ImageTransformer2DModel.from_pretrained(
+        img_snap, subfolder=dit_sub, torch_dtype=dtype, low_cpu_mem_usage=True
+    ).eval()
+  transformer.requires_grad_(False)
   if args.ulysses and not _use_uly:
     say("  [ulysses] tp_size=1; running single-chip without Ulysses", flush=True)
   if _use_uly:
@@ -401,9 +456,14 @@ def main():
 
   # -- 3. Load 2D Image VAE & Compile 24-layer ViT Decoder -------------------
   t0 = time.perf_counter()
-  vae = AutoencoderKLMiniMaxH3Image.from_pretrained(
-      img_snap, subfolder=vae_sub, torch_dtype=dtype, low_cpu_mem_usage=True
-  ).eval()
+  if is_gcs(img_snap):
+    vae = load_torch_model_from_gcs(
+        AutoencoderKLMiniMaxH3Image, join_path(img_snap, vae_sub),
+        dtype=dtype, shared=True)
+  else:
+    vae = AutoencoderKLMiniMaxH3Image.from_pretrained(
+        img_snap, subfolder=vae_sub, torch_dtype=dtype, low_cpu_mem_usage=True
+    ).eval()
   vae.requires_grad_(False)
   vae.to(device)
   # A decoder tile is 261 rows, not a multiple of 8, so every 3-D view of a
@@ -416,7 +476,7 @@ def main():
   vae_aot = aot_dit.AotBlocks(
       vae.decoder.transformer_blocks, dynamic=False, group=args.aot_vae_group, verbose=say
   ).install()
-  with open(os.path.join(img_snap, vae_sub, "config.json")) as f:
+  with open(os.path.join(img_meta, vae_sub, "config.json")) as f:
     vae_cfg = json.load(f)
   lat_mean = torch.tensor(vae_cfg["latents_mean"], dtype=torch.float32, device=device).view(1, -1, 1, 1)
   lat_std = torch.tensor(vae_cfg["latents_std"], dtype=torch.float32, device=device).view(1, -1, 1, 1)

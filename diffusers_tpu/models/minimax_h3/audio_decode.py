@@ -7,8 +7,6 @@ BigVGAN in `audio_decode_jax` (bit-close to diffusers' float32 decode,
 decode through torchax took 0.53 s and the host CPU 4.9 s.
 """
 
-import os
-
 
 class AudioDecoder:
   """Rows `(2 * T, 32)` (channel-major, as packed) -> waveform `(2, samples)`."""
@@ -25,10 +23,12 @@ class AudioDecoder:
     import torch
     from diffusers import AutoencoderKLMiniMaxH3Audio
 
+    from ...hub import stage_subdir
     from . import audio_decode_jax
 
     vae = AutoencoderKLMiniMaxH3Audio.from_pretrained(
-        os.path.join(snapshot, "audio_vae"), torch_dtype=torch.float32).eval()
+        stage_subdir(snapshot, "audio_vae"), torch_dtype=torch.float32,
+        local_files_only=True).eval()
     self.sampling_rate = int(vae.config.sampling_rate)
     self.mean = torch.tensor(vae.config.latents_mean).view(1, -1, 1)
     self.std = torch.tensor(vae.config.latents_std).view(1, -1, 1)

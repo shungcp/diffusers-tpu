@@ -9,32 +9,42 @@ six-step re-noising sampler. Plain torch: no jax import.
 import torch
 
 
-def merge_pika_lora(model: torch.nn.Module, adapter_dir: str) -> dict:
+def load_pika_lora(adapter_dir: str, *, shared: bool = False) -> tuple[dict, dict]:
+  """Load a Pika-H3-Flex adapter as `({weight_key: (A, B, scale)}, manifest)`."""
+  import json
+  import os
+
+  from ...hub import join_path, stage_metadata
+  from ...safetensors_io import load_file
+
+  with open(os.path.join(stage_metadata(adapter_dir), "manifest.json")) as f:
+    manifest = json.load(f)
+  scale = float(manifest["alpha"]) / float(manifest["rank"])
+  state = load_file(join_path(adapter_dir, "adapter.safetensors"),
+                    framework="pt", shared=shared)
+  lora = {}
+  for key, a in state.items():
+    if ".lora_A." not in key:
+      continue
+    b = state[key.replace(".lora_A.", ".lora_B.")]
+    lora[key.split(".lora_A.")[0] + ".weight"] = (a, b, scale)
+  return lora, manifest
+
+
+def merge_pika_lora(model: torch.nn.Module, adapter_dir: str, *,
+                    shared: bool = False) -> dict:
   """Merge a Pika-H3-Flex adapter into the transformer's weights, in float32.
 
   Returns the adapter manifest (ladder, shifts, trunk).
   """
-  import json
-  import os
-
-  from safetensors.torch import load_file
-
-  with open(os.path.join(adapter_dir, "manifest.json")) as f:
-    manifest = json.load(f)
-  scale = float(manifest["alpha"]) / float(manifest["rank"])
-  state = load_file(os.path.join(adapter_dir, "adapter.safetensors"))
+  lora, manifest = load_pika_lora(adapter_dir, shared=shared)
   modules = dict(model.named_modules())
-  merged = 0
   with torch.no_grad():
-    for key, a in state.items():
-      if ".lora_A." not in key:
-        continue
-      b = state[key.replace(".lora_A.", ".lora_B.")]
-      lin = modules[key.split(".lora_A.")[0]]
+    for wkey, (a, b, scale) in lora.items():
+      lin = modules[wkey.removesuffix(".weight")]
       lin.weight.copy_((lin.weight.float() + scale * (b.float() @ a.float()))
                        .to(lin.weight.dtype))
-      merged += 1
-  print(f"  [pika] merged {merged} LoRA modules", flush=True)
+  print(f"  [pika] merged {len(lora)} LoRA modules", flush=True)
   return manifest
 
 

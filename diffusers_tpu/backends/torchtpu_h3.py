@@ -99,7 +99,8 @@ def _auto_env():
 
 def parse_args():
   p = argparse.ArgumentParser(description=__doc__)
-  p.add_argument("--model-id", default="MiniMaxAI/MiniMax-H3")
+  p.add_argument("--model-id", default="MiniMaxAI/MiniMax-H3",
+                 help="Cached Hugging Face repo ID, local snapshot dir, or gs:// URI")
   p.add_argument("--workflow", choices=("t2va", "ref2va"), default="t2va")
   p.add_argument("--reference", default=None, help="ref2va's condition image")
   p.add_argument("--prompt", default="a red fox trotting through snow")
@@ -424,6 +425,12 @@ def main():
       _stk_dir, f"{args.tag}_rank{os.environ.get('RANK', 0)}.txt"), "a")
   faulthandler.register(signal.SIGUSR1, file=_stk, all_threads=True)
 
+  from diffusers_tpu.hub import is_gcs, require_runai_gcs
+  if is_gcs(args.model_id) or is_gcs(args.pika_adapter):
+    # Fail fast on missing [gcs] deps and resolve GOOGLE_CLOUD_PROJECT before
+    # torch_tpu / libtpu initializes.
+    require_runai_gcs()
+
   import torch
   import torch_tpu  # noqa: F401  registers the 'tpu' device
 
@@ -438,8 +445,12 @@ def main():
           f"{torch.get_float32_matmul_precision()}", flush=True)
 
   from diffusers_tpu.backends.layerwise_offload import LayerwiseOffloadManager
+  from diffusers_tpu.backends.tp_h3 import init_parallel_2d, shard_transformer
 
   dev = torch.device("tpu")
+  # gs:// shared streaming coordinates local ranks over a gloo subgroup, so
+  # initialize dist before _load_pipeline (local path keeps its original order).
+  p2d = init_parallel_2d() if is_gcs(args.model_id) else None
   begin = time.perf_counter()
   pipe = _load_pipeline(args)
   print(f"host load {time.perf_counter() - begin:.1f}s", flush=True)
@@ -450,9 +461,8 @@ def main():
   if vl_host_meta.install():
     print("  [vl-host-meta] Qwen3-VL index metadata computed on host", flush=True)
 
-  from diffusers_tpu.backends.tp_h3 import init_parallel_2d, shard_transformer
-
-  p2d = init_parallel_2d()
+  if p2d is None:
+    p2d = init_parallel_2d()
   rank = p2d["rank"]
   world = p2d["world"]
   tp_rank = p2d["tp_rank"]
@@ -464,8 +474,12 @@ def main():
   transformer = getattr(pipe, pipe._dit_name)
   if args.pika_adapter:
     # Merged before any slicing: the adapter's matrices are full-width.
+    # For gs:// checkpoints, _load_pipeline merges each tensor in-stream
+    # right before TP slicing so only 1/tp_size stays in host RAM.
     from diffusers_tpu.models.minimax_h3.pika import merge_pika_lora, pika_scheduler
-    pika = merge_pika_lora(transformer, args.pika_adapter)
+    pika = getattr(pipe, "_pika_manifest", None)
+    if pika is None:
+      pika = merge_pika_lora(transformer, args.pika_adapter, shared=True)
     pipe.update_components(
         scheduler=pika_scheduler(pipe.scheduler, pika, "video_shift", args.seed),
         audio_scheduler=pika_scheduler(pipe.audio_scheduler, pika, "audio_shift",
@@ -946,17 +960,16 @@ def _load_pipeline(args):
   `transformer_ref`, a different partition, and naming the right one
   is also what stops `from_pretrained` pulling both.
   """
-  import glob
   import torch
   from diffusers import ModularPipeline
+  from ..hub import (is_gcs, join_path, resolve_snapshot, stage_metadata,
+                     stage_subdir)
 
-  model_path = args.model_id
-  if not os.path.isdir(model_path):
-    # Local cache only: eight ranks asking the hub at once get rate limited.
-    from ..hub import local_snapshot
-    model_path = local_snapshot(model_path)
+  # Local cache / dir / gs:// only: eight ranks asking the hub get rate limited.
+  model_path = resolve_snapshot(args.model_id)
+  meta_dir = stage_metadata(model_path)
   _local = True
-  pipe = ModularPipeline.from_pretrained(model_path,
+  pipe = ModularPipeline.from_pretrained(meta_dir,
                                          workflow=args.workflow,
                                          local_files_only=_local)
   if args.max_duration:
@@ -968,18 +981,105 @@ def _load_pipeline(args):
     MiniMaxH3ModularPipeline.max_duration = property(lambda self: cap)
     type(pipe).max_duration = property(lambda self: cap)
   which = "transformer_ref" if args.workflow == "ref2va" else "transformer"
-  if os.path.isdir(model_path):
+  if os.path.isdir(meta_dir):
     for _v in vars(pipe).values():
       _items = _v.values() if isinstance(_v, dict) else (_v if isinstance(_v, (list, tuple)) else ())
       for _spec in _items:
         if hasattr(_spec, "pretrained_model_name_or_path"):
-          _spec.pretrained_model_name_or_path = model_path
-  pipe.load_components(
-      names=["text_encoder", "tokenizer", "processor", which, "vae",
-             "audio_vae", "scheduler", "audio_scheduler"],
-      torch_dtype=torch.bfloat16,
-      local_files_only=_local,
-  )
+          _spec.pretrained_model_name_or_path = meta_dir
+  if is_gcs(model_path):
+    from diffusers import (AutoencoderKLMiniMaxH3, AutoencoderKLMiniMaxH3Audio,
+                           MiniMaxH3Transformer3DModel)
+    from transformers import Qwen3VLForConditionalGeneration
+    from . import tp_h3
+    from ..safetensors_io import load_torch_model_from_gcs
+
+    pipe.load_components(
+        names=["tokenizer", "processor", "scheduler", "audio_scheduler"],
+        torch_dtype=torch.bfloat16,
+        local_files_only=_local,
+    )
+    tp_rank, tp_size = tp_h3.peek_tp_rank_size()
+    _quiet = lambda *a, **k: None
+    keep_text = getattr(args, "text_layers", 0) or 0
+
+    def _prep_text(m):
+      layers = tp_h3.find_text_layers(m)
+      if keep_text and layers is not None and len(layers) > keep_text:
+        n0 = len(layers)
+        del layers[keep_text:]
+        if os.environ.get("RANK", "0") == "0":
+          print(f"  [text-layers] text encoder truncated {n0} -> {len(layers)} layers",
+                flush=True)
+      if tp_size > 1 and not getattr(args, "cpu_text", False):
+        if getattr(args, "shard_text", False):
+          tp_h3.shard_text_encoder(m, tp_rank, tp_size, None, verbose=_quiet)
+        elif not getattr(args, "rank0_text", False):
+          tp_h3.prepare_text_gather(m, tp_rank, tp_size)
+
+    text_encoder = load_torch_model_from_gcs(
+        Qwen3VLForConditionalGeneration,
+        join_path(model_path, "text_encoder"),
+        dtype=torch.bfloat16,
+        prepare_fn=_prep_text,
+        transform_fn=tp_h3.slice_tp_tensor if tp_size > 1 else None,
+        shared=True,
+    )
+
+    lora, pika_manifest, n_lora = None, None, 0
+    if args.pika_adapter:
+      from ..models.minimax_h3.pika import load_pika_lora
+      lora, pika_manifest = load_pika_lora(args.pika_adapter, shared=True)
+      n_lora = len(lora)
+
+    def _prep_dit(m):
+      if tp_size > 1:
+        tp_h3.shard_transformer(
+            m, tp_rank, tp_size, None, shard_adaln=args.shard_adaln)
+
+    def _xfm_dit(m, name, tensor):
+      if lora is not None:
+        item = lora.pop(name, None)
+        if item is not None:
+          a, b, scale = item
+          with torch.no_grad():
+            tensor = (tensor.float() + scale * (b.float() @ a.float())).to(tensor.dtype)
+      return tp_h3.slice_tp_tensor(m, name, tensor) if tp_size > 1 else tensor
+
+    dit = load_torch_model_from_gcs(
+        MiniMaxH3Transformer3DModel,
+        join_path(model_path, which),
+        dtype=torch.bfloat16,
+        prepare_fn=_prep_dit,
+        transform_fn=_xfm_dit if (tp_size > 1 or lora is not None) else None,
+        shared=True,
+    )
+    if lora is not None:
+      if lora:
+        raise ValueError(f"unmerged Pika LoRA keys: {sorted(lora)[:5]}")
+      print(f"  [pika] merged {n_lora} LoRA modules", flush=True)
+      pipe._pika_manifest = pika_manifest
+
+    vae = load_torch_model_from_gcs(
+        AutoencoderKLMiniMaxH3,
+        join_path(model_path, "vae"),
+        dtype=torch.bfloat16,
+        shared=True,
+    )
+    audio_vae = AutoencoderKLMiniMaxH3Audio.from_pretrained(
+        stage_subdir(model_path, "audio_vae"),
+        torch_dtype=torch.bfloat16,
+        local_files_only=_local,
+    )
+    pipe.update_components(
+        text_encoder=text_encoder, vae=vae, audio_vae=audio_vae, **{which: dit})
+  else:
+    pipe.load_components(
+        names=["text_encoder", "tokenizer", "processor", which, "vae",
+               "audio_vae", "scheduler", "audio_scheduler"],
+        torch_dtype=torch.bfloat16,
+        local_files_only=_local,
+    )
   pipe._dit_name = which
   return pipe
 

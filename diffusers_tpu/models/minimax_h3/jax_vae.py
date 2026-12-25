@@ -570,8 +570,9 @@ def encoder_config(vae_dir):
   """The encoder's shape, read off the checkpoint rather than assumed."""
   import json
   import os
+  from ...hub import stage_metadata
 
-  with open(os.path.join(vae_dir, "config.json")) as f:
+  with open(os.path.join(stage_metadata(vae_dir), "config.json")) as f:
     cfg = json.load(f)
   return dict(
       in_channels=cfg["in_channels"],

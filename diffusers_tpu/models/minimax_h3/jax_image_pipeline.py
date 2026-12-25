@@ -13,7 +13,6 @@ decode and on-chip uint8 conversion.
 
 import argparse
 import functools
-import glob
 import json
 import math
 import os
@@ -143,41 +142,38 @@ def parse_args():
   return args
 
 
-def _resolve_snapshots(model_id: str, text_model_id: str):
+def _resolve_snapshots(model_id: str, text_model_id: str, *, allow_gcs: bool = False):
   """Locate or download MiniMax-H3-Image and the shared MiniMax-H3 text_encoder."""
-  from huggingface_hub import snapshot_download
-  from ...hub import local_snapshot
+  from ...hub import is_gcs, join_path, local_snapshot, resolve_snapshot
+  from ...safetensors_io import list_shards
 
-  if os.path.isdir(model_id):
-    img_snap = model_id
-  else:
+  def _one(mid, allow_patterns):
+    if is_gcs(mid):
+      return resolve_snapshot(mid) if allow_gcs else local_snapshot(mid)
     try:
-      img_snap = local_snapshot(model_id)
+      return local_snapshot(mid)
     except FileNotFoundError:
-      img_snap = snapshot_download(
-          model_id,
-          allow_patterns=[
-              "*.json",
-              "tokenizer/*",
-              "processor/*",
-              "scheduler/*",
-              "transformer_diffusers/*",
-              "vae_diffusers/*",
-          ],
-      )
-  text_dir = os.path.join(img_snap, "text_encoder")
-  if not os.path.isdir(text_dir) or not glob.glob(os.path.join(text_dir, "*.safetensors")):
-    if os.path.isdir(text_model_id):
-      base_snap = text_model_id
-    else:
-      try:
-        base_snap = local_snapshot(text_model_id)
-      except FileNotFoundError:
-        base_snap = snapshot_download(
-            text_model_id,
-            allow_patterns=["text_encoder/*", "tokenizer/*", "processor/*"],
-        )
-    text_dir = os.path.join(base_snap, "text_encoder")
+      from huggingface_hub import snapshot_download
+      return snapshot_download(mid, allow_patterns=allow_patterns)
+
+  img_snap = _one(
+      model_id,
+      [
+          "*.json",
+          "tokenizer/*",
+          "processor/*",
+          "scheduler/*",
+          "transformer_diffusers/*",
+          "vae_diffusers/*",
+      ],
+  )
+  text_dir = join_path(img_snap, "text_encoder")
+  if not list_shards(text_dir):
+    base_snap = _one(
+        text_model_id,
+        ["text_encoder/*", "tokenizer/*", "processor/*"],
+    )
+    text_dir = join_path(base_snap, "text_encoder")
   return img_snap, text_dir
 
 
@@ -359,7 +355,8 @@ def main():
   from . import jax_vision as jvision
   from ..qwen3_vl import jax_text as qwen_text
   from ..qwen3_vl import jax_vision as _qv
-  from ...safetensors_io import safe_open
+  from ...hub import is_gcs, join_path, stage_metadata
+  from ...safetensors_io import stream_matching
 
   devices = jax.devices()[:args.chips or None]
   mesh = dit.make_h3_mesh(devices)
@@ -379,18 +376,20 @@ def main():
   text_host = "pinned_host" if (args.offload or args.text_offload) else None
 
   began = time.perf_counter()
-  img_snap, text_dir = _resolve_snapshots(args.model_id, args.text_model_id)
-  vae_dir = os.path.join(
-      img_snap,
-      "vae_diffusers" if os.path.isdir(os.path.join(img_snap, "vae_diffusers")) else "vae",
-  )
-  dit_dir = os.path.join(
-      img_snap,
-      "transformer_diffusers"
-      if os.path.isdir(os.path.join(img_snap, "transformer_diffusers"))
-      else "transformer",
-  )
-  with open(os.path.join(vae_dir, "config.json")) as f:
+  img_snap, text_dir = _resolve_snapshots(
+      args.model_id, args.text_model_id, allow_gcs=True)
+  text_snap = (text_dir.rstrip("/").rsplit("/", 1)[0]
+               if is_gcs(text_dir)
+               else os.path.dirname(text_dir.rstrip(os.sep)))
+  img_meta = stage_metadata(img_snap)
+  vae_sub = ("vae_diffusers"
+             if os.path.isdir(os.path.join(img_meta, "vae_diffusers")) else "vae")
+  dit_sub = ("transformer_diffusers"
+             if os.path.isdir(os.path.join(img_meta, "transformer_diffusers"))
+             else "transformer")
+  vae_dir = join_path(img_snap, vae_sub)
+  dit_dir = join_path(img_snap, dit_sub)
+  with open(os.path.join(img_meta, vae_sub, "config.json")) as f:
     vae_cfg = json.load(f)
   lat_mean_np = np.asarray(vae_cfg["latents_mean"], np.float32).reshape(1, -1, 1, 1)
   lat_std_np = np.asarray(vae_cfg["latents_std"], np.float32).reshape(1, -1, 1, 1)
@@ -406,8 +405,10 @@ def main():
   # -- 1. Load Text & Vision Towers ------------------------------------------
   from transformers import AutoProcessor, AutoTokenizer
 
-  tokenizer = AutoTokenizer.from_pretrained(os.path.join(img_snap, "tokenizer"))
-  processor = AutoProcessor.from_pretrained(os.path.join(img_snap, "processor"))
+  tokenizer = AutoTokenizer.from_pretrained(
+      os.path.join(img_meta, "tokenizer"), local_files_only=True)
+  processor = AutoProcessor.from_pretrained(
+      os.path.join(img_meta, "processor"), local_files_only=True)
   encoder, cfg_text = jtext.build(text_dir, dtype=dtype, abstract=True)
   _wc = os.environ.get("DT_WEIGHT_CACHE")
   _tc = os.path.join(_wc, "text" + ("_int8" if (args.int8_weights or args.text_int8) else "")) if _wc else None
@@ -586,20 +587,23 @@ def main():
     )
     quant_conv = jvae.PostQuantConv(48, dtype=dtype, rngs=nnx.Rngs(0))
   dec_params, enc_params, qc_params = {}, {}, {}
-  for shard in sorted(glob.glob(os.path.join(vae_dir, "*.safetensors"))):
-    with safe_open(shard, framework="flax") as reader:
-      for k in reader.keys():
-        if k.startswith("decoder."):
-          dec_params[k] = reader.get_tensor(k)
-        elif k.startswith("post_quant_conv."):
-          leaf = getattr(post_q, k.split(".")[-1])
-          leaf.value = put_rep(
-              np.asarray(reader.get_tensor(k), dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape),
-          )
-        elif args.reference and k.startswith("encoder."):
-          enc_params[k] = reader.get_tensor(k)
-        elif args.reference and k.startswith("quant_conv."):
-          qc_params[k] = reader.get_tensor(k)
+  _vae_prefixes = (
+      ("decoder.", "post_quant_conv.", "encoder.", "quant_conv.")
+      if args.reference else ("decoder.", "post_quant_conv.")
+  )
+  for k, val in stream_matching(
+      vae_dir, lambda k: k.startswith(_vae_prefixes), framework="flax"):
+    if k.startswith("decoder."):
+      dec_params[k] = val
+    elif k.startswith("post_quant_conv."):
+      leaf = getattr(post_q, k.split(".")[-1])
+      leaf.value = put_rep(
+          np.asarray(val, dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape),
+      )
+    elif k.startswith("encoder."):
+      enc_params[k] = val
+    elif k.startswith("quant_conv."):
+      qc_params[k] = val
   # Replicate the 1.2 GB 2D ViT decoder so spatial tiles can be sharded 8-way across devices
   dec_spec = (lambda _n, _d: P()) if args.decode_tile_shard else jvae.decoder_spec
   jvae.load_decoder(decoder, dec_params, mesh=mesh, spec_for=dec_spec)
@@ -784,7 +788,7 @@ def main():
         image_pad_id=img_pad,
     )
     pos3 = r2v.text_positions(
-        img_snap, pres["ids"], pres["grid_thw"], pres["mm_token_type_ids"]
+        text_snap, pres["ids"], pres["grid_thw"], pres["mm_token_type_ids"]
     )
     p_embeds = r2v.encode_text_with_vision(
         encoder, vision_model, pres, pos3, cfg_text, dtype,
@@ -1132,7 +1136,9 @@ def serve_requests(args, env):
   # 15 s and run 2% faster at 54 MiB. Activations past 64 MiB keep the
   # script's 64 MiB (4736x3552: 2.75 s vs 2.86 s at 32 MiB).
   # `DT_STEP_VMEM_KIB` fixes the value instead.
-  _snap = _resolve_snapshots(args.model_id, args.text_model_id)[0]
+  from ...hub import stage_metadata
+  _snap = env.get("img_meta") or stage_metadata(
+      _resolve_snapshots(args.model_id, args.text_model_id, allow_gcs=True)[0])
   hidden = None
   for _sub in ("transformer_diffusers", "transformer"):
     _cfgp = os.path.join(_snap, _sub, "config.json")
@@ -1360,7 +1366,7 @@ def serve_requests(args, env):
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     grid = vision["image_grid_thw"].numpy()
     mm = np.asarray(e["processor"].create_mm_token_type_ids([ids]), np.int64)
-    pos3 = e["r2v"].text_positions(e["img_snap"], np.asarray(ids, np.int32), grid, mm)
+    pos3 = e["r2v"].text_positions(e["text_snap"], np.asarray(ids, np.int32), grid, mm)
     pos3 = np.concatenate([pos3, np.repeat(pos3[:, -1:], tb - n, axis=1)], axis=1)
     ids_p = np.asarray(ids + [pad_id] * (tb - n), np.int32)
     vmeta = qv.vision_metadata(grid)

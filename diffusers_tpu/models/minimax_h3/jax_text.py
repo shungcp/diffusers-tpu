@@ -26,7 +26,6 @@ half under `model.language_model.` where Qwen-Image-2.1 uses
 `model.`.
 """
 
-import glob
 import json
 import os
 
@@ -44,7 +43,9 @@ PREFIX = "model.language_model."
 
 def config_from(text_encoder_dir):
   """Read the shape of the language tower off the checkpoint."""
-  with open(os.path.join(text_encoder_dir, "config.json")) as f:
+  from ...hub import stage_metadata
+
+  with open(os.path.join(stage_metadata(text_encoder_dir), "config.json")) as f:
     cfg = json.load(f)["text_config"]
   scaling = cfg.get("rope_scaling") or {}
   return dict(
@@ -94,52 +95,50 @@ def load(model, text_encoder_dir, mesh=None, spec_fn=param_spec, place=None,
   resolve is an error rather than a warning, because the failure this
   guards against is a silently skipped weight.
   """
-  from ...safetensors_io import safe_open
+  from ...safetensors_io import list_shards, stream_matching
   from jax.sharding import NamedSharding
 
-  shards = sorted(glob.glob(os.path.join(text_encoder_dir, "*.safetensors")))
+  shards = list_shards(text_encoder_dir)
   if not shards:
     raise FileNotFoundError(f"no safetensors in {text_encoder_dir}")
 
   if (mesh is not None
       and spec_fn is not None and place is None):
     return _load_parallel(model, shards, mesh, spec_fn, memory_kind,
-                          int8=int8, keep_layers=keep_layers)
+                          int8=int8, keep_layers=keep_layers,
+                          text_encoder_dir=text_encoder_dir)
   if int8 or keep_layers:
     raise NotImplementedError("int8 / keep_layers need the parallel loader")
 
   from ...distributed import make_global_array
 
   loaded = 0
-  for shard in shards:
-    with safe_open(shard, framework="flax") as reader:
-      for key in reader.keys():
-        if not key.startswith(PREFIX):
-          continue
-        name = key[len(PREFIX):]
-        if name == "embed_tokens.weight":
-          param = model.embed_tokens
-        else:
-          param = qwen_text._resolve(model, name.split("."))
-        want = param.value if hasattr(param, "value") else param[...]
-        value = reader.get_tensor(key).astype(want.dtype)
-        if value.shape != want.shape:
-          raise ValueError(
-              f"{key}: checkpoint {value.shape} vs model {want.shape}")
-        if place is not None:
-          value = make_global_array(value, place)
-        elif mesh is not None and spec_fn is not None:
-          # 24 GiB unsharded would OOM chip 0, so the tower is split the
-          # way the DiT is. `memory_kind` can park the split copy in host
-          # memory rather than HBM.
-          value = make_global_array(
-              value, NamedSharding(mesh, spec_fn(name.split("."), value.ndim),
-                                   memory_kind=memory_kind))
-        if hasattr(param, "value"):
-          param.value = value
-        else:
-          param[...] = value
-        loaded += 1
+  for key, value in stream_matching(
+      text_encoder_dir, lambda k: k.startswith(PREFIX), framework="flax"):
+    name = key[len(PREFIX):]
+    if name == "embed_tokens.weight":
+      param = model.embed_tokens
+    else:
+      param = qwen_text._resolve(model, name.split("."))
+    want = param.value if hasattr(param, "value") else param[...]
+    value = value.astype(want.dtype)
+    if value.shape != want.shape:
+      raise ValueError(
+          f"{key}: checkpoint {value.shape} vs model {want.shape}")
+    if place is not None:
+      value = make_global_array(value, place)
+    elif mesh is not None and spec_fn is not None:
+      # 24 GiB unsharded would OOM chip 0, so the tower is split the
+      # way the DiT is. `memory_kind` can park the split copy in host
+      # memory rather than HBM.
+      value = make_global_array(
+          value, NamedSharding(mesh, spec_fn(name.split("."), value.ndim),
+                               memory_kind=memory_kind))
+    if hasattr(param, "value"):
+      param.value = value
+    else:
+      param[...] = value
+    loaded += 1
 
   expected = len(jax.tree.leaves(nnx.state(model, nnx.Param)))
   if loaded != expected:
@@ -148,7 +147,7 @@ def load(model, text_encoder_dir, mesh=None, spec_fn=param_spec, place=None,
 
 
 def _load_parallel(model, shards, mesh, spec_fn, memory_kind, int8=False,
-                   keep_layers=None):
+                   keep_layers=None, text_encoder_dir=None):
   """Parallel version of `load`: one thread per shard, each tensor placed
   directly onto its sharding after the host read.
 
@@ -162,7 +161,8 @@ def _load_parallel(model, shards, mesh, spec_fn, memory_kind, int8=False,
   import torch
   from jax.sharding import NamedSharding
   from ...distributed import make_global_array
-  from ...safetensors_io import safe_open
+  from ...hub import is_gcs
+  from ...safetensors_io import safe_open, select_shards, stream_tensors
 
   def target(name):
     if name == "embed_tokens.weight":
@@ -177,45 +177,55 @@ def _load_parallel(model, shards, mesh, spec_fn, memory_kind, int8=False,
     # dropping them saves 14 of the tower's 64 layers of weight.
     model.layers = nnx.List(list(model.layers)[:keep_layers])
 
-  def one_shard(shard):
-    out = []
-    with safe_open(shard, framework="pt") as reader:
-      for key in reader.keys():
-        if not key.startswith(PREFIX):
-          continue
-        name = key[len(PREFIX):]
-        parts = name.split(".")
-        if (keep_layers is not None and parts[0] == "layers"
-            and int(parts[1]) >= keep_layers):
-          continue
-        _, want = target(name)
-        t = reader.get_tensor(key)
-        if int8 and parts[0] == "layers" and name.endswith("_proj.weight"):
-          from .jax_dit import _quantize_int8
-          q, sc = _quantize_int8(t)
-          from .jax_dit import cache_put
-          cache_put(name, q.numpy())
-          cache_put(name[:-len("weight")] + "weight_scale", sc.numpy())
-          sh = NamedSharding(mesh, spec_fn(parts, 2), memory_kind=memory_kind)
-          sc_sh = NamedSharding(mesh, jax.sharding.PartitionSpec(),
-                                memory_kind=memory_kind)
-          out.append((name, (make_global_array(q.numpy(), sh),
-                             make_global_array(sc.numpy(), sc_sh))))
-          continue
-        arr = (t.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
-               if t.dtype == torch.bfloat16 else t.numpy())
-        arr = arr.astype(np.dtype(want.dtype), copy=False)
-        if arr.shape != want.shape:
-          raise ValueError(f"{key}: checkpoint {arr.shape} vs model {want.shape}")
-        from .jax_dit import cache_put
-        # The module holds the embedding as a bare Param named `embed_tokens`.
-        cache_put("embed_tokens" if name == "embed_tokens.weight" else name, arr)
-        out.append((name, make_global_array(arr, NamedSharding(
-            mesh, spec_fn(name.split("."), arr.ndim), memory_kind=memory_kind))))
-    return out
+  def keep(key):
+    if not key.startswith(PREFIX):
+      return False
+    if keep_layers is not None:
+      parts = key[len(PREFIX):].split(".")
+      if parts[0] == "layers" and int(parts[1]) >= keep_layers:
+        return False
+    return True
 
-  with cf.ThreadPoolExecutor(max_workers=len(shards)) as ex:
-    results = list(ex.map(one_shard, shards))
+  def one_tensor(key, t):
+    name = key[len(PREFIX):]
+    parts = name.split(".")
+    _, want = target(name)
+    if int8 and parts[0] == "layers" and name.endswith("_proj.weight"):
+      from .jax_dit import _quantize_int8, cache_put
+      q, sc = _quantize_int8(t)
+      cache_put(name, q.numpy())
+      cache_put(name[:-len("weight")] + "weight_scale", sc.numpy())
+      sh = NamedSharding(mesh, spec_fn(parts, 2), memory_kind=memory_kind)
+      sc_sh = NamedSharding(mesh, jax.sharding.PartitionSpec(),
+                            memory_kind=memory_kind)
+      return (name, (make_global_array(q.numpy(), sh),
+                     make_global_array(sc.numpy(), sc_sh)))
+    arr = (t.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+           if t.dtype == torch.bfloat16 else t.numpy())
+    arr = arr.astype(np.dtype(want.dtype), copy=False)
+    if arr.shape != want.shape:
+      raise ValueError(f"{key}: checkpoint {arr.shape} vs model {want.shape}")
+    from .jax_dit import cache_put
+    # The module holds the embedding as a bare Param named `embed_tokens`.
+    cache_put("embed_tokens" if name == "embed_tokens.weight" else name, arr)
+    return (name, make_global_array(arr, NamedSharding(
+        mesh, spec_fn(name.split("."), arr.ndim), memory_kind=memory_kind)))
+
+  def one_shard(shard):
+    with safe_open(shard, framework="pt") as reader:
+      return [one_tensor(key, reader.get_tensor(key))
+              for key in reader.keys() if keep(key)]
+
+  if is_gcs(shards[0]):
+    from .jax_dit import _map_bounded
+    needed, names = select_shards(text_encoder_dir, shards, keep)
+    workers = int(os.environ.get("DT_LOAD_THREADS", min(len(needed) or 1, 8)))
+    results = [_map_bounded(
+        stream_tensors(needed, framework="pt", tensor_names=names),
+        one_tensor, workers)]
+  else:
+    with cf.ThreadPoolExecutor(max_workers=len(shards)) as ex:
+      results = list(ex.map(one_shard, shards))
   loaded = 0
   n_scales = 0
   for out in results:

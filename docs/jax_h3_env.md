@@ -16,6 +16,9 @@ configuration. Most have a command-line flag; prefer it.
 | `DT_SERVER_PARK` | off | Server: park the DiT on host during a reference's text stage instead of shrinking the vision chunk |
 | `DT_WARM_VIDEO_DECODE` | 1 | Server: compile the video decoder at start-up (0 skips; the first request pays it) |
 | `DT_WEIGHT_CACHE` | off | Image pipeline: cache converted weights on disk |
+| `DT_GCS_META_CACHE` | `<tmpdir>/diffusers_tpu_gcs` | Local directory for staged `gs://` configs, tokenizers, index files, and small subdirs (keep off shared NFS) |
+| `DT_GCS_META_REFRESH` | 0 | Set to 1 to re-pull cached `gs://` metadata and staged subdirs once per local launch |
+| `RUNAI_STREAMER_MEMORY_LIMIT` | 40000000000 (upstream) | `runai-model-streamer` host ring-buffer cap in bytes for `gs://` streaming; lower it (e.g. `17179869184` for 16 GiB) to cut peak host RSS (positive values must be at least the largest tensor; `0` = largest tensor, `-1` = unlimited) |
 | `DT_TX_VISION_ON_HOST` | off | torchax: vision tower on the host, language model on the TPU |
 | `DT_STREAM_SHARD` | per pipeline | Residual-stream layout (`whole` / `seq`) |
 | `DT_FULL_LANE_ROPE`, `DT_PAD_SEQUENCE_TO` | from flags | Set by `--full-lane-rope`, `--pad-sequence-to` |

@@ -114,8 +114,12 @@ def load_reference(path, short_edge=REFERENCE_SHORT_EDGE, aspect_buckets=None):
 def _tok_proc(snapshot):
   """Load tokenizer and processor once per snapshot (reused per request)."""
   from transformers import AutoProcessor, AutoTokenizer
-  return (AutoTokenizer.from_pretrained(os.path.join(snapshot, "tokenizer")),
-          AutoProcessor.from_pretrained(os.path.join(snapshot, "processor")))
+  from ...hub import stage_metadata
+  meta = stage_metadata(snapshot)
+  return (AutoTokenizer.from_pretrained(os.path.join(meta, "tokenizer"),
+                                        local_files_only=True),
+          AutoProcessor.from_pretrained(os.path.join(meta, "processor"),
+                                        local_files_only=True))
 
 
 @functools.lru_cache(maxsize=4)
@@ -123,7 +127,10 @@ def _rope_shim(snapshot):
   """Meta-device shell model for `get_rope_index`, built once."""
   import torch
   from transformers import AutoConfig, Qwen3VLModel
-  config = AutoConfig.from_pretrained(os.path.join(snapshot, "text_encoder"))
+  from ...hub import join_path, stage_metadata
+  config = AutoConfig.from_pretrained(
+      stage_metadata(join_path(snapshot, "text_encoder")),
+      local_files_only=True)
   with torch.device("meta"):
     shim = Qwen3VLModel(config)
   return shim
@@ -429,6 +436,8 @@ def condition_shape(image, latent_channels=24, spatial=16):
 
 def main():
   ap = argparse.ArgumentParser()
+  ap.add_argument("--model-id", default="MiniMaxAI/MiniMax-H3",
+                  help="Cached Hugging Face repo ID, local snapshot dir, or gs:// URI")
   ap.add_argument("--reference", required=True)
   ap.add_argument("--prompt", default="a red fox trotting through snow")
   ap.add_argument("--num-frames", type=int, default=345)
@@ -437,8 +446,8 @@ def main():
   ap.add_argument("--dump", default=None, help="write results as .npy files for comparison")
   args = ap.parse_args()
 
-  from . import jax_dit as dit
-  snapshot = dit.find_snapshot()
+  from ...hub import resolve_snapshot
+  snapshot = resolve_snapshot(args.model_id)
   image = load_reference(args.reference)
   print(f"reference -> {image.size[0]}x{image.size[1]}", flush=True)
   p = presentation(snapshot, args.prompt, image)

@@ -1272,6 +1272,8 @@ def main() -> None:
       "rows of reference latents. Halving this takes the sequence from "
       "55,284 to 44,532. Changes what the model is shown.",
   )
+  ap.add_argument("--model-id", default=REPO,
+                  help="Cached Hugging Face repo ID, local snapshot dir, or gs:// URI")
   ap.add_argument("--prompt", default="A red fox trotting through a snowy pine forest")
   ap.add_argument("--num-frames", type=int, default=49)
   # The canvas. Multiples of 32; the model is trained at 768x1344
@@ -1494,10 +1496,12 @@ def main() -> None:
       if v not in (None, False, 0, "", "out")), flush=True)
 
   start = time.perf_counter()
-  from .jax_dit import find_snapshot
-  model_path = find_snapshot(REPO)
+  from ...hub import (is_gcs, join_path, resolve_snapshot, stage_metadata,
+                      stage_subdir)
+  model_path = resolve_snapshot(args.model_id)
+  meta_dir = stage_metadata(model_path)
   _local = True
-  pipe = ModularPipeline.from_pretrained(model_path, workflow=args.workflow,
+  pipe = ModularPipeline.from_pretrained(meta_dir, workflow=args.workflow,
                                          local_files_only=_local)
   if args.max_duration:
     # e.g. 362 frames (17 * 21 + 5) decode fine but are 15.08 s at
@@ -1518,26 +1522,55 @@ def main() -> None:
   # partition; naming the right one is also what keeps `from_pretrained`
   # from pulling both.
   which = "transformer_ref" if args.workflow == "ref2va" else "transformer"
-  if os.path.isdir(model_path):
+  if os.path.isdir(meta_dir):
     for _v in vars(pipe).values():
       _items = _v.values() if isinstance(_v, dict) else (_v if isinstance(_v, (list, tuple)) else ())
       for _spec in _items:
         if hasattr(_spec, "pretrained_model_name_or_path"):
-          _spec.pretrained_model_name_or_path = model_path
-  pipe.load_components(
-      names=[
-          "text_encoder",
-          "tokenizer",
-          "processor",
-          which,
-          "vae",
-          "audio_vae",
-          "scheduler",
-          "audio_scheduler",
-      ],
-      torch_dtype=torch.bfloat16,
-      local_files_only=_local,
-  )
+          _spec.pretrained_model_name_or_path = meta_dir
+  if is_gcs(model_path):
+    from diffusers import (AutoencoderKLMiniMaxH3, AutoencoderKLMiniMaxH3Audio,
+                           MiniMaxH3Transformer3DModel)
+    from transformers import Qwen3VLForConditionalGeneration
+    from ...safetensors_io import load_torch_model_from_gcs
+
+    pipe.load_components(
+        names=["tokenizer", "processor", "scheduler", "audio_scheduler"],
+        torch_dtype=torch.bfloat16,
+        local_files_only=_local,
+    )
+    pipe.update_components(
+        text_encoder=load_torch_model_from_gcs(
+            Qwen3VLForConditionalGeneration,
+            join_path(model_path, "text_encoder"),
+            dtype=torch.bfloat16, shared=False),
+        vae=load_torch_model_from_gcs(
+            AutoencoderKLMiniMaxH3,
+            join_path(model_path, "vae"),
+            dtype=torch.bfloat16, shared=False),
+        audio_vae=AutoencoderKLMiniMaxH3Audio.from_pretrained(
+            stage_subdir(model_path, "audio_vae"),
+            torch_dtype=torch.bfloat16, local_files_only=_local),
+        **{which: load_torch_model_from_gcs(
+            MiniMaxH3Transformer3DModel,
+            join_path(model_path, which),
+            dtype=torch.bfloat16, shared=False)},
+    )
+  else:
+    pipe.load_components(
+        names=[
+            "text_encoder",
+            "tokenizer",
+            "processor",
+            which,
+            "vae",
+            "audio_vae",
+            "scheduler",
+            "audio_scheduler",
+        ],
+        torch_dtype=torch.bfloat16,
+        local_files_only=_local,
+    )
   missing = [n for n in pipe.component_names if getattr(pipe, n, None) is None]
   if missing:
     print(f"warning: still unset: {missing}")
@@ -1548,7 +1581,8 @@ def main() -> None:
   transformer = getattr(pipe, which)
   print(f"  [workflow] {args.workflow}, denoising against {which}")
   from .pika import merge_pika_lora, pika_scheduler
-  pika = merge_pika_lora(transformer, args.pika_adapter) if args.pika_adapter else None
+  pika = (merge_pika_lora(transformer, args.pika_adapter, shared=False)
+          if args.pika_adapter else None)
   if args.fp8 and args.int8:
     raise ValueError("Cannot enable both --fp8 and --int8")
   if not args.native_dit:

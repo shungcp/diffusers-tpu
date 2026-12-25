@@ -19,6 +19,12 @@ configuration. Prefer the command-line flags where one exists.
 | `DT_DIT_PRECOMPILE` / `DT_DIT_PRECOMPILE_START` | 1 / prefetch | | Compile a new text bucket's DiT program in the background (0 = off) |
 | `DT_AOT_PERSIST` | `~/.cache/diffusers_tpu/aot_programs` | | Where compiled DiT programs are saved and reloaded (empty = off) |
 | `DT_SPMD_SAFE` | 1 | | Compile each block's all-reduces into the block's program |
+| `DT_GCS_META_CACHE` | `<tmpdir>/diffusers_tpu_gcs` | | Local directory for staged `gs://` configs, tokenizers, index files, and `audio_vae` (keep off shared NFS) |
+| `DT_GCS_META_REFRESH` | 0 | | Set to 1 to re-pull cached `gs://` metadata and staged subdirs once per local launch |
+| `DT_GCS_STAGE_DIR` | `/dev/shm` (else `<tmpdir>`) | | Ephemeral directory (not a persistent cache, even on disk) for the shared `mmap` `gs://` relay slot; unlinked right after all local ranks map it (falls back to `<tmpdir>` if `/dev/shm` lacks slot + 256 MiB free) |
+| `DT_GCS_STAGE_SLOT_MIB` | 2048 | | Shared `mmap` `gs://` relay slot size in MiB (one slot, ~2 GiB peak by default; grows automatically if a single tensor exceeds it) |
+| `DT_GCS_STAGE_TIMEOUT` | 600 | | Timeout in seconds for the per-host `gloo` subgroup coordinating `gs://` shared streaming (all `DT_GCS_*` vars are excluded from `DT_AOT_PERSIST` keys) |
+| `RUNAI_STREAMER_MEMORY_LIMIT` | 17179869184 (16 GiB) | | `runai-model-streamer` host ring-buffer cap in bytes on local rank 0 during multi-rank `gs://` streaming (overrides upstream's 40 GB default when unset and auto-floors at the largest tensor; explicit positive values must be at least the largest tensor, `0` = largest tensor, `-1` = unlimited) |
 
 ## Diagnostics / 诊断
 

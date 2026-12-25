@@ -39,6 +39,8 @@ from .jax_pipeline import (TEXT_ENCODER_LAYER, _step_sigmas, decode_chunk_batch,
 
 def parse_args():
   ap = argparse.ArgumentParser()
+  ap.add_argument("--model-id", default="MiniMaxAI/MiniMax-H3",
+                  help="Cached Hugging Face repo ID, local snapshot dir, or gs:// URI")
   ap.add_argument("--requests", required=True, help="JSON lines file, one request per line")
   ap.add_argument("--out", default="out")
   ap.add_argument("--height", type=int, default=768)
@@ -173,13 +175,16 @@ class Server:
     self.mesh = mesh = jax.make_mesh((len(devices),), ("tp",),
                                      devices=devices,
                                      axis_types=(jax.sharding.AxisType.Auto,))
-    self.snapshot = snapshot = dit.find_snapshot()
+    from ...hub import join_path, resolve_snapshot, stage_metadata
+    self.snapshot = snapshot = resolve_snapshot(args.model_id)
+    self.meta_dir = meta_dir = stage_metadata(snapshot)
     self.dtype = dtype = jnp.bfloat16
-    text_dir = os.path.join(snapshot, "text_encoder")
+    text_dir = join_path(snapshot, "text_encoder")
 
     # -- Host-resident: text tower, vision tower, VAE encoder -------------
     from transformers import AutoTokenizer
-    self.tokenizer = AutoTokenizer.from_pretrained(os.path.join(snapshot, "tokenizer"))
+    self.tokenizer = AutoTokenizer.from_pretrained(
+        os.path.join(meta_dir, "tokenizer"), local_files_only=True)
     self.encoder, self.cfg_text = jtext.build(text_dir, dtype=dtype, abstract=True)
     jtext.load(self.encoder, text_dir, mesh=mesh, spec_fn=jtext.param_spec,
                memory_kind="pinned_host")
@@ -227,17 +232,17 @@ class Server:
                                             memory_kind="device")), tree)
 
   def _load_vae_encoder(self):
-    import glob
     import torch
-    from ...safetensors_io import safe_open
+    from ...hub import join_path
+    from ...safetensors_io import stream_matching
     jax, nnx, jvae = self.jax, self.nnx, self.jvae
-    vae_dir = os.path.join(self.snapshot, "vae")
-    params = {}
-    for shard in sorted(glob.glob(os.path.join(vae_dir, "*.safetensors"))):
-      with safe_open(shard, framework="pt") as reader:
-        for k in reader.keys():
-          if k.startswith(("encoder.", "quant_conv.")):
-            params[k] = reader.get_tensor(k).to(torch.float32).numpy()
+    vae_dir = join_path(self.snapshot, "vae")
+    params = {
+        k: val.to(torch.float32).numpy().copy()
+        for k, val in stream_matching(
+            vae_dir, lambda k: k.startswith(("encoder.", "quant_conv.")),
+            framework="pt")
+    }
     ecfg = jvae.encoder_config(vae_dir)
     enc = jvae.Encoder3d(dtype=self.jnp.float32, rngs=nnx.Rngs(0), **ecfg)
     jvae.load_encoder(enc, params)
@@ -249,7 +254,7 @@ class Server:
     host = self.NS(self.mesh, self.P(), memory_kind="pinned_host")
     self._es_host = jax.device_put(es, host)
     self._qs_host = jax.device_put(qs, host)
-    with open(os.path.join(vae_dir, "config.json")) as f:
+    with open(os.path.join(self.meta_dir, "vae", "config.json")) as f:
       self.vae_cfg = json.load(f)
 
     eg, qg = self._eg, self._qg
@@ -510,7 +515,8 @@ class Server:
     lora, self.pika = None, None
     if adapter:
       lora, self.pika = dit.load_lora(adapter)
-    dit.load_transformer(self.transformer, os.path.join(
+    from ...hub import join_path
+    dit.load_transformer(self.transformer, join_path(
         self.snapshot, "transformer_ref" if kind == "ref2va" else "transformer"),
         mesh=self.mesh, lora=lora)
     del lora
@@ -560,8 +566,8 @@ class Server:
     return call
 
   def _load_decoder(self):
-    import glob
-    from ...safetensors_io import safe_open
+    from ...hub import join_path
+    from ...safetensors_io import stream_matching
     jax, jnp, nnx, jvae, mesh = self.jax, self.jnp, self.nnx, self.jvae, self.mesh
     dec_dtype = self.dtype
     decoder = nnx.eval_shape(
@@ -569,15 +575,16 @@ class Server:
     post_q = jvae.PostQuantConv(jvae.CONFIG["in_channels"], dtype=dec_dtype,
                                 rngs=nnx.Rngs(0))
     params = {}
-    for shard in sorted(glob.glob(os.path.join(self.snapshot, "vae", "*.safetensors"))):
-      with safe_open(shard, framework="flax") as reader:
-        for k in reader.keys():
-          if k.startswith("decoder."):
-            params[k] = reader.get_tensor(k)
-          elif k.startswith("post_quant_conv."):
-            leaf = getattr(post_q, k.split(".")[-1])
-            leaf.value = jnp.asarray(reader.get_tensor(k)).astype(
-                leaf.value.dtype).reshape(leaf.value.shape)
+    for k, val in stream_matching(
+        join_path(self.snapshot, "vae"),
+        lambda k: k.startswith(("decoder.", "post_quant_conv.")),
+        framework="flax"):
+      if k.startswith("decoder."):
+        params[k] = val
+      else:
+        leaf = getattr(post_q, k.split(".")[-1])
+        leaf.value = jnp.asarray(val).astype(
+            leaf.value.dtype).reshape(leaf.value.shape)
     _hbm = (mesh.devices.flat[0].memory_stats() or {}).get("bytes_limit", 0) / 2**30
     _use_local_vae = (
         self.dit.tp_axis_size(mesh) > 1

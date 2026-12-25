@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import functools
-import glob
 import json
 import os
 import sys
@@ -245,7 +244,8 @@ def main():
   from . import jax_vision as jvision
   from ..qwen3_vl import jax_text as qwen_text
   from ..qwen3_vl import jax_vision as _qv
-  from ...safetensors_io import safe_open
+  from ...hub import is_gcs, join_path, stage_metadata
+  from ...safetensors_io import load_torch_model_from_gcs, stream_matching
 
   init_jax_distributed()
   torchax.enable_globally()
@@ -259,17 +259,21 @@ def main():
   )
 
   began = time.perf_counter()
-  img_snap, text_dir = _resolve_snapshots(args.model_id, args.text_model_id)
-  vae_dir = os.path.join(
-      img_snap,
-      "vae_diffusers" if os.path.isdir(os.path.join(img_snap, "vae_diffusers")) else "vae",
-  )
+  img_snap, text_dir = _resolve_snapshots(
+      args.model_id, args.text_model_id, allow_gcs=True)
+  text_snap = (text_dir.rstrip("/").rsplit("/", 1)[0]
+               if is_gcs(text_dir)
+               else os.path.dirname(text_dir.rstrip(os.sep)))
+  img_meta = stage_metadata(img_snap)
+  vae_sub = ("vae_diffusers"
+             if os.path.isdir(os.path.join(img_meta, "vae_diffusers")) else "vae")
   dit_sub = (
       "transformer_diffusers"
-      if os.path.isdir(os.path.join(img_snap, "transformer_diffusers"))
+      if os.path.isdir(os.path.join(img_meta, "transformer_diffusers"))
       else "transformer"
   )
-  with open(os.path.join(vae_dir, "config.json")) as f:
+  vae_dir = join_path(img_snap, vae_sub)
+  with open(os.path.join(img_meta, vae_sub, "config.json")) as f:
     vae_cfg = json.load(f)
   lat_mean_np = np.asarray(vae_cfg["latents_mean"], np.float32).reshape(1, -1, 1, 1)
   lat_std_np = np.asarray(vae_cfg["latents_std"], np.float32).reshape(1, -1, 1, 1)
@@ -283,14 +287,18 @@ def main():
 
   # -- 1. Load Qwen3-VL Text & Vision Towers ---------------------------------
   t0 = time.perf_counter()
-  tokenizer = AutoTokenizer.from_pretrained(os.path.join(img_snap, "tokenizer"))
-  processor = AutoProcessor.from_pretrained(os.path.join(img_snap, "processor"))
+  tokenizer = AutoTokenizer.from_pretrained(
+      os.path.join(img_meta, "tokenizer"), local_files_only=True)
+  processor = AutoProcessor.from_pretrained(
+      os.path.join(img_meta, "processor"), local_files_only=True)
   encoder, cfg_text = jtext.build(text_dir, dtype=dtype, abstract=True)
-  jtext.load(encoder, text_dir, mesh=mesh, spec_fn=jtext.param_spec)
+  with torchax.disable_temporarily():
+    jtext.load(encoder, text_dir, mesh=mesh, spec_fn=jtext.param_spec)
   vision_model = None
   if args.reference:
     vision_model, _ = jvision.build(text_dir, dtype=dtype, abstract=True)
-    jvision.load(vision_model, text_dir, mesh=mesh, spec_fn=lambda k, n: P())
+    with torchax.disable_temporarily():
+      jvision.load(vision_model, text_dir, mesh=mesh, spec_fn=lambda k, n: P())
     if tp_axis_size(mesh) > 1:
       _qv.HEAD_SHARD_AXIS = "tp"
   print(f"  text encoder loaded ({time.perf_counter() - t0:.1f}s)", flush=True)
@@ -298,9 +306,14 @@ def main():
   # -- 2. Load PyTorch MiniMaxH3ImageTransformer2DModel & Wrap in Torchax -----
   t0 = time.perf_counter()
   with torchax.disable_temporarily():
-    pt_dit = MiniMaxH3ImageTransformer2DModel.from_pretrained(
-        img_snap, subfolder=dit_sub, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True
-    ).eval()
+    if is_gcs(img_snap):
+      pt_dit = load_torch_model_from_gcs(
+          MiniMaxH3ImageTransformer2DModel, join_path(img_snap, dit_sub),
+          dtype=torch.bfloat16, shared=False)
+    else:
+      pt_dit = MiniMaxH3ImageTransformer2DModel.from_pretrained(
+          img_snap, subfolder=dit_sub, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True
+      ).eval()
     pt_dit.requires_grad_(False)
   install_attention(
       pt_dit,
@@ -328,21 +341,24 @@ def main():
     vae_encoder = nnx.eval_shape(lambda: jvae.Encoder3d(dtype=dtype, rngs=nnx.Rngs(0)))
     quant_conv = jvae.PostQuantConv(48, dtype=dtype, rngs=nnx.Rngs(0))
   dec_params, enc_params, qc_params = {}, {}, {}
-  for shard in sorted(glob.glob(os.path.join(vae_dir, "*.safetensors"))):
-    with safe_open(shard, framework="flax") as reader:
-      for k in reader.keys():
-        if k.startswith("decoder."):
-          dec_params[k] = reader.get_tensor(k)
-        elif k.startswith("post_quant_conv."):
-          leaf = getattr(post_q, k.split(".")[-1])
-          leaf.value = put_rep(
-              np.asarray(reader.get_tensor(k),
-                         dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape)
-          )
-        elif args.reference and k.startswith("encoder."):
-          enc_params[k] = reader.get_tensor(k)
-        elif args.reference and k.startswith("quant_conv."):
-          qc_params[k] = reader.get_tensor(k)
+  _vae_prefixes = (
+      ("decoder.", "post_quant_conv.", "encoder.", "quant_conv.")
+      if args.reference else ("decoder.", "post_quant_conv.")
+  )
+  with torchax.disable_temporarily():
+    for k, val in stream_matching(
+        vae_dir, lambda k: k.startswith(_vae_prefixes), framework="flax"):
+      if k.startswith("decoder."):
+        dec_params[k] = val
+      elif k.startswith("post_quant_conv."):
+        leaf = getattr(post_q, k.split(".")[-1])
+        leaf.value = put_rep(
+            np.asarray(val, dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape)
+        )
+      elif k.startswith("encoder."):
+        enc_params[k] = val
+      elif k.startswith("quant_conv."):
+        qc_params[k] = val
   jvae.load_decoder(decoder, dec_params, mesh=mesh, spec_for=lambda _n, _d: P())
   dec_graph, dec_state = nnx.split(decoder)
   pq_graph, pq_state = nnx.split(post_q)
@@ -442,7 +458,7 @@ def main():
           mm_token_type_ids=mm_ids,
           image_pad_id=img_pad,
       )
-      pos3 = r2v.text_positions(img_snap, pres["ids"], pres["grid_thw"], pres["mm_token_type_ids"])
+      pos3 = r2v.text_positions(text_snap, pres["ids"], pres["grid_thw"], pres["mm_token_type_ids"])
     p_embeds = r2v.encode_text_with_vision(
         encoder, vision_model, pres, pos3, cfg_text, dtype,
         stop_at_layer=TEXT_ENCODER_LAYER, jit=True, mesh=mesh,

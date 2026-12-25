@@ -236,8 +236,15 @@ class LayerwiseOffloadManager:
               break
         full_shape = None
         g = self.gather
-        if (g is not None and staged.dim() >= 1 and staged.shape[0] % g[1] == 0
-            and staged.numel() * staged.element_size() >= (1 << 20)):
+        gspec = getattr(module, "_dt_gather_spec", None)
+        pre = gspec.pop(attr, None) if gspec is not None else None
+        if pre is not None:
+          if g is None or (g[0], g[1]) != (pre[0], pre[1]):
+            raise RuntimeError(
+                f"pre-sliced gather tensor {attr} {pre[:2]} mismatches manager.gather")
+          full_shape = pre[2]
+        elif (g is not None and staged.dim() >= 1 and staged.shape[0] % g[1] == 0
+              and staged.numel() * staged.element_size() >= (1 << 20)):
           # `gather` (rank, world, group): keep only this rank's 1/world of
           # rows on the host; `prefetch_layer` uploads it and all-gathers
           # the full tensor over ICI (c779: 208.6 -> 24.4 ms a 0.9 GiB layer

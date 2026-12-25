@@ -10,7 +10,6 @@ latents its denoise loop leaves.
 """
 
 import functools
-import glob
 import json
 import os
 
@@ -27,8 +26,9 @@ class VideoDecoder:
     from flax import nnx
 
     from ...distributed import make_global_array, to_host_numpy
+    from ...hub import join_path, stage_metadata
     from ...kernels import splash as csa
-    from ...safetensors_io import safe_open
+    from ...safetensors_io import stream_matching
     from . import jax_dit as jdit
     from . import jax_vae as jvae
 
@@ -38,7 +38,8 @@ class VideoDecoder:
     dtype = jnp.bfloat16
     P = jax.sharding.PartitionSpec
     replicated = jax.sharding.NamedSharding(mesh, P())
-    with open(os.path.join(snapshot, "vae", "config.json")) as f:
+    vae_dir = join_path(snapshot, "vae")
+    with open(os.path.join(stage_metadata(vae_dir), "config.json")) as f:
       cfg = json.load(f)
     self.lat_mean = make_global_array(
         np.asarray(cfg["latents_mean"], np.float32).reshape(1, -1, 1, 1, 1), replicated)
@@ -71,15 +72,15 @@ class VideoDecoder:
     post_q = jvae.PostQuantConv(jvae.CONFIG["in_channels"], dtype=dtype,
                                 rngs=nnx.Rngs(0))
     params = {}
-    for shard in sorted(glob.glob(os.path.join(snapshot, "vae", "*.safetensors"))):
-      with safe_open(shard, framework="flax") as reader:
-        for k in reader.keys():
-          if k.startswith("decoder."):
-            params[k] = reader.get_tensor(k)
-          elif k.startswith("post_quant_conv."):
-            leaf = getattr(post_q, k.split(".")[-1])
-            arr = np.asarray(reader.get_tensor(k), dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape)
-            leaf.value = make_global_array(arr, replicated)
+    for k, val in stream_matching(
+        vae_dir, lambda k: k.startswith(("decoder.", "post_quant_conv.")),
+        framework="flax"):
+      if k.startswith("decoder."):
+        params[k] = val
+      else:
+        leaf = getattr(post_q, k.split(".")[-1])
+        arr = np.asarray(val, dtype=jnp.dtype(leaf.value.dtype)).reshape(leaf.value.shape)
+        leaf.value = make_global_array(arr, replicated)
     jvae.load_decoder(
         decoder, params, mesh=mesh,
         spec_for=(lambda _n, _d: P()) if self._tile_shard else None,
