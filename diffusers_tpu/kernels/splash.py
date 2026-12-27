@@ -127,6 +127,31 @@ def _splash_vmem_limit_bytes() -> int:
   return 2 * vmem_bytes
 
 
+def _splash_llo_flags(
+    head_dim: int, fixed_m_only: bool = False
+) -> dict[str, Any] | None:
+  """Mosaic ``CompilerParams.flags`` for Splash attention.
+
+  Hybrid blocks (``fixed_m_only=False``) and non-128 head dims (e.g. VAE)
+  always keep the default ``XLA_TPU_FORCE_LP_LLO_SCHEDULER=True``. For
+  ``fixed_m_only=True`` with ``head_dim == 128``, ``DT_SPLASH_SM_LLO`` selects:
+    - ``""`` / ``"base"``: ``{"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}``
+    - ``"no_lp"``: ``None`` (omit ``XLA_TPU_FORCE_LP_LLO_SCHEDULER``)
+  """
+  default = {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}
+  if head_dim != 128 or not fixed_m_only:
+    return default
+  raw = os.environ.get("DT_SPLASH_SM_LLO", "").strip()
+  low = raw.lower()
+  if low in ("", "base"):
+    return default
+  if low == "no_lp":
+    return None
+  raise ValueError(
+      f"Invalid DT_SPLASH_SM_LLO={raw!r}; expected 'base' or 'no_lp'"
+  )
+
+
 def _exp2(x: jax.Array) -> jax.Array:
   return jnp.exp2(x)
 
@@ -577,12 +602,16 @@ def _splash_attention_forward(
   """
   # Output keeps the caller's dtype: Q is re-cast to E4M3 below and
   # inheriting that would halve output precision.
-  compute_dtype = q.dtype
+  compute_dtype = (
+      jnp.bfloat16 if (qk_fp8 and q.dtype == jnp.float8_e4m3fn) else q.dtype
+  )
   if qk_fp8:
     # E4M3 Q/K into the QK dot; casts sit at tile-load granularity and
     # halve both tiles' bytes. Saturating: post-qk-norm rows are O(1).
-    q = fp8_cast.quantize_saturating(q)
-    k = fp8_cast.quantize_saturating(k)
+    if q.dtype != jnp.float8_e4m3fn:
+      q = fp8_cast.quantize_saturating(q)
+    if k.dtype != jnp.float8_e4m3fn:
+      k = fp8_cast.quantize_saturating(k)
   num_q_heads, padded_q_seq_len, head_dim_qk = q.shape
   head_dim_v = v.shape[-1]
   bq, bkv = block_sizes.block_q, block_sizes.block_kv
@@ -751,7 +780,7 @@ def _splash_attention_forward(
               if (use_vmem_scratch and _use_parallel_q_default())
               else ("parallel", "arbitrary", "arbitrary")
           ),
-          flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
+          flags=_splash_llo_flags(head_dim_qk, fixed_m_only=fixed_m_only),
           vmem_limit_bytes=_splash_vmem_limit_bytes(),
       ),
       out_shape=out_shapes,
@@ -916,7 +945,15 @@ def attention(
     fo_mode = "force" if fixed_m_only else "0"
   else:
     fo_mode = str(fixed_m_only).strip().lower()
-  can_fixed_only = use_fixed_m and (use_static_fo or (kv_len is None and not kv_mask_all))
+  _is_cond = fo_mode in ("cond", "1", "true")
+  _cond_d_ok = (not _is_cond) or (int(query.shape[-1]) == 128 and not pv_fp8)
+  _cond_kv_ok = (
+      _is_cond and os.environ.get("DT_SPLASH_COND_KVLEN", "0") == "1"
+  )
+  can_fixed_only = use_fixed_m and (
+      use_static_fo
+      or ((kv_len is None or _cond_kv_ok) and not kv_mask_all and _cond_d_ok)
+  )
   # When keeping the shared hybrid kernel with static_m (`not use_static_fo`),
   # pass `static_m=None` to the kernel body so it reads `mk_ref[0, h]` (100.0)
   # and compiles to the exact same Mosaic kernel as non-static blocks.
@@ -937,8 +974,36 @@ def attention(
 
       def _run_q_chunk(qc):
         ql = qc.shape[1]
+        _bq, _bkv, _bkvc, _lo = block_q, block_kv, block_kv_compute, kv_mask_last_only
+        if qc.shape[-1] == 128:
+          _sm_bkv = int(os.environ.get("DT_SPLASH_SM_BKV", "0") or "0")
+          _sm_bkvc = int(os.environ.get("DT_SPLASH_SM_BKVC", "0") or "0")
+          _sm_bq = int(os.environ.get("DT_SPLASH_SM_BQ", "0") or "0")
+          _hyb_bkv = int(os.environ.get("DT_SPLASH_HYB_BKV", "0") or "0")
+          _max_pad = int(os.environ.get("DT_SPLASH_MAX_PAD", "2048") or "2048")
+          _bkv_changed = False
+          if f_only:
+            if _sm_bkv > 0 and kv_orig_len >= _sm_bkv:
+              _bkv = _bkvc = _sm_bkv
+              _bkv_changed = (_bkv != block_kv)
+            if _sm_bq > 0 and ql >= _sm_bq:
+              _bq = _sm_bq
+            if (_sm_bkvc > 0 and kv_orig_len >= _bkv
+                and (_sm_bkv == 0 or kv_orig_len >= _sm_bkv)):
+              if _bkv % _sm_bkvc != 0:
+                raise ValueError(
+                    f"block_kv_compute={_sm_bkvc} does not divide block_kv={_bkv}"
+                )
+              _bkvc = _sm_bkvc
+          elif _hyb_bkv > 0 and kv_orig_len >= _hyb_bkv:
+            _bkv = _bkvc = _hyb_bkv
+            _bkv_changed = (_bkv != block_kv)
+          if _bkv_changed and kv_len is not None and _lo:
+            _rem = kv_orig_len % _bkv
+            if (_rem or _bkv) < _max_pad:
+              _lo = False
         bsizes = _local_blocks(
-            ql, kv_orig_len, block_q, block_kv, block_kv_compute
+            ql, kv_orig_len, _bq, _bkv, _bkvc
         )
         do_t = bool(
             eff_transpose_out
@@ -949,7 +1014,7 @@ def attention(
         # kernel accumulates f32). mk_in is closed over, so it stays unmapped
         # under the vmap — matching the kernel's prefetch operand.
         out = _splash_attention_forward(
-            qc.astype(jnp.bfloat16),
+            qc if (qk_fp8 and qc.dtype == jnp.float8_e4m3fn) else qc.astype(jnp.bfloat16),
             k_3d,
             v_3d,
             mk_in,
@@ -962,7 +1027,7 @@ def attention(
             pv_recenter=pv_recenter,
             dynamic_kv=kv_len is not None,
             kv_mask_all=kv_mask_all,
-            kv_mask_last_only=kv_mask_last_only,
+            kv_mask_last_only=_lo,
             unroll=unroll,
             use_vmem_scratch=eff_vmem_scratch,
             use_cost_estimate=use_cost_estimate,
@@ -976,9 +1041,14 @@ def attention(
         return out[:, :ql, ...]
 
       _sqt = os.environ.get("DT_SPLASH_SPLIT_Q_TAIL", "0")
-      if _sqt in ("1", "2") and block_q >= 512 and q_orig_len > block_q:
-        rem = q_orig_len % block_q
-        lim = (block_q // 2) if _sqt == "1" else ((3 * block_q) // 4)
+      _sqt_bq = block_q
+      if f_only and q_3d.shape[-1] == 128:
+        _sm_bq_sqt = int(os.environ.get("DT_SPLASH_SM_BQ", "0") or "0")
+        if _sm_bq_sqt > 0:
+          _sqt_bq = _sm_bq_sqt
+      if _sqt in ("1", "2") and _sqt_bq >= 512 and q_orig_len > _sqt_bq:
+        rem = q_orig_len % _sqt_bq
+        lim = (_sqt_bq // 2) if _sqt == "1" else ((3 * _sqt_bq) // 4)
         if 0 < rem <= lim:
           return jnp.concatenate(
               [_run_q_chunk(q_3d[:, :-rem, :]), _run_q_chunk(q_3d[:, -rem:, :])],
@@ -990,13 +1060,19 @@ def attention(
 
   if can_fixed_only and fo_mode == "force":
     return _run_vmap(query, key, value, mk_arr, True)
-  if can_fixed_only and fo_mode in ("cond", "1", "true"):
+  if can_fixed_only and _is_cond:
+    _q_cond, _k_cond = query, key
+    if qk_fp8:
+      # Hoist E4M3 casts outside lax.cond so K's cast is shared across Q-slabs
+      # and Q's cast stays fusible with upstream RoPE.
+      _q_cond = fp8_cast.quantize_saturating(query.astype(jnp.bfloat16))
+      _k_cond = fp8_cast.quantize_saturating(key)
     return jax.lax.cond(
         jnp.all(mk_arr[1] > 0.5),
         lambda q_, k_, v_, mk_: _run_vmap(q_, k_, v_, mk_, True),
         lambda q_, k_, v_, mk_: _run_vmap(q_, k_, v_, mk_, False),
-        query,
-        key,
+        _q_cond,
+        _k_cond,
         value,
         mk_arr,
     )

@@ -84,6 +84,74 @@ _FIXED_M: bool = True
 _ROT_TPU = None
 _BHSD_MODE: str = "full"
 _GET_I8_OPS = None
+_GET_F8_OPS = None
+_BF16_QKV_W3D_OP = None
+_KV4_BKV: int = 4096
+
+
+def _get_bf16_qkv_w3d_op():
+  """Register and cache a BF16 ``(1, S, K) x (K, H*128) -> (1, H, S, 128)`` op."""
+  global _BF16_QKV_W3D_OP
+  if _BF16_QKV_W3D_OP is not None:
+    return _BF16_QKV_W3D_OP
+  import jax.numpy as jnp
+  import torch
+
+  def _bf16_qkv_w3d(x: jax.Array, w_t: jax.Array) -> jax.Array:
+    k = int(w_t.shape[0])
+    h = int(w_t.shape[1]) // 128
+    w3 = w_t.reshape(k, h, 128)
+    acc = jax.lax.dot_general(
+        x[0], w3, (((1,), (0,)), ((), ())),
+        precision=jax.lax.Precision.DEFAULT,
+    )
+    return jnp.swapaxes(acc, 0, 1)[None]
+
+  op = torch.tpu.pallas.jax_op("pallas::h3_bf16_qkv_w3d_v1", _bf16_qkv_w3d)
+
+  @op.register_fake
+  def _fake_bf16_qkv_w3d(x, w_t):
+    return torch.empty(
+        (x.shape[0], w_t.shape[1] // 128, x.shape[1], 128),
+        dtype=x.dtype, device=x.device, memory_format=torch.contiguous_format,
+    )
+
+  _BF16_QKV_W3D_OP = op
+  return op
+
+
+def _pinned_kv_hi() -> int:
+  """High-tier runtime-KV block size registered into the ``_OP_KV4*`` slots."""
+  pin = os.environ.get("DT_OURS_KV_BKV", "").strip()
+  if pin:
+    v = int(pin)
+    if v > 0 and v != 2048:
+      return v
+  return 4096
+
+
+def _splash_env_tag() -> str:
+  """Deterministic op-name suffix for non-default splash override env vars."""
+  parts = []
+  for env, pfx, default in (
+      ("DT_SPLASH_SM_BKV", "smb", "0"),
+      ("DT_SPLASH_SM_BKVC", "smc", "0"),
+      ("DT_SPLASH_SM_BQ", "smq", "0"),
+      ("DT_SPLASH_HYB_BKV", "hb", "0"),
+      ("DT_SPLASH_MAX_PAD", "mp", "2048"),
+      ("DT_SPLASH_SM_LLO", "smllo", "base"),
+      ("DT_SPLASH_COND_KVLEN", "ckv", "0"),
+  ):
+    val = os.environ.get(env, "").strip()
+    if val and val.lower() != default:
+      parts.append(f"{pfx}_{val}")
+  if not parts:
+    return ""
+  import hashlib
+  joined = "_".join(parts)
+  if all(c.isalnum() or c == "_" for c in joined) and len(joined) <= 48:
+    return "_" + joined
+  return "_cfg" + hashlib.sha1(joined.encode("utf-8")).hexdigest()[:10]
 
 
 def _lin(mod, x):
@@ -110,8 +178,10 @@ def _op_for(bq: int, bkv: int, fixed_m: bool, *, pre_scaled: bool = False,
   par_q = os.environ.get("DT_SPLASH_PARALLEL_Q", "1") == "1"
   in_vmem_t = os.environ.get("DT_SPLASH_IN_VMEM_T", "1") == "1"
   fixed_only = os.environ.get("DT_SPLASH_FIXED_ONLY", "0").strip().lower()
+  env_tag = _splash_env_tag()
+  kv_hi = _pinned_kv_hi()
   key = (bq, bkv, fixed_m, QK_FP8, PV_FP8, vmem_scratch, cost_est,
-         par_q, in_vmem_t, fixed_only, pre_scaled, static_m)
+         par_q, in_vmem_t, fixed_only, pre_scaled, static_m, env_tag, kv_hi)
   if key in _REGISTERED:
     return _REGISTERED[key]
   import torch
@@ -149,7 +219,8 @@ def _op_for(bq: int, bkv: int, fixed_m: bool, *, pre_scaled: bool = False,
           + sm_tag
           + (f"_fo_{fixed_only}" if (fixed_m and static_m is None and fixed_only != "0") else "")
           + (f"_sqt{os.environ.get('DT_SPLASH_SPLIT_Q_TAIL', '0')}"
-             if os.environ.get("DT_SPLASH_SPLIT_Q_TAIL", "0") in ("1", "2") else ""))
+             if os.environ.get("DT_SPLASH_SPLIT_Q_TAIL", "0") in ("1", "2") else "")
+          + env_tag)
   op = torch.tpu.pallas.jax_op(name, fn)
   op_kn = None if static_m is not None else torch.tpu.pallas.jax_op(name + "_kn", fn_kn)
 
@@ -163,7 +234,7 @@ def _op_for(bq: int, bkv: int, fixed_m: bool, *, pre_scaled: bool = False,
           kv_mask_last_only=last_only,
           use_vmem_scratch=vmem_scratch, use_cost_estimate=cost_est,
           pre_scaled=pre_scaled, static_m=static_m,
-          transpose_out=in_vmem_t)
+          fixed_m_only=fixed_only, transpose_out=in_vmem_t)
     suffix = f"_kvlen{bkv_kv}" + ("_lo" if last_only else "")
     return torch.tpu.pallas.jax_op(name + suffix, fn_kv)
 
@@ -177,18 +248,18 @@ def _op_for(bq: int, bkv: int, fixed_m: bool, *, pre_scaled: bool = False,
           kv_mask_last_only=last_only,
           use_vmem_scratch=vmem_scratch, use_cost_estimate=cost_est,
           pre_scaled=pre_scaled, k_norm_max=k_norm_max,
-          transpose_out=in_vmem_t)
+          fixed_m_only=fixed_only, transpose_out=in_vmem_t)
     suffix = f"_kvlen{bkv_kv}" + ("_lo" if last_only else "") + "_kn"
     return torch.tpu.pallas.jax_op(name + suffix, fn_kv_kn)
 
   op_kv = mk_kv(2048, False)
-  op_kv4 = mk_kv(4096, False)
+  op_kv4 = mk_kv(kv_hi, False)
   op_kv_lo = mk_kv(2048, True)
-  op_kv4_lo = mk_kv(4096, True)
+  op_kv4_lo = mk_kv(kv_hi, True)
   op_kv_kn = None if static_m is not None else mk_kv_kn(2048, False)
-  op_kv4_kn = None if static_m is not None else mk_kv_kn(4096, False)
+  op_kv4_kn = None if static_m is not None else mk_kv_kn(kv_hi, False)
   op_kv_lo_kn = None if static_m is not None else mk_kv_kn(2048, True)
-  op_kv4_lo_kn = None if static_m is not None else mk_kv_kn(4096, True)
+  op_kv4_lo_kn = None if static_m is not None else mk_kv_kn(kv_hi, True)
   # jax_op's default fake kernel runs a full, uncached jax.export of the
   # kernel every time Dynamo traces a call, only to read the output shape.
   # The output has the query's shape and dtype. Bitwise identical output;
@@ -243,7 +314,7 @@ def _vae_op_for(static_m: float | None = None):
         block_kv=bkv, block_kv_compute=bkv,
         use_fixed_m=True, qk_fp8=False, pv_fp8=False,
         use_vmem_scratch=True, use_cost_estimate=True,
-        static_m=static_m, transpose_out=False)
+        static_m=static_m, fixed_m_only=False, transpose_out=False)
 
   def _mk_kv(last_only: bool):
     def fn_vae_kv(query: jax.Array, key: jax.Array, value: jax.Array,
@@ -254,7 +325,7 @@ def _vae_op_for(static_m: float | None = None):
           use_fixed_m=True, qk_fp8=False, pv_fp8=False,
           kv_len=kv_len[0], kv_mask_last_only=last_only,
           use_vmem_scratch=True, use_cost_estimate=True,
-          static_m=static_m, transpose_out=False)
+          static_m=static_m, fixed_m_only=False, transpose_out=False)
     tag_kv = (f"_sm{int(round(static_m))}" if static_m is not None else "") + (
         "_kv_lo" if last_only else "_kv"
     )
@@ -856,18 +927,23 @@ def _use_kv_last_only(seq: int, bkv: int) -> bool:
 
 
 def _select_kv_op(seq: int, *, use_sm: bool, pre_scaled: bool):
-  """Selects the runtime-KV op (2048 vs 4096, last-block-only vs general)."""
+  """Selects the runtime-KV op (2048 vs ``_KV4_BKV``, last-block-only vs general)."""
   bkv = kv_bkv(seq)
+  if bkv != 2048 and bkv != _KV4_BKV:
+    raise ValueError(
+        f"DT_OURS_KV_BKV={bkv} was not registered at install() "
+        f"(registered: 2048, {_KV4_BKV})"
+    )
   lo = _use_kv_last_only(seq, bkv)
   if use_sm:
-    if bkv == 4096:
+    if bkv == _KV4_BKV:
       return _OP_KV4_LO_SM100 if (lo and _OP_KV4_LO_SM100 is not None) else _OP_KV4_SM100
     return _OP_KV_LO_SM100 if (lo and _OP_KV_LO_SM100 is not None) else _OP_KV_SM100
   if pre_scaled and _OP_KV_PS is not None:
-    if bkv == 4096:
+    if bkv == _KV4_BKV:
       return _OP_KV4_LO_PS if (lo and _OP_KV4_LO_PS is not None) else _OP_KV4_PS
     return _OP_KV_LO_PS if (lo and _OP_KV_LO_PS is not None) else _OP_KV_PS
-  if bkv == 4096:
+  if bkv == _KV4_BKV:
     return _OP_KV4_LO if (lo and _OP_KV4_LO is not None) else _OP_KV4
   return _OP_KV_LO if (lo and _OP_KV_LO is not None) else _OP_KV
 
@@ -897,9 +973,11 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
     par_q = os.environ.get("DT_SPLASH_PARALLEL_Q", "1") == "1"
     in_vmem_t = os.environ.get("DT_SPLASH_IN_VMEM_T", "1") == "1"
     fixed_only = os.environ.get("DT_SPLASH_FIXED_ONLY", "0").strip().lower()
+    env_tag = _splash_env_tag()
+    kv_hi = _pinned_kv_hi()
     op = _op_for(BQ, BKV, fixed_m)   # the only config used; register before compiling
     base_key = (BQ, BKV, fixed_m, QK_FP8, PV_FP8, vmem_scratch, cost_est,
-                par_q, in_vmem_t, fixed_only, False, None)
+                par_q, in_vmem_t, fixed_only, False, None, env_tag, kv_hi)
     op_kn = _REGISTERED[base_key + ("kn",)]
     op_kv = _REGISTERED[base_key + ("kv",)]
     op_kv4 = _REGISTERED[base_key + ("kv4",)]
@@ -911,7 +989,7 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
     op_kv4_lo_kn = _REGISTERED[base_key + ("kv4_lo_kn",)]
     op_ps = _op_for(BQ, BKV, fixed_m, pre_scaled=True)
     ps_key = (BQ, BKV, fixed_m, QK_FP8, PV_FP8, vmem_scratch, cost_est,
-              par_q, in_vmem_t, fixed_only, True, None)
+              par_q, in_vmem_t, fixed_only, True, None, env_tag, kv_hi)
     op_ps_kn = _REGISTERED[ps_key + ("kn",)]
     op_kv_ps = _REGISTERED[ps_key + ("kv",)]
     op_kv4_ps = _REGISTERED[ps_key + ("kv4",)]
@@ -925,7 +1003,7 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
     if fixed_m and not PV_FP8:
       op_sm100 = _op_for(BQ, BKV, True, pre_scaled=True, static_m=100.0)
       sm_key = (BQ, BKV, True, QK_FP8, PV_FP8, vmem_scratch, cost_est,
-                par_q, in_vmem_t, fixed_only, True, 100.0)
+                par_q, in_vmem_t, fixed_only, True, 100.0, env_tag, kv_hi)
       op_kv_sm100 = _REGISTERED[sm_key + ("kv",)]
       op_kv4_sm100 = _REGISTERED[sm_key + ("kv4",)]
       op_kv_lo_sm100 = _REGISTERED[sm_key + ("kv_lo",)]
@@ -952,9 +1030,16 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
   global _OP_KV_PS_KN, _OP_KV4_PS_KN, _OP_KV_LO_PS_KN, _OP_KV4_LO_PS_KN
   global _OP_SM100, _OP_KV_SM100, _OP_KV4_SM100, _OP_KV_LO_SM100, _OP_KV4_LO_SM100
   global _OP_VAE, _OP_VAE_SM12
-  global _FIXED_M, _ROT_TPU, _BHSD_MODE, _GET_I8_OPS
-  from diffusers_tpu.backends.tt_common import get_int8_linear_ops as _gi8
+  global _FIXED_M, _ROT_TPU, _BHSD_MODE, _GET_I8_OPS, _GET_F8_OPS, _KV4_BKV
+  from diffusers_tpu.backends.tt_common import (
+      get_fp8_linear_ops as _gf8,
+      get_int8_linear_ops as _gi8,
+  )
   _GET_I8_OPS = _gi8
+  _GET_F8_OPS = _gf8
+  if os.environ.get("DT_QKV_BF16_W3D", "0") == "1":
+    _get_bf16_qkv_w3d_op()
+  _KV4_BKV = _pinned_kv_hi()
   _TORCH = torch
   _OP, _OP_KV, _OP_KV4, _OP_KV_LO, _OP_KV4_LO = op, op_kv, op_kv4, op_kv_lo, op_kv4_lo
   _OP_KN, _OP_KV_KN, _OP_KV4_KN, _OP_KV_LO_KN, _OP_KV4_LO_KN = (
@@ -1243,20 +1328,73 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
                 ki = attn.to_k.forward_preq(_qx, _sx, out_dtype=_odt)
                 vi = attn.to_v.forward_preq(_qx, _sx, out_dtype=_odt)
             else:
-              qi = attn.to_q.forward_preq(_qx, _sx, out_dtype=_odt)
-              ki = attn.to_k.forward_preq(_qx, _sx, out_dtype=_odt)
-              vi = attn.to_v.forward_preq(_qx, _sx, out_dtype=_odt)
+              _qkv_w3d = (
+                  os.environ.get("DT_QKV_FP8_LAYOUT", "0").strip().lower() == "w3d"
+              )
+              _f8_ops = (
+                  _GET_F8_OPS()
+                  if (_qkv_w3d and _GET_F8_OPS is not None)
+                  else None
+              )
+              if (_f8_ops is not None and len(_f8_ops) >= 4
+                  and _odt == torch.bfloat16
+                  and _qx.ndim == 3 and _qx.shape[0] == 1
+                  and getattr(attn.to_q, "_fp8", False)
+                  and getattr(attn.to_k, "_fp8", False)
+                  and getattr(attn.to_v, "_fp8", False)
+                  and getattr(attn.to_q, "weight_q_t", None) is not None
+                  and getattr(attn.to_k, "weight_q_t", None) is not None
+                  and getattr(attn.to_v, "weight_q_t", None) is not None
+                  and attn.to_q.bias is None and attn.to_k.bias is None and attn.to_v.bias is None
+                  and attn.to_q.weight_q_t.shape[1] == attn.heads * 128
+                  and attn.to_k.weight_q_t.shape[1] == attn.heads * 128
+                  and attn.to_v.weight_q_t.shape[1] == attn.heads * 128):
+                _bhsd_op = _f8_ops[3]
+                qi = _bhsd_op(_qx, _sx, attn.to_q.weight_q_t, attn.to_q.weight_scale)
+                ki = _bhsd_op(_qx, _sx, attn.to_k.weight_q_t, attn.to_k.weight_scale)
+                vi = _bhsd_op(_qx, _sx, attn.to_v.weight_q_t, attn.to_v.weight_scale)
+              else:
+                qi = attn.to_q.forward_preq(_qx, _sx, out_dtype=_odt)
+                ki = attn.to_k.forward_preq(_qx, _sx, out_dtype=_odt)
+                vi = attn.to_v.forward_preq(_qx, _sx, out_dtype=_odt)
           elif attn.fused_projections:
             qi, ki, vi = attn.to_qkv(xi).chunk(3, dim=-1)
+          elif (os.environ.get("DT_QKV_BF16_W3D", "0") == "1"
+                and _BF16_QKV_W3D_OP is not None
+                and xi.dtype == torch.bfloat16
+                and xi.ndim == 3 and xi.shape[0] == 1
+                and not getattr(attn.to_q, "_fp8", False)
+                and not getattr(attn.to_k, "_fp8", False)
+                and not getattr(attn.to_v, "_fp8", False)
+                and not getattr(attn.to_q, "_int8", False)
+                and not getattr(attn.to_k, "_int8", False)
+                and not getattr(attn.to_v, "_int8", False)
+                and getattr(attn.to_q, "weight_t", None) is not None
+                and getattr(attn.to_k, "weight_t", None) is not None
+                and getattr(attn.to_v, "weight_t", None) is not None
+                and attn.to_q.weight_t.dtype == torch.bfloat16
+                and attn.to_k.weight_t.dtype == torch.bfloat16
+                and attn.to_v.weight_t.dtype == torch.bfloat16
+                and attn.to_q.bias is None and attn.to_k.bias is None and attn.to_v.bias is None
+                and attn.to_q.weight_t.shape[1] == attn.heads * 128
+                and attn.to_k.weight_t.shape[1] == attn.heads * 128
+                and attn.to_v.weight_t.shape[1] == attn.heads * 128):
+            qi = _BF16_QKV_W3D_OP(xi, attn.to_q.weight_t)
+            ki = _BF16_QKV_W3D_OP(xi, attn.to_k.weight_t)
+            vi = _BF16_QKV_W3D_OP(xi, attn.to_v.weight_t)
           else:
             qi = attn.to_q(xi)
             ki = attn.to_k(xi)
             vi = attn.to_v(xi)
           # Transpose to (B, H, S_i, D) BEFORE RMSNorm so S_i (8-aligned) occupies
           # the sublane dim instead of H_loc=7 (avoids 7->8 tile padding waste).
-          qi = attn.norm_q(qi.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
-          ki = attn.norm_k(ki.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
-          vi = vi.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
+          if qi.ndim == 4:
+            qi = attn.norm_q(qi)
+            ki = attn.norm_k(ki)
+          else:
+            qi = attn.norm_q(qi.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
+            ki = attn.norm_k(ki.unflatten(-1, (attn.heads, -1)).transpose(1, 2))
+            vi = vi.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
           if rotary_emb is not None:
             if use_full_rope and qi.shape[-1] == 128:
               cs, sn = cos128[:, :, a:b, :], sin128[:, :, a:b, :]

@@ -66,3 +66,135 @@ def quantize_v_per_head(
   repeats = num_q_heads // value.shape[1]
   v_scale_q = jnp.repeat(v_scale, repeats) if repeats > 1 else v_scale
   return v_q, v_scale_q
+
+
+def fp8_qkv_proj_bhsd(
+    q_x: "jnp.ndarray",
+    w_q: "jnp.ndarray",
+    w_scale: "jnp.ndarray",
+    x_scale: "jnp.ndarray | None" = None,
+    *,
+    w_is_oi: bool = True,
+    head_dim: int = 128,
+    out_dtype=jnp.bfloat16,
+) -> "jnp.ndarray":
+  """3D-weight W8A8 E4M3 Q/K/V projection returning ``(1, H, S, head_dim)``.
+
+  Reshapes the quantized weight along the output axis into ``(H, head_dim)``
+  before ``lax.dot_general`` so XLA can emit the ``(S, H, head_dim)`` result
+  directly with ``head_dim`` minor and ``S`` on the sublane axis, avoiding
+  post-matmul transpose/relayout copies.
+  """
+  import jax
+
+  s, k = int(q_x.shape[0]), int(q_x.shape[1])
+  out_dim = int(w_q.shape[0] if w_is_oi else w_q.shape[1])
+  if head_dim <= 0 or out_dim % head_dim != 0:
+    raise ValueError(f"out_dim={out_dim} is not divisible by head_dim={head_dim}")
+  h = out_dim // head_dim
+  if w_is_oi:
+    w3 = w_q.reshape(h, head_dim, k)
+    dnums = (((1,), (2,)), ((), ()))
+  else:
+    w3 = w_q.reshape(k, h, head_dim)
+    dnums = (((1,), (0,)), ((), ()))
+  acc = jax.lax.dot_general(
+      q_x,
+      w3,
+      dnums,
+      precision=jax.lax.Precision.DEFAULT,
+      preferred_element_type=jnp.float32,
+  )
+  ws3 = w_scale.reshape(1, h, head_dim)
+  if x_scale is not None:
+    y = acc * (x_scale.reshape(s, 1, 1) * ws3)
+  else:
+    y = acc * ws3
+  return jnp.swapaxes(y.astype(out_dtype), 0, 1)[None]
+
+
+def fp8_to_out_quant_pallas(
+    o_hsd: "jnp.ndarray",
+) -> "tuple[jnp.ndarray, jnp.ndarray]":
+  """Single-pass per-token E4M3 quant + ``(H, L, 128) -> (L, H*128)`` merge.
+
+  On TPU for ``bfloat16`` inputs with ``D == 128``, ``1 <= H <= 128``, and
+  ``L >= 128`` divisible by 128, reads each ``(H, bl, 128)`` tile once into
+  VMEM, computes the exact per-row ``abs().max()`` across ``(H, 128)``
+  (accumulating elementwise across ``H`` before a single lane reduction), and
+  writes contiguous ``(bl, H*128)`` E4M3 output with no intermediate f32 spill
+  or transpose copies (``bl=256`` when ``H <= 64`` and ``L % 256 == 0``, else
+  ``bl=128`` so double-buffered tiles stay within the default 16 MiB Pallas
+  VMEM limit). Falls back to the equivalent XLA expression otherwise (set
+  ``JAX_PLATFORMS=cpu`` when JIT-tracing on CPU on a TPU host).
+  """
+  import jax
+
+  h, l, d = int(o_hsd.shape[0]), int(o_hsd.shape[1]), int(o_hsd.shape[2])
+  bl_cands = (256, 128) if h <= 64 else (128,)
+  bl = next((b for b in bl_cands if l >= b and l % b == 0), 0)
+  try:
+    is_tpu = jax.default_backend() == "tpu"
+    if (is_tpu and isinstance(o_hsd, jax.Array)
+        and not isinstance(o_hsd, jax.core.Tracer)):
+      is_tpu = all(dev.platform == "tpu" for dev in o_hsd.devices())
+  except Exception:  # noqa: BLE001
+    is_tpu = False
+
+  if (not is_tpu or bl == 0 or l < 128 or d != 128 or h < 1 or h > 128
+      or o_hsd.dtype != jnp.bfloat16):
+    qmax = jnp.float32(448.0)
+    rmax = jnp.maximum(
+        jnp.max(jnp.abs(o_hsd), axis=(0, 2)).astype(jnp.float32),
+        jnp.float32(1e-12),
+    )
+    sc = (rmax / qmax)[:, None]
+    inv = (qmax / rmax)[None, :, None]
+    o_q, inv = jax.lax.optimization_barrier((o_hsd, inv))
+    qo = jnp.clip(o_q.astype(jnp.float32) * inv, -qmax, qmax).astype(
+        jnp.float8_e4m3fn
+    )
+    return jnp.swapaxes(qo, 0, 1).reshape(l, h * d), sc
+
+  from jax.experimental import pallas as pl
+  from jax.experimental.pallas import tpu as pltpu
+
+  def _quant_merge(o_ref, q_ref, sc_ref):
+    def _amax_body(hi, cur):
+      return jnp.maximum(cur, jnp.abs(o_ref[hi, :, :]))
+
+    m = jax.lax.fori_loop(
+        1, h, _amax_body, jnp.abs(o_ref[0, :, :]), unroll=True
+    )
+    qmax = jnp.float32(448.0)
+    rmax = jnp.maximum(
+        jnp.max(m, axis=1, keepdims=True).astype(jnp.float32),
+        jnp.float32(1e-12),
+    )
+    inv = qmax / rmax
+    sc_ref[...] = jnp.broadcast_to(rmax / qmax, (bl, 128))
+
+    def _q_body(hi, _):
+      x = o_ref[hi, :, :].astype(jnp.float32) * inv
+      q_ref[:, pl.ds(hi * d, d)] = jnp.clip(x, -qmax, qmax).astype(
+          jnp.float8_e4m3fn
+      )
+      return None
+
+    jax.lax.fori_loop(0, h, _q_body, None, unroll=True)
+
+  q_out, sc_out = pl.pallas_call(
+      _quant_merge,
+      out_shape=(
+          jax.ShapeDtypeStruct((l, h * d), jnp.float8_e4m3fn),
+          jax.ShapeDtypeStruct((l, 128), jnp.float32),
+      ),
+      grid=(l // bl,),
+      in_specs=[pl.BlockSpec((h, bl, d), lambda i: (0, i, 0))],
+      out_specs=(
+          pl.BlockSpec((bl, h * d), lambda i: (i, 0)),
+          pl.BlockSpec((bl, 128), lambda i: (i, 0)),
+      ),
+      compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+  )(o_hsd)
+  return q_out, sc_out[:, 0:1]

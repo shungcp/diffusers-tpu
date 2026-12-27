@@ -13,6 +13,18 @@ configuration. Most have a command-line flag; prefer it.
 | `DT_PALLAS_FFN` (`--pallas-ffn`), `DT_PALLAS_FFN_BM`, `DT_PALLAS_FFN_ALLREDUCE` | off | Sequence-tiled Pallas SwiGLU FFN (opt-in; slower except short sequences) |
 | `DT_INT8_ACT` | off | W8A8: int8 activations with `--int8-weights` |
 | `DT_QK_FP8` | off | Q and K in float8 in the attention kernel (image pipeline; `--qk-fp8`) |
+| `DT_JAX_ULY_O_QUANT` | 1 | Quantize attention output before the `to_out` transpose on quantized (`--fp8` / W8A8 `--int8`) Q-slab runs (no effect on BF16 or whole-stream TP8; `0` = off) |
+| `DT_TO_OUT_FP8_PALLAS` | 0 | Set to 1 to fuse FP8 `to_out` `amax`, E4M3 quantization and transpose in a Pallas kernel on TPU (requires `DT_JAX_ULY_O_QUANT=1`, `batch=1`, `bfloat16`, `head_dim=128`, `1 <= H <= 128`, per-shard `L >= 128` and `L % 128 == 0`, i.e. global multiple of `tp * 128`; falls back to XLA otherwise, unused on INT8) |
+| `DT_QKV_FP8_LAYOUT` | 0 | Set to `w3d` for 3D-weight FP8 QKV projection on TP QKV Q-slab runs (`batch=1`, `head_dim=128`, `out_dim % (tp * 128) == 0`; avoids QKV transpose copies on v7x-8) |
+| `DT_QKV_BF16_W3D` | 0 | Set to 1 for 3D-weight BF16 QKV projection on TP QKV Q-slab runs (`batch=1`, `ndim == 3`, `head_dim=128`, `out_dim % (tp * 128) == 0`) |
+| `DT_SPLASH_SM_BKV`, `DT_SPLASH_SM_BKVC`, `DT_SPLASH_SM_BQ` | 0 | Opt-in `block_kv`, `block_kv_compute`, and `block_q` overrides for the fixed-only (`head_dim=128`) Splash branch (`0` = off; `block_kv` must be divisible by `block_kv_compute`) |
+| `DT_SPLASH_HYB_BKV` | 0 | Opt-in `block_kv` override for the hybrid (`head_dim=128`) Splash branch (`0` = off); leaves `--block-kv` and `--sparse-topk` unchanged |
+| `DT_SPLASH_MAX_PAD` | 2048 | Minimum trailing KV tile size required to keep `kv_mask_last_only` when a per-branch `block_kv` override changes `block_kv` under runtime `kv_len` |
+| `DT_SPLASH_SM_LLO` | `base` | Scheduler preset for the fixed-only (`head_dim=128`) Splash branch: `base` (default LP) or `no_lp` (omits `XLA_TPU_FORCE_LP_LLO_SCHEDULER`); hybrid and VAE always keep default LP |
+| `DT_SPLASH_STATIC_M_FIXED_ONLY` | auto | Use the fixed-only Splash kernel for `static_m` blocks (`auto` is on for v6e, and also for `qk_fp8` and `head_dim <= 64` including on v7x-8; set `1` on v7x-8 BF16 / BF16-QK `head_dim=128` when pairing with `DT_SPLASH_SM_LLO=no_lp`) |
+| `DT_SPLASH_FIXED_ONLY` | 0 | Set to `cond` to dispatch eligible `head_dim=128` (non-`pv_fp8`) hybrid attention to the fixed-only branch when the per-slab bound holds (hoists E4M3 Q/K casts outside `lax.cond`) |
+| `DT_SPLASH_COND_KVLEN` | 0 | Set to 1 to allow `DT_SPLASH_FIXED_ONLY=cond` on runtime-`kv_len` attention calls |
+| `DT_SPLASH_COND_DENSE_ONLY` | 0 | Set to 1 to keep `sparse_splash` on the hybrid kernel (`fixed_m_only=0`) when `DT_SPLASH_FIXED_ONLY=cond` is enabled for dense steps (does not override `force`) |
 | `DT_SERVER_PARK` | off | Server: park the DiT on host during a reference's text stage instead of shrinking the vision chunk |
 | `DT_WARM_VIDEO_DECODE` | 1 | Server: compile the video decoder at start-up (0 skips; the first request pays it) |
 | `DT_WEIGHT_CACHE` | off | Image pipeline: cache converted weights on disk |

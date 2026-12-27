@@ -238,7 +238,7 @@ _H3_FP8_LINEAR_OPS: tuple | None = None
 
 
 def get_h3_fp8_linear_ops():
-  """Register and return ``(dyn_op, preq_op, nt_preq_op)`` ``jax_op``s for TPU W8A8 E4M3 FP8.
+  """Register and return ``(dyn_op, preq_op, nt_preq_op[, preq_bhsd_op])`` ``jax_op``s for TPU W8A8 E4M3 FP8.
 
   Direct FP8 ``lax.dot_general`` via ``jax_op`` avoids ``torch._scaled_mm``
   upcasting operands to fp32 on newer libtpu. Supports 2D ``(M, K)`` and 3D
@@ -248,6 +248,8 @@ def get_h3_fp8_linear_ops():
   - ``dyn_op(x, w_q_t, w_scale)``: per-row E4M3 quant + NN ``(in, out)`` dot -> ``x.dtype``
   - ``preq_op(q_x, x_scale, w_q_t, w_scale)``: pre-quantized NN ``(in, out)`` dot -> ``bf16``
   - ``nt_preq_op(q_x, x_scale, w_q_oi, w_scale)``: pre-quantized NT ``(out, in)`` dot -> ``bf16``
+  - ``preq_bhsd_op(q_x, x_scale, w_q_t, w_scale)``: optional 4th op (appended
+    when ``DT_QKV_FP8_LAYOUT=w3d``), 3D-weight QKV dot -> ``(1, H, S, 128)`` ``bf16``
   """
   global _H3_FP8_LINEAR_OPS
   if _H3_FP8_LINEAR_OPS is not None:
@@ -312,7 +314,33 @@ def get_h3_fp8_linear_ops():
         dtype=torch.bfloat16, device=q_x.device, memory_format=torch.contiguous_format,
     )
 
-  _H3_FP8_LINEAR_OPS = (dyn_op, preq_op, nt_preq_op)
+  if os.environ.get("DT_QKV_FP8_LAYOUT", "0").strip().lower() == "w3d":
+    from diffusers_tpu.kernels.fp8_cast import fp8_qkv_proj_bhsd
+
+    def _preq_bhsd_fn(
+        q_x: jax.Array, x_scale: jax.Array, w_q_t: jax.Array, w_scale: jax.Array
+    ) -> jax.Array:
+      return fp8_qkv_proj_bhsd(
+          q_x[0], w_q_t, w_scale, x_scale,
+          w_is_oi=False, head_dim=128, out_dtype=jnp.bfloat16,
+      )
+
+    preq_bhsd_op = torch.tpu.pallas.jax_op(
+        "pallas::h3_fp8_qkv_bhsd_w3d_v1", _preq_bhsd_fn
+    )
+
+    @preq_bhsd_op.register_fake
+    def _fake_preq_bhsd(q_x, x_scale, w_q_t, w_scale):
+      del x_scale, w_scale
+      return torch.empty(
+          (q_x.shape[0], w_q_t.shape[1] // 128, q_x.shape[1], 128),
+          dtype=torch.bfloat16, device=q_x.device,
+          memory_format=torch.contiguous_format,
+      )
+
+    _H3_FP8_LINEAR_OPS = (dyn_op, preq_op, nt_preq_op, preq_bhsd_op)
+  else:
+    _H3_FP8_LINEAR_OPS = (dyn_op, preq_op, nt_preq_op)
   from .tt_common import set_fp8_linear_ops
   set_fp8_linear_ops(_H3_FP8_LINEAR_OPS)
   return _H3_FP8_LINEAR_OPS

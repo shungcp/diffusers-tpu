@@ -894,6 +894,9 @@ def attention(
     fo_mode = "0"
   elif fixed_m_only is None:
     fo_mode = _fixed_only_mode_default()
+    if (fo_mode in ("cond", "1", "true")
+        and os.environ.get("DT_SPLASH_COND_DENSE_ONLY", "0") == "1"):
+      fo_mode = "0"
   elif isinstance(fixed_m_only, bool):
     fo_mode = "force" if fixed_m_only else "0"
   else:

@@ -32,6 +32,7 @@ for b in $(seq 20000 20 31000 | shuf | head -200); do
 done
 [ -n "$BASE" ] || { echo "no free port range" >&2; exit 1; }
 export TORCH_TPU_SLICEBUILDER_ADDRESSES=$(for j in 0 1 2 3 4 5 6 7; do printf "localhost:%d," $((BASE + j)); done | sed 's/,$//')
+unset TORCH_DEVICE_BACKEND_AUTOLOAD
 # torch_tpu environments usually lack torchvision; diffusers only needs a few names from it.
 export PYTHONPATH=$R/compat/torchvision_stub${PYTHONPATH:+:$PYTHONPATH}
 # SparseCore collective offload + Q-slab FSDP pipeline + compiled outer shell (libtpu 0.0.55+):

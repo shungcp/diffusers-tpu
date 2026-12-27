@@ -88,6 +88,9 @@ def register(seq: int, bq: int, bkv: int, fixed_m: bool):
   par_q = os.environ.get("DT_SPLASH_PARALLEL_Q", "1") == "1"
   in_vmem_t = os.environ.get("DT_SPLASH_IN_VMEM_T", "1") == "1"
   fixed_only = os.environ.get("DT_SPLASH_FIXED_ONLY", "0").strip().lower()
+  if (fixed_only in ("cond", "1", "true")
+      and os.environ.get("DT_SPLASH_COND_DENSE_ONLY", "0") == "1"):
+    fixed_only = "0"
   layout = STATE["layout"]
   from diffusers_tpu.backends.ours_splash_tt import _qslab_cuts, _use_kv_last_only, kv_bkv
   from diffusers_tpu.backends.tt_common import is_v7x_topology

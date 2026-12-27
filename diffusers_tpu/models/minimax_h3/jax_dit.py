@@ -1002,7 +1002,10 @@ def _build_modules():
           ws_v = _wsc(self.attn.to_v.weight_scale[...], None)
           ws_q = _wsc(self.attn.to_q.weight_scale[...], None)
       _uly_v_bar = (os.environ.get("DT_JAX_ULY_V_BAR", "1") == "1")
-      _uly_o_quant = (os.environ.get("DT_JAX_ULY_O_QUANT", "0") == "1")
+      _uly_o_quant = (os.environ.get("DT_JAX_ULY_O_QUANT", "1") == "1")
+      _to_out_fp8_pallas = (os.environ.get("DT_TO_OUT_FP8_PALLAS", "0") == "1")
+      _qkv_fp8_w3d = (os.environ.get("DT_QKV_FP8_LAYOUT", "0").strip().lower() == "w3d")
+      _qkv_bf16_w3d = (os.environ.get("DT_QKV_BF16_W3D", "0") == "1")
       _uly_defer_raw = os.environ.get("DT_JAX_ULY_DEFER_Q", "").strip().lower()
       _ns = len(slab_specs)
       _uly_defer_set = set()
@@ -1158,29 +1161,108 @@ def _build_modules():
             # swapaxes(1, 2): before keeps Q/K dots single-output bf16; after
             # prevents norm_k/norm_q from hoisting bf16->f32 above swapaxes
             # while keeping S_i (8-aligned) on the sublane dim (~50 ms/step saved!).
-            kx = _qkv_q(self.attn.to_k, apply_act_scale=False)
-            vx = _qkv_q(self.attn.to_v, apply_act_scale=True)
-            qx = _qkv_q(self.attn.to_q, apply_act_scale=False)
-            kx, qx, vx = jax.lax.optimization_barrier((kx, qx, vx))
-            k_sw, q_sw = jax.lax.optimization_barrier((
-                jnp.swapaxes(kx.reshape(sh), 1, 2),
-                jnp.swapaxes(qx.reshape(sh), 1, 2),
-            ))
+            _tp_d = max(tp, 1) * 128
+            if (not _qkv_i8
+                and _qkv_fp8_w3d
+                and q_h1_rep.ndim == 3
+                and q_h1_rep.shape[0] == 1
+                and self.attn.head_dim == 128
+                and self.attn.to_q.weight[...].shape[0] % _tp_d == 0
+                and self.attn.to_k.weight[...].shape[0] % _tp_d == 0
+                and self.attn.to_v.weight[...].shape[0] % _tp_d == 0):
+              from ...kernels.fp8_cast import fp8_qkv_proj_bhsd
+              _q2 = q_h1_rep[0]
+              _s1 = s_h1_rep.reshape(-1)
+              def _qkv_bhsd(lin, *, apply_act_scale=True):
+                _w = lin.weight[...]
+                _ws = lin.weight_scale[...]
+                if tp > 1 and hasattr(jax, "shard_map"):
+                  _P = jax.sharding.PartitionSpec
+                  if apply_act_scale:
+                    return jax.shard_map(
+                        lambda ql, wl, wsl, sl: fp8_qkv_proj_bhsd(
+                            ql, wl, wsl, sl, w_is_oi=True,
+                            head_dim=128, out_dtype=h1_i.dtype),
+                        in_specs=(_P(), _P("tp", None), _P("tp"), _P()),
+                        out_specs=_P(None, "tp", None, None),
+                        check_vma=False,
+                    )(_q2, _w, _ws, _s1)
+                  return jax.shard_map(
+                      lambda ql, wl, wsl: fp8_qkv_proj_bhsd(
+                          ql, wl, wsl, None, w_is_oi=True,
+                          head_dim=128, out_dtype=h1_i.dtype),
+                      in_specs=(_P(), _P("tp", None), _P("tp")),
+                      out_specs=_P(None, "tp", None, None),
+                      check_vma=False,
+                  )(_q2, _w, _ws)
+                return fp8_qkv_proj_bhsd(
+                    _q2, _w, _ws, _s1 if apply_act_scale else None,
+                    w_is_oi=True, head_dim=128, out_dtype=h1_i.dtype,
+                )
+              k_sw = jax.lax.optimization_barrier(_qkv_bhsd(self.attn.to_k, apply_act_scale=False))
+              v_i = _qkv_bhsd(self.attn.to_v, apply_act_scale=True)
+              q_sw = jax.lax.optimization_barrier(_qkv_bhsd(self.attn.to_q, apply_act_scale=False))
+            else:
+              kx = _qkv_q(self.attn.to_k, apply_act_scale=False)
+              vx = _qkv_q(self.attn.to_v, apply_act_scale=True)
+              qx = _qkv_q(self.attn.to_q, apply_act_scale=False)
+              kx, qx, vx = jax.lax.optimization_barrier((kx, qx, vx))
+              k_sw, q_sw = jax.lax.optimization_barrier((
+                  jnp.swapaxes(kx.reshape(sh), 1, 2),
+                  jnp.swapaxes(qx.reshape(sh), 1, 2),
+              ))
+              v_i = jnp.swapaxes(vx.reshape(sh), 1, 2)
             k_n = self.attn.norm_k(k_sw)
             q_n = self.attn.norm_q(q_sw)
             k_i = apply_rope_bhsd(k_n, *rope_i, permuted=perm_rope) if rope_i is not None else k_n
-            v_i = jnp.swapaxes(vx.reshape(sh), 1, 2)
             q_i = apply_rope_bhsd(q_n, *rope_i, permuted=perm_rope) if rope_i is not None else q_n
           else:
             h1_rep = h1_i if (whole_stream or prefetched_h1 is not None) else _wsc(h1_i, None, None, None)
-            kx = _wsc(self.attn.to_k(h1_rep), None, None, "tp")
-            vx = _wsc(self.attn.to_v(h1_rep), None, None, "tp")
-            qx = _wsc(self.attn.to_q(h1_rep), None, None, "tp")
-            k_n = self.attn.norm_k(jnp.swapaxes(kx.reshape(sh), 1, 2))
-            q_n = self.attn.norm_q(jnp.swapaxes(qx.reshape(sh), 1, 2))
-            k_i = apply_rope_bhsd(k_n, *rope_i, permuted=perm_rope) if rope_i is not None else k_n
-            v_i = jnp.swapaxes(vx.reshape(sh), 1, 2)
-            q_i = apply_rope_bhsd(q_n, *rope_i, permuted=perm_rope) if rope_i is not None else q_n
+            _tp_d = max(tp, 1) * 128
+            if (_qkv_bf16_w3d
+                and h1_rep.ndim == 3
+                and h1_rep.shape[0] == 1
+                and self.attn.head_dim == 128
+                and _is_plain_linear(self.attn.to_q)
+                and _is_plain_linear(self.attn.to_k)
+                and _is_plain_linear(self.attn.to_v)
+                and self.attn.to_q.weight[...].shape[0] % _tp_d == 0
+                and self.attn.to_k.weight[...].shape[0] % _tp_d == 0
+                and self.attn.to_v.weight[...].shape[0] % _tp_d == 0):
+              _h2 = h1_rep[0]
+              def _qkv_bf16_bhsd(lin):
+                _w = lin.weight[...]
+                _prec = lin.precision
+                def _proj(hl, wl):
+                  w3 = wl.reshape(wl.shape[0] // 128, 128, wl.shape[1])
+                  acc = jax.lax.dot_general(
+                      hl, w3, (((1,), (2,)), ((), ())), precision=_prec)
+                  return jnp.swapaxes(acc, 0, 1)[None]
+                if tp > 1 and hasattr(jax, "shard_map"):
+                  _P = jax.sharding.PartitionSpec
+                  return jax.shard_map(
+                      _proj,
+                      in_specs=(_P(), _P("tp", None)),
+                      out_specs=_P(None, "tp", None, None),
+                      check_vma=False,
+                  )(_h2, _w)
+                return _proj(_h2, _w)
+              k_sw = _qkv_bf16_bhsd(self.attn.to_k)
+              v_i = _qkv_bf16_bhsd(self.attn.to_v)
+              q_sw = _qkv_bf16_bhsd(self.attn.to_q)
+              k_n = self.attn.norm_k(k_sw)
+              q_n = self.attn.norm_q(q_sw)
+              k_i = apply_rope_bhsd(k_n, *rope_i, permuted=perm_rope) if rope_i is not None else k_n
+              q_i = apply_rope_bhsd(q_n, *rope_i, permuted=perm_rope) if rope_i is not None else q_n
+            else:
+              kx = _wsc(self.attn.to_k(h1_rep), None, None, "tp")
+              vx = _wsc(self.attn.to_v(h1_rep), None, None, "tp")
+              qx = _wsc(self.attn.to_q(h1_rep), None, None, "tp")
+              k_n = self.attn.norm_k(jnp.swapaxes(kx.reshape(sh), 1, 2))
+              q_n = self.attn.norm_q(jnp.swapaxes(qx.reshape(sh), 1, 2))
+              k_i = apply_rope_bhsd(k_n, *rope_i, permuted=perm_rope) if rope_i is not None else k_n
+              v_i = jnp.swapaxes(vx.reshape(sh), 1, 2)
+              q_i = apply_rope_bhsd(q_n, *rope_i, permuted=perm_rope) if rope_i is not None else q_n
         ks.append(k_i)
         vs.append(v_i)
         qs.append(q_i)
@@ -1352,24 +1434,45 @@ def _build_modules():
         if use_fsdp_out_q and _uly_o_quant and o_i.shape[0] == 1:
           o_3d = _wsc(o_i[0].astype(x_i.dtype), None, "tp", None)
           _o_i8 = (w_out.dtype == jnp.int8)
-          _o_qmax = jnp.float32(127.0) if _o_i8 else jnp.float32(448.0)
-          _o_rmax = jnp.maximum(
-              jnp.max(jnp.abs(o_3d), axis=(0, 2)).astype(jnp.float32),
-              jnp.float32(1e-12),
-          )
-          _o_sc = (_o_rmax / _o_qmax)[:, None]
-          _o_inv = (_o_qmax / _o_rmax)[None, :, None]
-          if _o_i8:
-            _qo = jnp.clip(
-                jnp.round(o_3d.astype(jnp.float32) * _o_inv), -_o_qmax, _o_qmax
-            ).astype(jnp.int8)
-            _o_pref = jnp.int32
-          else:
-            _qo = jnp.clip(
-                o_3d.astype(jnp.float32) * _o_inv, -_o_qmax, _o_qmax
-            ).astype(jnp.float8_e4m3fn)
+          _tp_l = max(tp, 1) * 128
+          if (_to_out_fp8_pallas
+              and w_out.dtype == jnp.float8_e4m3fn
+              and o_3d.dtype == jnp.bfloat16
+              and o_3d.shape[-1] == 128
+              and 1 <= o_3d.shape[0] <= 128
+              and o_3d.shape[1] >= _tp_l
+              and o_3d.shape[1] % _tp_l == 0):
+            from ...kernels.fp8_cast import fp8_to_out_quant_pallas
+            if tp > 1 and hasattr(jax, "shard_map"):
+              _P = jax.sharding.PartitionSpec
+              _qo2, _o_sc = jax.shard_map(
+                  fp8_to_out_quant_pallas,
+                  in_specs=(_P(None, "tp", None),),
+                  out_specs=(_P("tp", None), _P("tp", None)),
+                  check_vma=False,
+              )(o_3d)
+            else:
+              _qo2, _o_sc = fp8_to_out_quant_pallas(o_3d)
             _o_pref = jnp.float32
-          _qo2 = jnp.swapaxes(_qo, 0, 1).reshape(o_3d.shape[1], -1)
+          else:
+            _o_qmax = jnp.float32(127.0) if _o_i8 else jnp.float32(448.0)
+            _o_rmax = jnp.maximum(
+                jnp.max(jnp.abs(o_3d), axis=(0, 2)).astype(jnp.float32),
+                jnp.float32(1e-12),
+            )
+            _o_sc = (_o_rmax / _o_qmax)[:, None]
+            _o_inv = (_o_qmax / _o_rmax)[None, :, None]
+            if _o_i8:
+              _qo = jnp.clip(
+                  jnp.round(o_3d.astype(jnp.float32) * _o_inv), -_o_qmax, _o_qmax
+              ).astype(jnp.int8)
+              _o_pref = jnp.int32
+            else:
+              _qo = jnp.clip(
+                  o_3d.astype(jnp.float32) * _o_inv, -_o_qmax, _o_qmax
+              ).astype(jnp.float8_e4m3fn)
+              _o_pref = jnp.float32
+            _qo2 = jnp.swapaxes(_qo, 0, 1).reshape(o_3d.shape[1], -1)
           _o_acc = jax.lax.dot_general(
               _qo2, w_out, (((1,), (1,)), ((), ())),
               preferred_element_type=_o_pref,

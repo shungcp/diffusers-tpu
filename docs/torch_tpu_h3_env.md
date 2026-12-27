@@ -13,11 +13,23 @@ configuration. Prefer the command-line flags where one exists.
 | `DT_REF_CACHE` | 8 | `--ref-cache` | Encoded reference latents kept for repeated references (0 = off) |
 | `DT_POST_ATTN_PIPE` | on for v7x-8, else off | `--[no-]post-attn-pipe` | Two-slab all-reduce/compute overlap; helps on v7x-8, not on v6e-8 |
 | `DT_VAE_ENC_NO_TILE` | 0 | `--no-vae-enc-tile` | Encode the reference frame whole instead of in tiles: faster on v7x-8 but not the released behaviour (latents differ 20-24%) |
-| `DT_OURS_KV_BKV` | 4096 on v7x-8, by length elsewhere | `--kv-block` | Kv block of the runtime-length attention kernel |
+| `DT_OURS_KV_BKV` | 4096 on v7x-8, by length elsewhere | `--kv-block` | Kv block of the runtime-length attention kernel; supports non-4096 values (e.g. `5120`) registered at `install()` |
 | `DT_OURS_BQ` / `DT_OURS_BKV` | 2048 / 4096 | | Attention q / kv blocks |
 | `DT_OURS_QK_FP8` | off | | Q and K in float8 inside the attention kernel (lossy) |
+| `DT_SPLASH_SM_BKV` / `DT_SPLASH_SM_BKVC` / `DT_SPLASH_SM_BQ` | 0 | | Opt-in `block_kv`, `block_kv_compute`, and `block_q` overrides for the fixed-only (`head_dim=128`) Splash branch (`0` = off; `block_kv` must be divisible by `block_kv_compute`) |
+| `DT_SPLASH_HYB_BKV` | 0 | | Opt-in `block_kv` override for the hybrid (`head_dim=128`) Splash branch (`0` = off); leaves `--kv-block` and sparse attention unchanged |
+| `DT_SPLASH_MAX_PAD` | 2048 | | Minimum trailing KV tile size required to keep `kv_mask_last_only` when a per-branch `block_kv` override changes `block_kv` under runtime `kv_len` (e.g. `256` on 256-padded H3-Video/4K) |
+| `DT_SPLASH_SM_LLO` | `base` | | Scheduler preset for the fixed-only (`head_dim=128`) Splash branch: `base` (default LP) or `no_lp` (omits `XLA_TPU_FORCE_LP_LLO_SCHEDULER`); hybrid and VAE always keep default LP |
+| `DT_SPLASH_STATIC_M_FIXED_ONLY` | auto | | Use the fixed-only Splash kernel for `static_m` blocks (`auto` is on for v6e, and also for `qk_fp8` and `head_dim <= 64` including on v7x-8; set `1` on v7x-8 BF16 / BF16-QK `head_dim=128` when pairing with `DT_SPLASH_SM_LLO=no_lp`) |
+| `DT_SPLASH_FIXED_ONLY` | 0 | | Set to `cond` to dispatch eligible `head_dim=128` (non-`pv_fp8`) hybrid attention to the fixed-only branch when the per-slab bound holds (VAE ops stay `False`) |
+| `DT_SPLASH_COND_KVLEN` | 0 | | Set to 1 to allow `DT_SPLASH_FIXED_ONLY=cond` on runtime-`kv_len` attention calls (used by `torch_tpu` H3-Video and H3-Image) |
+| `DT_SPLASH_COND_DENSE_ONLY` | 0 | | Set to 1 to keep sparse attention on the hybrid kernel (`fixed_m_only=0`) when `DT_SPLASH_FIXED_ONLY=cond` is enabled for dense steps (does not override `force`) |
+| `DT_TT_FP8_JAX_OP` | 0 | | Set to 1 to route FP8 W8A8 linear layers through the direct `jax_op` path (recommended on v7x-8) |
+| `DT_TT_PER_BLOCK_STATIC_M` | 0 | | Set to 1 to select `static_m` per block instead of per AOT group (auto-set to `1` under H3-Image `--ulysses`; raises `static_m` coverage, e.g. `20/50 -> 38/50` FP8 and `30/50 -> 40/50` BF16 on v7x-8 H3-Video) |
+| `DT_QKV_FP8_LAYOUT` | 0 | | Set to `w3d` for 3D-weight FP8 QKV projection (`(1, H, S, 128)`, avoids QKV transpose copies on v7x-8; requires `DT_TT_FP8_JAX_OP=1`) |
+| `DT_QKV_BF16_W3D` | 0 | | Set to 1 for 3D-weight BF16 QKV projection (`(1, H, S, 128)`; requires `--pretranspose` / `weight_t`, `bfloat16`, `batch=1`, no bias) |
 | `DT_DIT_PRECOMPILE` / `DT_DIT_PRECOMPILE_START` | 1 / prefetch | | Compile a new text bucket's DiT program in the background (0 = off) |
-| `DT_AOT_PERSIST` | `~/.cache/diffusers_tpu/aot_programs` | | Where compiled DiT programs are saved and reloaded (empty = off) |
+| `DT_AOT_PERSIST` | `~/.cache/diffusers_tpu/aot_programs` | | Where compiled DiT programs are saved and reloaded (empty = off; also skips the `AOTCompiledFunction` fast path, adding ~63–74 ms denoise / 58–79 ms E2E on v6e-8 4K H3-Image) |
 | `DT_SPMD_SAFE` | 1 | | Compile each block's all-reduces into the block's program |
 | `DT_GCS_META_CACHE` | `<tmpdir>/diffusers_tpu_gcs` | | Local directory for staged `gs://` configs, tokenizers, index files, and `audio_vae` (keep off shared NFS) |
 | `DT_GCS_META_REFRESH` | 0 | | Set to 1 to re-pull cached `gs://` metadata and staged subdirs once per local launch |

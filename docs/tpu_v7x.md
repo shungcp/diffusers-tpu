@@ -88,6 +88,121 @@ Upgrading to **`libtpu 0.0.55`** and enabling SparseCore collective offload (dis
 
 JAX `(denoise + video decode)` splits (2/4-device measured 2026-11-04; 8-device 2026-12-23, `libtpu 0.0.55`): `t2va` lossy — 2 dev `111.1 s` (`93.9 + 12.9`), 4 dev `68.5 s` (`54.0 + 9.7`), 8 dev `21.0 s` (`17.4 + 1.2`); `t2va` lossless — 2 dev `305.8 s` (`289.0 + 12.8`), 4 dev `170.3 s` (`156.6 + 9.6`), 8 dev `68.3 s` (`65.7 + 1.2`); `ref2va` lossy — 2 dev `137.4 s` (`119.1 + 12.8`), 4 dev `83.0 s` (`67.6 + 9.7`), 8 dev `30.3 s` (`26.5 + 1.2`); `ref2va` lossless — 8 dev `86.1 s` (`83.5 + 1.2`, was `101.9 s`).
 
+### 3.3 MiniMax-H3 FP8 W8A8, Splash Tile/Scheduler & Pallas `to_out` (2026-12-25–27) / FP8 W8A8、Splash 分块/调度与 Pallas `to_out`
+
+Measured on `v7x-8` (`768×1344`, 345 frames, `--steps 20` = 19 denoising steps, with audio, all `nan=0`) using `jax 0.12.1` (Python 3.12), `torch-tpu 0.2.0` (Python 3.14), and `libtpu 0.0.55`. Unless noted, JAX rows use `DT_KEEP_DIT=1` + `libtcmalloc` + `--runs 2` (video decode `1.3 s`), and `torch_tpu` rows report warm `run 1` (or best of warm `run 1–2` where noted) with `DT_AOT_GROUP=10 DT_VAE_TILE_BATCH=6` (and `DT_TT_FP8_JAX_OP=1` for FP8 W8A8). PSNR and DINOv2 are scored against the same-backend BF16 reference.
+
+测于 `v7x-8`（`768×1344`、345 帧、`--steps 20` 即 19 步去噪、含音频、全部 `nan=0`），`jax 0.12.1`（Python 3.12）、`torch-tpu 0.2.0`（Python 3.14）、`libtpu 0.0.55`。除注明外，JAX 行开启 `DT_KEEP_DIT=1` + `libtcmalloc` + `--runs 2`（视频解码 `1.3 s`），`torch_tpu` 行为稳态 `run 1`（注明处为 `run 1–2` 最优；`DT_AOT_GROUP=10 DT_VAE_TILE_BATCH=6`，FP8 W8A8 开启 `DT_TT_FP8_JAX_OP=1`）。PSNR 与 DINOv2 均对比同后端 BF16 参考。
+
+**Dense & ablation progression (JAX and `torch_tpu`) / 稠密与逐步消融**
+
+| Backend & Mode | Config | E2E | Denoise | PSNR | DINOv2 | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| JAX BF16 | 2026-12-25, without `DT_KEEP_DIT` | 69.2 s | — | — | — | Prior 2026-12-23: `68.3 s` |
+| JAX BF16 | `DT_KEEP_DIT=1` base (`2048×4096`) | 68.0 s | 66.4 s | ref | ref | — |
+| JAX BF16 | `+ fo1 + SM_LLO=no_lp` (`kv=4096`) | 66.9 s | 65.3 s | 19.90 dB | 0.9823 | `DT_SPLASH_STATIC_M_FIXED_ONLY=1` |
+| JAX BF16 | `+ sm=10240` (`hyb=4096`) | 65.4 s | 63.8 s | 17.52 dB | 0.9469 | — |
+| JAX BF16 | `+ hyb=5120` | 65.1 s | 63.5 s | 17.39 dB | 0.9482 | — |
+| JAX BF16 | `+ cond` | 65.1 s | 63.4 s | 19.78 dB | 0.9814 | `218` overlays / `64.26 MiB` |
+| JAX BF16 | `+ DT_QKV_BF16_W3D=1` | **64.7 s** | **63.2 s** | 17.56 dB | 0.9675 | `194` overlays / `62.30 MiB` |
+| JAX FP8 + QK-FP8 | 2026-12-25, without `DT_KEEP_DIT` | 63.3 s | 59.9 s | 15.01 dB | 0.9332 | Prior `--qk-fp8`-only: `66.4 s` |
+| JAX FP8 + QK-FP8 | `DT_KEEP_DIT=1` (`oq=0`) | 61.5 s | 59.9 s | — | — | — |
+| JAX FP8 + QK-FP8 | `+ DT_JAX_ULY_O_QUANT=1` | 61.1 s | 59.5 s | — | — | Now default |
+| JAX FP8 + QK-FP8 | `+ DT_QKV_FP8_LAYOUT=w3d` | 60.6 s | 58.9 s | 15.73 dB | 0.9404 | — |
+| JAX FP8 + QK-FP8 | `+ sm=10240, hyb=5120` (`bq=2048`) | 59.5 s | 57.9 s | 14.37 dB | 0.9304 | `252` overlays / `82.10 MiB` |
+| JAX FP8 + QK-FP8 | `+ cond` (single add vs `59.5 s`) | 59.4 s | 57.8 s | 15.37 dB | 0.9344 | — |
+| JAX FP8 + QK-FP8 | `+ qasym` (single add vs `59.5 s`) | 59.4 s | 57.8 s | 15.56 dB | 0.9434 | `104448`-specific slab sizes |
+| JAX FP8 + QK-FP8 | `+ DT_TO_OUT_FP8_PALLAS=1` (single add) | 59.0 s | 57.4 s | 15.12 dB | 0.9190 | `235` overlays / `76.95 MiB` |
+| JAX FP8 + QK-FP8 | `+ cond + qasym + DT_TO_OUT_FP8_PALLAS=1` | **58.8 s** | **57.2 s** | 14.87 dB | 0.9371 | `289` overlays / `100.36 MiB` |
+| JAX FP8 + QK-FP8 | Rejected: `bq=3072, sm=(3072,10240,5120)` | 64.4 s | 62.8 s | — | — | `2446` overlays / `1.05 GiB` |
+| JAX FP8 + BF16-QK | `--fp8`, `oq=1 + w3d + fo1 + no_lp + sm=10240, hyb=4096` | **60.5 s** | 58.9 s | 15.86 dB | 0.9434 | No `--qk-fp8` |
+| `torch_tpu` BF16 | Base (`30/50` `static_m`) | 68.2 s | — | ref | ref | Prior `67.8 s`; 2026-12-25 `68.1 s` |
+| `torch_tpu` BF16 | `+ perblk + fo1 + no_lp + sm=10240, hyb=5120` | 65.7 s | — | 24.64 dB | 0.9924 | `40/50` `static_m` |
+| `torch_tpu` BF16 | `+ cond + COND_KVLEN=1 + DT_QKV_BF16_W3D=1` | **65.5 s** | — | 22.60 dB | 0.9869 | `40/50` `static_m` |
+| `torch_tpu` QK-FP8 | 2026-12-25 (`--qk-fp8` only) | 66.4 s | — | 13.63 dB | 0.9480 | Prior 2026-12-23: `66.1 s` |
+| `torch_tpu` FP8 + QK-FP8 | Base (`20/50` `static_m`) | 61.3 s | — | 14.12 dB | 0.9484 | PSNR/DINO from 2026-12-25 run |
+| `torch_tpu` FP8 + QK-FP8 | `+ DT_TT_PER_BLOCK_STATIC_M=1` | 61.1 s | — | — | — | `38/50` `static_m` |
+| `torch_tpu` FP8 + QK-FP8 | `+ perblk + w3d` | 60.6 s | — | — | — | — |
+| `torch_tpu` FP8 + QK-FP8 | `+ perblk + sm=10240, hyb=5120` | 60.1 s | — | — | — | — |
+| `torch_tpu` FP8 + QK-FP8 | `+ perblk + w3d + sm=10240, hyb=5120` | 59.5 s | — | — | — | `38/50` `static_m` |
+| `torch_tpu` FP8 + QK-FP8 | `+ cond + DT_SPLASH_COND_KVLEN=1` | **59.4 s** | — | 13.99 dB | 0.9446 | `38/50` `static_m` |
+
+**Lossy (`--cache-threshold 0.20`) / 有损加速**
+
+| Backend & Precision | Sparse Config | Dense Steps | E2E | Denoise | PSNR | DINOv2 | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| JAX BF16 | `--sparse-window 16` | 6 | **19.2 s** | 17.6 s | 14.13 dB | 0.9146 | `21.5 s` without `DT_KEEP_DIT` |
+| JAX BF16 | `--sparse-topk 0.25` | 6 | **17.6 s** | 16.0 s | 14.14 dB | 0.9164 | `20.0 s` without `DT_KEEP_DIT` |
+| JAX FP8 + QK-FP8 | `--sparse-topk 0.30` | 6 | 21.3 s | 15.0 s | 13.16 dB | 0.9029 | Without `DT_KEEP_DIT` |
+| JAX FP8 + QK-FP8 | `--sparse-topk 0.25` (`DT_KEEP_DIT=1`) | 6 | 15.8 s | 14.2 s | — | — | `19.6 s` without `DT_KEEP_DIT` |
+| JAX FP8 + QK-FP8 | `--sparse-topk 0.25` (`+ oq1 + w3d + sm10k`) | 6 | 15.2 s | 13.6 s | 12.88 dB | 0.8912 | `hyb=5120` |
+| JAX FP8 + QK-FP8 | `--sparse-topk 0.25` (full combo) | 6 | **15.0 s** | **13.4 s** | 13.18 dB | 0.8972 | `+ cond + qasym + Pallas to_out` |
+| JAX FP8 + QK-FP8 | `--sparse-topk 0.20` (`DT_KEEP_DIT=1`) | 6 | 15.3 s | 13.7 s | 13.14 dB | 0.9049 | `18.8 s` without `DT_KEEP_DIT` |
+| JAX FP8 + QK-FP8 | `--sparse-topk 0.20` (`+ oq1 + w3d + sm10k`) | 6 | 14.8 s | 13.2 s | 12.88 dB | 0.8906 | `hyb=5120` |
+| JAX FP8 + QK-FP8 | `--sparse-topk 0.20` (full combo) | 6 | **14.6 s** | **13.0 s** | 13.22 dB | 0.9010 | `+ cond + qasym + Pallas to_out` |
+| `torch_tpu` BF16 | `--sparse-window 16` | 6 | **19.4 s** | — | 15.67 dB | 0.9442 | 2026-12-25 |
+| `torch_tpu` BF16 | `--sparse-topk 0.30` | 6 | 18.7 s | — | 15.65 dB | 0.9466 | 2026-12-25 |
+| `torch_tpu` BF16 | `--sparse-topk 0.25` | 6 | **17.9 s** | — | 15.70 dB | 0.9472 | 2026-12-25 |
+| `torch_tpu` QK-FP8 | `--sparse-topk 0.25` | 6 | 17.5 s | — | 14.15 dB | 0.9272 | `run 2` (best of `r1–r2`: `17.6 / 17.5 s`) |
+| `torch_tpu` FP8 + QK-FP8 | `--sparse-topk 0.25` (base) | 6 | 15.7 s | — | 14.30 dB | 0.9128 | 2026-12-25 |
+| `torch_tpu` FP8 + QK-FP8 | `--sparse-topk 0.25` (tuned) | 6 | **15.3 s** | — | 13.76 dB | 0.9082 | `perblk + w3d + sm10k + hyb5k` |
+| `torch_tpu` FP8 + QK-FP8 | `--sparse-topk 0.20` (base) | 6 | 15.2 s | — | 14.29 dB | 0.9124 | `run 2` (best of `r1–r2`: `15.3 / 15.2 s`) |
+| `torch_tpu` FP8 + QK-FP8 | `--sparse-topk 0.20` (base) | 4 | **13.1 s** | — | 13.97 dB | 0.9151 | 2026-12-25 |
+
+**Key notes & XProf summary (JAX FP8 step 8)**
+
+- **Step-time breakdown**: `3146.97 -> 3042.22 -> 3000.74 ms/step` (`-146.23 ms/step`, `-2.78 s` over 19 steps), raising `Splash + MXU linear` from `93.03% -> 94.51% -> 95.32%` of DiT module wall (`3000.46 ms/step`, excluding `0.283 ms` scheduler ops; `140.47 ms/step` / `2.67 s` remaining). `DT_QKV_FP8_LAYOUT=w3d` removed `37.93 ms/step` of QKV double-transpose copies and fused `250/300` `V` `dynamic-update-slice` ops; `DT_TO_OUT_FP8_PALLAS=1` kept `300/300` outputs in VMEM (`to_out` `amax + quant + copy` `27.56 -> 5.03 ms/step`, `Wo` `31.35 -> 27.67 ms/step`); `DT_SPLASH_FIXED_ONLY=cond` took the fixed-only branch on `522/576` (`90.6%`) hybrid slab-cores (`9/12` blocks at 100%).
+- **Why `sm=10240` with `bq=2048` (not `12288` or `bq=3072`)**: in standalone microbenchmarks larger tiles such as `(3072, 10240, bkvc=5120)` look slightly faster, but in full-graph E2E compilation on `v7x-8` the compiled overlay size jumped from `~79–82 MiB` (`252` overlays) to `1.05 GiB` (`2446` overlays), regressing denoise by `+3.9 s` (`58.9 -> 62.8 s`; E2E `+3.8 s`, `60.6 -> 64.4 s`). Keeping `bq=2048` and `sm=10240` avoids that overlay bloat and keeps a clean `kv % bkv` tail (JAX padded seq len `104448`, trimmed K/V `103973`, `103973 % 10240 = 1573`; `torch_tpu` `104192 % 10240 = 1792 >= 256`, so set `DT_SPLASH_MAX_PAD=256`). `12288` was tested in the standalone microbenchmark only on `v7x-8` and showed no gain over `10240`.
+- **Hybrid blocks stay on default LP**: `DT_SPLASH_SM_LLO` applies only to the fixed-only `head_dim=128` branch; hybrid and VAE attention always keep `XLA_TPU_FORCE_LP_LLO_SCHEDULER=True` (disabling LP on large hybrid tiles can exceed VMEM).
+- **`DT_KEEP_DIT=1` + `libtcmalloc`**: `v7x-8` has 95 GiB HBM/device, so keeping the DiT resident avoids `jax.clear_caches()` and `malloc_trim(0)` teardown overhead inside the timed request (`-1.8 s` on dense FP8, `-3.5` to `-3.8 s` on `--sparse-topk`).
+- **`DT_JAX_QSLAB_SIZES` & sparse runs**: `14336,16384,16384,18432,18432,20480` sums to `104448` and is specific to `768×1344` 345-frame `t2va` (omit it for other lengths). For `--sparse-topk`, keep `--block-kv 4096` and pass `DT_SPLASH_HYB_BKV=5120` plus `DT_SPLASH_COND_DENSE_ONLY=1` so only dense steps change. `scripts/run_h3_jax.sh` and `scripts/run_h3_torchtpu.sh` already set `--xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all=true` by default; keep it alongside the SparseCore/LHS flags from §4 if overriding `LIBTPU_INIT_ARGS`.
+
+```bash
+# Optional: preload libtcmalloc if installed (run_h3_torchtpu.sh auto-preloads it when present):
+# export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4
+
+# JAX H3-Video FP8 + QK-FP8 (58.8 s; DT_JAX_ULY_O_QUANT defaults to 1)
+DT_KEEP_DIT=1 DT_JAX_QSLAB_SCHEDULE=flat DT_JAX_QSLAB_PIPE_BARRIER=0 \
+  DT_JAX_QSLAB_ALIGN=2048 DT_JAX_QSLAB_SIZES=14336,16384,16384,18432,18432,20480 \
+  DT_QKV_FP8_LAYOUT=w3d DT_TO_OUT_FP8_PALLAS=1 \
+  DT_SPLASH_SM_BKV=10240 DT_SPLASH_HYB_BKV=5120 \
+  DT_SPLASH_FIXED_ONLY=cond \
+  bash scripts/run_h3_jax.sh t2va --runs 2 --fp8 --qk-fp8
+
+# JAX H3-Video FP8 lossy topk 0.20 (14.6 s; keep --block-kv 4096 and add DT_SPLASH_COND_DENSE_ONLY=1)
+DT_KEEP_DIT=1 DT_JAX_QSLAB_SCHEDULE=flat DT_JAX_QSLAB_PIPE_BARRIER=0 \
+  DT_JAX_QSLAB_ALIGN=2048 DT_JAX_QSLAB_SIZES=14336,16384,16384,18432,18432,20480 \
+  DT_QKV_FP8_LAYOUT=w3d DT_TO_OUT_FP8_PALLAS=1 \
+  DT_SPLASH_SM_BKV=10240 DT_SPLASH_HYB_BKV=5120 \
+  DT_SPLASH_FIXED_ONLY=cond DT_SPLASH_COND_DENSE_ONLY=1 \
+  bash scripts/run_h3_jax.sh t2va --runs 2 --fp8 --qk-fp8 --block-kv 4096 \
+  --cache-threshold 0.20 --sparse-topk 0.20 --sparse-dense-steps 6
+
+# JAX H3-Video BF16 lossless (64.7 s)
+DT_KEEP_DIT=1 DT_JAX_QSLAB_SCHEDULE=flat DT_JAX_QSLAB_PIPE_BARRIER=0 \
+  DT_JAX_QSLAB_ALIGN=2048 DT_QKV_BF16_W3D=1 \
+  DT_SPLASH_STATIC_M_FIXED_ONLY=1 DT_SPLASH_SM_LLO=no_lp \
+  DT_SPLASH_SM_BKV=10240 DT_SPLASH_HYB_BKV=5120 \
+  DT_SPLASH_FIXED_ONLY=cond \
+  bash scripts/run_h3_jax.sh t2va --runs 2
+
+# torch_tpu H3-Video FP8 + QK-FP8 (59.4 s; keep DT_AOT_PERSIST non-empty)
+TORCH_TPU_TOPOLOGY="2,2,1,2" DT_AOT_GROUP=10 DT_VAE_TILE_BATCH=6 \
+  DT_TT_FP8_JAX_OP=1 DT_TT_PER_BLOCK_STATIC_M=1 DT_QKV_FP8_LAYOUT=w3d \
+  DT_OURS_BQ=2048 DT_POST_ATTN_ALIGN=2048 \
+  DT_SPLASH_SM_BKV=10240 DT_SPLASH_HYB_BKV=5120 \
+  DT_SPLASH_MAX_PAD=256 DT_SPLASH_FIXED_ONLY=cond DT_SPLASH_COND_KVLEN=1 \
+  bash scripts/run_h3_torchtpu.sh t2va --runs 2 --fp8 --qk-fp8
+
+# torch_tpu H3-Video BF16 lossless (65.5 s)
+TORCH_TPU_TOPOLOGY="2,2,1,2" DT_AOT_GROUP=10 DT_VAE_TILE_BATCH=6 \
+  DT_TT_PER_BLOCK_STATIC_M=1 DT_QKV_BF16_W3D=1 \
+  DT_SPLASH_STATIC_M_FIXED_ONLY=1 DT_SPLASH_SM_LLO=no_lp \
+  DT_SPLASH_SM_BKV=10240 DT_SPLASH_HYB_BKV=5120 \
+  DT_SPLASH_MAX_PAD=256 DT_SPLASH_FIXED_ONLY=cond DT_SPLASH_COND_KVLEN=1 \
+  bash scripts/run_h3_torchtpu.sh t2va --runs 2
+```
+
 ---
 
 ## 4. TPU v7x Runtime & XLA Flags (`LIBTPU_INIT_ARGS`) Exploration / v7x 编译与运行时 Flag 探索与实测对比
@@ -139,6 +254,8 @@ JAX `(denoise + video decode)` splits (2/4-device measured 2026-11-04; 8-device 
 
 ¹ `denoise + 2D VAE decode` (`0.746 s + 0.024 s = 0.770 s` at 2K edit, `2.442 s + 0.063 s = 2.505 s` at 4K edit on `JAX`; `0.798 s + 0.023 s = 0.821 s` on `torch_tpu`); full end-to-end (`0.909 s` at 2K, `2.653 s` at 4K on `JAX`; `1.031 s` on `torch_tpu`) also includes Qwen3-VL vision+text (`0.092 s` on `JAX`, `0.126 s` on `torch_tpu` with `DT_VIS_COMPILE=1`) and sharded 3D causal reference VAE encoding (`0.045 s` at 2K, `0.055 s` at 4K on `JAX`; `0.072 s` on `torch_tpu`). With `--requests reqs.jsonl` resident serving on `v7x-8`, a new 2048×2048 `t2i` shape compiles and runs in **`7.865 s`** (down from `45.360 s`) and a new `edit` shape in **`10.529 s`** (down from `77.895 s`); warm 2048×2048 `t2i` requests run in **`0.558 s`** (`0.584 s` with `--scan-layers`) and warm one-reference 2048×2048 edits run in **`0.929 s`** (`0.074 s` text + `0.035 s` prepare + `0.776 s` denoise + `0.024 s` decode).
 
+For newer `libtpu 0.0.55` `--ulysses` and FP8 results on `v7x-8` (2K down to `0.252 s`, 4K down to `0.995 s`), see §5.3 below.
+
 ### 5.2 `MiniMax-H3-Image` Optimization Progression on `v7x-8`
 
 | Step | Optimization / 核心优化项 | 2K (`2048×2048`) | 4K (`4736×3552` / `4096×4096`) | Speedup |
@@ -149,6 +266,93 @@ JAX `(denoise + video decode)` splits (2/4-device measured 2026-11-04; 8-device 
 | **Opt-3** | `torchax` hybrid pipeline with custom Pallas Splash Attention + `keep_heads` + `_interleave_swiglu` + `select_min=1` masked segmented modulation + JAX 2D ViT tile-sharded VAE (`0.022 s` at 2K, `0.067 s` at 4K) | `1.057 s` -> **`0.533 s`** (`0.546 s` e2e) | `2.941 s` -> **`2.195 s`** (`2.208 s` e2e) | **`4.13×` (2K) / `3.54×` (4K)** |
 | **Opt-4** | Sharded JIT-compiled 3D causal reference VAE encoder (`tiled_encode` with `with_sharding_constraint`: `0.045 s` at 2K, `0.055 s` at 4K) + `jnp.where` segmented modulation + `DT_STREAM_SHARD=whole` in `edit` mode + `--scan-layers` / `--parallel-compile` / scoped VMEM in `--requests` serving (new shape `45.4 ->` **`7.9 s`** `t2i`, `77.9 ->` **`10.5 s`** `edit`; warm `edit` **`0.929 s`**) | `2.787 s` -> **`0.909 s` e2e** (`0.817 s` warm; `denoise+vae` **`0.770 s`**) | `4.37 s` (`v6e-8`) -> **`2.653 s` e2e** (`2.561 s` warm; `denoise+vae` **`2.505 s`**) | **`3.07×` (2K Edit)** |
 | **Opt-5** | `torch_tpu` (`libtpu 0.0.52`) 8-rank TP (`AotBlocks(group=10)` single-compile + `tpu:0` device fix + 128-lane BHSD RoPE + `DT_SEGMOD_WHERE=1` + `DT_SEGMOD_F32=1` + compiled 27-layer Qwen3-VL vision tower `DT_VIS_COMPILE=1` (`0.030 s`) + 256-bucket compiled text tower + 2-matmul/2D-FF compiled ViT tile decode `0.024 s` / `0.092 s` + `DT_POST_ATTN_PIPE=1` 2-slab overlap on 4K; `edit` `2.914 ->` **`1.031 s` e2e**, cold start `51.6 ->` **`16.7 s`**) | `1.287 s` -> **`0.578 s` e2e** (`0.551 s` warm, `denoise` **`0.524 s`**, cold `25.8 s`) | `3.709 s` -> **`1.977 s` e2e** (`1.951 s` warm, `denoise` **`1.845 s`**, cold `36.6 s`) | **`3.99×` (2K) / `3.98×` (4K)** |
+
+### 5.3 Ulysses 8, Direct FP8 & 4K Splash Tile Tuning (2026-12-25–27) / Ulysses 8、直连 FP8 与 4K Splash 分块调优
+
+Measured on `v7x-8` (6 steps, end-to-end including text encoding and 2D VAE decode) with `jax 0.12.1` (Python 3.12), `torch-tpu 0.2.0` (Python 3.14), and `libtpu 0.0.55`. `FP8` means `--fp8 --qk-fp8`. For the 2026-12-25 `2048×2048` and `4096×4096` rows, JAX is the 3-run median and `torch_tpu` shows the best single warm run of runs 1–2 (E2E range in Notes); `4736×3552` Ulysses rows show the best single warm run (`--ulysses`, `k=2`, `pad=128`, `torch_tpu` `--aot-group 25`).
+
+测于 `v7x-8`（6 步，端到端含文本编码与 2D VAE 解码），`jax 0.12.1`（Python 3.12）、`torch-tpu 0.2.0`（Python 3.14）、`libtpu 0.0.55`。`FP8` 指 `--fp8 --qk-fp8`。2026-12-25 的 `2048×2048` 与 `4096×4096` 行中，JAX 为 3 次运行中位数，`torch_tpu` 为 `run 1–2` 中最优单次暖请求（区间见 Notes）；`4736×3552` Ulysses 行为最优单次暖请求（`--ulysses`、`k=2`、`pad=128`，`torch_tpu` `--aot-group 25`）。
+
+**`2048×2048` and `4096×4096` (2026-12-25)**
+
+| Size | Backend | Config | E2E | Pipeline | Denoise | VAE | DINOv2 | Notes |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `2048×2048` | JAX | TP8 BF16 | 0.529 s | 0.519 s | 0.499 s | 0.016 s | — | — |
+| `2048×2048` | JAX | TP8 FP8 (no-SC) | 0.505 s | — | 0.475 s | — | 0.9812 | — |
+| `2048×2048` | JAX | Ulysses `k=1` BF16 (no-SC) | **0.311 s** | 0.300 s | 0.281 s | 0.016 s | 0.9937 | — |
+| `2048×2048` | JAX | Ulysses `k=1` FP8 (no-SC) | **0.252 s** | 0.242 s | 0.223 s | 0.015 s | 0.9745 | With SC: `0.261 s` (`den 0.228 s`) |
+| `2048×2048` | `torch_tpu` | TP8 BF16 | 0.555 s | — | 0.515 s | — | — | Runs `0.555–0.557 s` |
+| `2048×2048` | `torch_tpu` | TP8 FP8 (no-SC) | 0.515 s | — | 0.475 s | — | 0.9821 | Runs `0.515–0.525 s` |
+| `2048×2048` | `torch_tpu` | Ulysses `k=1` BF16 | **0.329 s** | 0.306 s | 0.282 s | 0.019 s | 0.9927 | Runs `0.329–0.332 s` |
+| `2048×2048` | `torch_tpu` | Ulysses `k=1` FP8 (`JAX_OP=0`) | 0.304 s | — | 0.266 s | — | 0.9841 | Runs `0.304–0.317 s` |
+| `2048×2048` | `torch_tpu` | Ulysses `k=1` FP8 (`JAX_OP=1`) | **0.265 s** | 0.249 s | 0.226 s | 0.019 s | 0.9803 | Runs `0.265–0.268 s` |
+| `4096×4096` | JAX | TP8 SC `q=2` BF16 | 1.515 s | — | 1.447 s | — | — | `bkv=2048` |
+| `4096×4096` | JAX | TP8 SC `q=2` FP8 | 1.473 s | — | 1.404 s | — | 0.9755 | `bkv=2048` |
+| `4096×4096` | JAX | Ulysses `k=2` BF16 | **1.205 s** | 1.194 s | 1.139 s | 0.045 s | 0.9974 | `bkv=4096` |
+| `4096×4096` | JAX | Ulysses `k=2` FP8 | **1.027 s** | 1.017 s | 0.958 s | 0.046 s | 0.9741 | `bkv=4096` |
+| `4096×4096` | `torch_tpu` | Ulysses `k=2` BF16 | **1.209 s** | 1.190 s | 1.108 s | 0.069 s | 0.9931 | Runs `1.209–1.212 s` |
+| `4096×4096` | `torch_tpu` | Ulysses `k=2` FP8 | **1.060 s** | 1.041 s | 0.952 s | 0.069 s | 0.9759 | Runs `1.060–1.075 s` |
+
+**`4736×3552` (2026-12-25–27)**
+
+| Backend | Config | E2E | Pipeline | Denoise | VAE | PSNR | DINOv2 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| JAX | TP8 BF16 base | 2.222 s | — | 2.151 s | — | — | — |
+| JAX | TP8 SC `q=2` BF16 (`bkv=2048`) | 1.515 s | — | 1.446 s | — | — | 0.9990 |
+| JAX | TP8 SC `q=2` FP8 (`bkv=4096`) | 1.461 s | — | 1.393 s | — | — | 0.9651 |
+| JAX | Ulysses BF16 base (`bkv=4096`) | 1.205 s | 1.194 s | 1.139 s | 0.046 s | 26.96 dB | 0.9971 |
+| JAX | Ulysses BF16 (`bkv=5120`, `base`) | **1.184 s** | 1.172 s | **1.116 s** | 0.046 s | 28.00 dB | 0.9976 |
+| JAX | Ulysses FP8 base (`bkv=4096`) | 1.015 s | 1.005 s | 0.950 s | 0.045 s | 16.77 dB | 0.9664 |
+| JAX | Ulysses FP8 (`sm=4096×5120, bkvc=2560, hyb=2048×5120`) | **0.995 s** | 0.984 s | **0.928 s** | 0.046 s | 17.21 dB | 0.9688 |
+| `torch_tpu` | TP8 SC pipe BF16 | 1.926 s | — | 1.828 s | — | — | — |
+| `torch_tpu` | TP8 SC pipe FP8 | 1.841 s | — | 1.741 s | — | — | 0.9621 |
+| `torch_tpu` | TP8 SC `q=2` BF16 | 1.502 s | — | 1.400 s | — | — | 0.9983 |
+| `torch_tpu` | TP8 SC `q=2` FP8 | 1.455 s | — | 1.359 s | — | — | 0.9668 |
+| `torch_tpu` | Ulysses BF16 base (`bkv=4096`) | **1.213 s** | 1.196 s | **1.107 s** | 0.077 s | 21.07 dB | 0.9937 |
+| `torch_tpu` | Ulysses FP8 base (`bkv=4096`) | 1.048 s | 1.032 s | 0.951 s | 0.068 s | 16.47 dB | 0.9585 |
+| `torch_tpu` | Ulysses FP8 (`sm=4096×5120, bkvc=2560, hyb=2048×5120`) | **1.035 s** | 1.018 s | **0.936 s** | 0.069 s | 16.76 dB | 0.9669 |
+
+- **2K vs 4K settings**: at `2048×2048`, disable SparseCore collective offload (`no-SC`) and use `k=1` (saves `~9 ms` on JAX FP8). At 4K, use `k=2` (on JAX `4736×3552` FP8, `k=1` hit an XLA compiler error on `libtpu 0.0.55`).
+- **`DT_TT_FP8_JAX_OP=1`**: required for the fast `torch_tpu` FP8 path (`0.304 -> 0.265 s` at 2K, `den 0.266 -> 0.226 s`).
+- **4K `no_lp` & `cond` notes**: in the standalone `v7x-8` kernel microbenchmark, `DT_SPLASH_STATIC_M_FIXED_ONLY=1` + `sm=4096×5120` + `DT_SPLASH_SM_LLO=no_lp` measured `0.696 ms` vs `0.769 ms` (`2048×4096`, `fo=0`, `base`, `-9.5%`) and `0.739 ms` (`2048×5120`, `fo=0`, `base`); `v7x-8` E2E 4K BF16 and `--fp8` (BF16-QK) runs with `no_lp` are pending. On JAX FP8 + QK-FP8, skip `cond` (`0.996 s`, `den 0.929 s`). The earlier 2026-12-25 `torch_tpu` `4736×3552` Ulysses BF16 run measured `1.208 s` (`pipeline 1.191 s`, `den 1.108 s`, `vae 0.069 s`).
+
+```bash
+# Unlike the video launchers, run_h3_image_*.sh do not set the full v7x-8 SparseCore/LHS
+# LIBTPU_INIT_ARGS (and run_h3_image_jax.sh adds scoped_vmem_limit_kib=65536), so pass them
+# explicitly (matching scripts/run_h3_jax.sh and scripts/run_h3_torchtpu.sh, no scoped_vmem_limit_kib):
+FLAGS_JAX="--xla_tpu_dvfs_p_state=7 --xla_tpu_enable_latency_hiding_scheduler=true --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_async_collective_fusion_fuse_all_reduce=true --xla_tpu_enable_async_collective_fusion_multiple_steps=true --xla_tpu_overlap_compute_collective_tc=true --xla_enable_async_all_gather=true --xla_tpu_enable_async_all_to_all=true --xla_jf_spmd_threshold_for_windowed_einsum_mib=1000000 --xla_tpu_enable_sparse_core_collective_offload_all_reduce=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all=true --xla_tpu_enable_concurrent_sparse_core_offloading=true --xla_tpu_enable_sparse_core_offload_queuing_in_lhs=true --xla_tpu_scheduler_using_real_cost_model=true --xla_tpu_use_aggressive_scheduling=true --xla_tpu_enable_scheduler_memory_pressure_tracking=true"
+FLAGS_TT="--slicebuilder_use_insecure_grpc=true --xla_tpu_spmd_rng_bit_generator_unsafe=true --xla_tpu_enable_dot_strength_reduction=true $FLAGS_JAX"
+
+# JAX 4K Ulysses 8 FP8 + QK-FP8 (0.995 s)
+LIBTPU_INIT_ARGS="$FLAGS_JAX" \
+  DT_SPLASH_KV_MASK_LAST_ONLY=1 DT_JAX_QSLAB=2 DT_JAX_QSLAB_ALIGN=128 \
+  DT_SPLASH_SM_BQ=4096 DT_SPLASH_SM_BKV=5120 DT_SPLASH_SM_BKVC=2560 DT_SPLASH_MAX_PAD=128 \
+  bash scripts/run_h3_image_jax.sh --size 4736x3552 --pad-sequence-to 128 \
+  --block-q 2048 --block-kv 5120 --ulysses --fp8 --qk-fp8 --runs 3
+
+# JAX 4K Ulysses 8 BF16 (1.184 s)
+LIBTPU_INIT_ARGS="$FLAGS_JAX" \
+  DT_SPLASH_KV_MASK_LAST_ONLY=1 DT_JAX_QSLAB=2 DT_JAX_QSLAB_ALIGN=128 \
+  bash scripts/run_h3_image_jax.sh --size 4736x3552 --pad-sequence-to 128 \
+  --block-q 2048 --block-kv 5120 --ulysses --runs 3
+
+# torch_tpu 4K Ulysses 8 BF16 (1.213 s; keep DT_AOT_PERSIST non-empty;
+# DT_SEGMOD_QSLAB_SIZES=8320,8192 is specific to seq_pad=16512 — omit for arbitrary prompts)
+LIBTPU_INIT_ARGS="$FLAGS_TT" TORCH_TPU_TOPOLOGY="2,2,1,2" \
+  DT_SPLASH_KV_MASK_LAST_ONLY=1 DT_SPLASH_SPLIT_Q_TAIL=1 \
+  DT_SEGMOD_QSLAB=2 DT_SEGMOD_QSLAB_ALIGN=128 DT_TT_IMG_PAD=128 DT_SEGMOD_QSLAB_SIZES=8320,8192 \
+  DT_SLAB_CARRY=1 DT_TT_ULY_Q1_BAR=1 DT_TT_ULY_S0_BAR=1 \
+  bash scripts/run_h3_image_torchtpu.sh --size 4736x3552 --aot-group 25 --ulysses --runs 3
+
+# torch_tpu 4K Ulysses 8 FP8 + QK-FP8 (1.035 s; omit DT_SEGMOD_QSLAB_SIZES=8320,8192 for arbitrary prompts)
+LIBTPU_INIT_ARGS="$FLAGS_TT" TORCH_TPU_TOPOLOGY="2,2,1,2" DT_TT_FP8_JAX_OP=1 \
+  DT_SPLASH_KV_MASK_LAST_ONLY=1 DT_SPLASH_SPLIT_Q_TAIL=1 \
+  DT_SEGMOD_QSLAB=2 DT_SEGMOD_QSLAB_ALIGN=128 DT_TT_IMG_PAD=128 DT_SEGMOD_QSLAB_SIZES=8320,8192 \
+  DT_SLAB_CARRY=1 DT_TT_ULY_Q1_BAR=1 DT_TT_ULY_S0_BAR=1 \
+  DT_OURS_BQ=2048 DT_OURS_BKV=5120 DT_OURS_KV_BKV=5120 \
+  DT_SPLASH_SM_BQ=4096 DT_SPLASH_SM_BKV=5120 DT_SPLASH_SM_BKVC=2560 DT_SPLASH_MAX_PAD=128 \
+  bash scripts/run_h3_image_torchtpu.sh --size 4736x3552 --aot-group 25 --ulysses --fp8 --qk-fp8 --runs 3
+```
 
 ---
 
