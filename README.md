@@ -769,8 +769,8 @@ hf download OpenMOSS-Team/MOSS-Image-Base
 bash scripts/run_moss_image.sh --prompt "..."                        # 1024x1024, torchax
 bash scripts/run_moss_image.sh --dit jax --lossy --prompt "..."      # 1.28 s 1K / 6.32 s 2K on v7x-8 (TeaCache)
 bash scripts/run_moss_image.sh --dit jax --lossy --size 2048 --prompt "..."
-bash scripts/run_moss_image_torchtpu.sh --fixed-m --prompt "..."     # native 8-rank 2x4 torch_tpu (2.32 s 1K / 11.33 s 2K)
-bash scripts/run_moss_image_torchtpu.sh --fp8 --qk-fp8 --fixed-m --prompt "..."
+bash scripts/run_moss_image_torchtpu.sh --fixed-m --prompt "..."     # native 8-rank 2x4 torch_tpu (2.33 s 1K; 11.11 s 2K w/ --qk-fp8)
+bash scripts/run_moss_image_torchtpu.sh --fp8 --qk-fp8 --fixed-m --prompt "..."  # 2.31 s 1K (11.29 s 2K w/o --fixed-m)
 bash scripts/run_moss_image.sh --prompt "..." --chips 1
 bash scripts/run_moss_image.sh --requests reqs.jsonl --out out       # {"prompt": ..., "seed": ..., "tag": ...} per line
 bash scripts/run_moss_image.sh --requests reqs.jsonl --replicas 2

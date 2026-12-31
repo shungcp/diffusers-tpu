@@ -200,7 +200,8 @@ def parse_args():
   p.add_argument("--repo", default="OpenMOSS-Team/MOSS-Image-Base")
   p.add_argument("--inputs", required=True, help="Stage 0 .npz from torchax_pipeline --encode-only")
   p.add_argument("--save-latents", required=True, help="Output .npy path for final latents [1,128,H/16,W/16]")
-  p.add_argument("--fp8", action="store_true", help="E4M3 W8A8 DiT linears via native torch._scaled_mm")
+  p.add_argument("--fp8", action="store_true",
+                 help="E4M3 W8A8 DiT linears (direct jax_op by default; DT_TT_FP8_JAX_OP=0 for torch._scaled_mm)")
   p.add_argument("--qk-fp8", action="store_true", help="E4M3 Q/K inside Pallas SplashAttention")
   p.add_argument("--fixed-m", action="store_true", help="fixed-m single-pass softmax in SplashAttention")
   p.add_argument("--aot-group", type=int, default=6, help="Layers per compiled chunk (42 divisible by 6 or 7)")

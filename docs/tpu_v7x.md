@@ -611,6 +611,25 @@ Verified on `v7x-8` (`jax 0.12.0.1`, `libtpu 0.0.52`, `torch_tpu`) on `OpenMOSS-
   2. **Why `torch_tpu` FP8 Crushes Naive GSPMD FP8 (`2.43` vs `3.31 s` at 1K, `11.83` vs `18.60 s` at 2K)**: For row-parallel `o` and `ffn_down` (`[B, S, 768]` and `[B, S, 2048]` per chip), GSPMD dynamic per-token `max(abs)` across the full hidden dim injects `84` extra `all_reduce(max)` collectives/step, whereas `torch_tpu` quantizes each TP shard locally (zero collective!) and sums BF16 outputs — making `torch_tpu` FP8 `27–36%` faster than JAX FP8 while halving DiT weight HBM. (BF16 remains fastest on 4-way TP 5B weights, so `--lossy` defaults to BF16 + `--qk-fp8 --fixed-m` + TeaCache.)
   3. **FP32 Key-Centering Prevents 2K Late-Step `NaN`**: At `2048×2048` (`seq=16448`), coherent denoised keys at steps `41..49` overflow/drift a BF16 `kh.sum(dim=2)`, causing `fixed_m` Splash to hit `NaN`; accumulating `k_mean` in `float32` (`kh.float().sum(dim=2) / kv_len`) completely eliminates all `NaN`s (`nan=0`) at zero runtime cost.
 
+### 13.2 `libtpu 0.0.55` `torch_tpu` FP8 `jax_op` Re-check (2027-01-01) / `libtpu 0.0.55` `torch_tpu` FP8 复测
+
+Re-run end-to-end on `v7x-8` at `02ce867` with the same prompt, `seed=42`, 50 steps, CFG `3.0`, `uncond_skip_layers=(22,)`, `2×4` mesh (`TORCH_TPU_TOPOLOGY=2,2,1,2`), `--aot-group 6`, and default `_auto_env` `LIBTPU_INIT_ARGS` (matching `scripts/run_moss_image_torchtpu.sh`, sharing one Stage 0 `.npz` per resolution; `--runs 3`, best of `run 1–2`, all `nan=0` / `inf=0`). Stage 1–2 used `torch-tpu 0.2.0`, `torch 2.14.1+cpu`, `jax 0.12.1`, `libtpu 0.0.55` (Python 3.14); Stage 0/3 used `jax 0.12.1`, `libtpu 0.0.55`, `torch 2.10.0+cpu`, `torchax 0.0.13`, `diffusers 0.43.0`, `transformers 5.22.1` (Python 3.12). PSNR and DINOv2 are scored against the same-session `torch_tpu` BF16 row.
+
+在 `v7x-8`（`02ce867`）上用相同 prompt、`seed=42`、50 步、CFG `3.0`、`uncond_skip_layers=(22,)`、`2×4` mesh、`--aot-group 6` 与默认 `_auto_env` `LIBTPU_INIT_ARGS` 复测端到端（每分辨率共用一份 Stage 0 `.npz`，`--runs 3` 取 `run 1–2` 最优，全部 `nan=0` / `inf=0`）。Stage 1–2 为 `torch-tpu 0.2.0`、`torch 2.14.1+cpu`、`jax 0.12.1`、`libtpu 0.0.55`（Python 3.14）；Stage 0/3 为 `jax 0.12.1`、`libtpu 0.0.55`、`torch 2.10.0+cpu`、`torchax 0.0.13`、`diffusers 0.43.0`、`transformers 5.22.1`（Python 3.12）。PSNR 与 DINOv2 对比同场 `torch_tpu` BF16。
+
+| Size | Config | `DT_TT_FP8_JAX_OP` | Warm Denoise (s) | Decode (s) | `run 0` (compile/load, s) | PSNR (dB) | DINOv2 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1024×1024` | BF16 `--fixed-m` | unset (unused) | 2.326 | 0.015 | 24.54 | Ref | Ref |
+| `1024×1024` | `--fp8 --qk-fp8 --fixed-m` | `0` (`_scaled_mm`) | 2.516 | 0.014 | 21.61 | 15.96 | 0.6602 |
+| `1024×1024` | `--fp8 --qk-fp8 --fixed-m` | unset (default `1`) | **2.306** | 0.014 | 20.83 | 18.74 | 0.9261 |
+| `1024×1024` | `--fp8 --qk-fp8 --fixed-m` (warm AOT) | unset (default `1`) | 2.308 | — | **4.765** | — | — |
+| `2048×2048` | BF16 `--qk-fp8` | unset (unused) | **11.107** | 0.048 | 28.74 | Ref | Ref |
+| `2048×2048` | `--fp8 --qk-fp8` | `0` (`_scaled_mm`) | 12.088 | 0.050 | 31.89 | 20.49 | 0.9433 |
+| `2048×2048` | `--fp8 --qk-fp8` | unset (default `1`) | **11.289** | 0.048 | 30.92 | 20.87 | 0.9350 |
+
+- **Speed**: `run 1–2` spread was `≤ 1 ms` on every row (`1K` default `2.307 / 2.306 s`, `46.13 ms/step`; `2K` default `11.290 / 11.289 s`, `225.78 ms/step`). On `libtpu 0.0.55`, `DT_TT_FP8_JAX_OP=0` regressed vs `libtpu 0.0.52` (`2.426 -> 2.516 s` at 1K, `11.834 -> 12.088 s` at 2K); the default direct `jax_op` cuts FP8 denoise by **`-8.3%`** at 1K (`2.516 -> 2.306 s`, `-4.9%` vs `0.0.52`, slightly ahead of 1K BF16 `2.326 s`) and **`-6.6%`** at 2K (`12.088 -> 11.289 s`, `-4.6%` vs `0.0.52`).
+- **AOT persistence & quality**: all cold runs saved `32/32` `serializable=True` programs (4 per rank × 8 ranks); the fresh 8-rank `1K` warm reload loaded all `32` programs with bit-identical latents (`max|d|=0.0`, `cos=1.000000`). Default `1` vs `0`: `17.33 dB / 0.7077` (latent `cos 0.7709`) at 1K and `21.54 dB / 0.9404` (latent `cos 0.9228`) at 2K. All 6 decoded images are clean and artifact-free; `1K` `DT_TT_FP8_JAX_OP=0`'s lower DINOv2 (`0.6602`) is a clean trajectory/composition shift (smaller, more distant tram in heavier mist), while default `1` keeps the BF16 framing closely at both 1K and 2K.
+
 ---
 
 ## 14. Pallas `QK+PV` Full FP8 SplashAttention (`pv_fp8`) Roofline & Verification on TPU `v7x-8`
