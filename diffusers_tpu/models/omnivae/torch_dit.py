@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from diffusers_tpu.backends import tt_common as _tt_common
 from diffusers_tpu.models.omnivae import jax_dit as jd
 
 
@@ -115,6 +116,7 @@ class FastLinear(nn.Module):
           requires_grad=False,
       )
       self.register_parameter("weight_t", None)
+      _tt_common.ensure_fp8_linear_ops()
     else:
       self.weight_t = nn.Parameter(
           torch.empty((in_features, out_features), dtype=dtype),
@@ -138,13 +140,18 @@ class FastLinear(nn.Module):
     self.weight_scale = nn.Parameter(scale.contiguous(), requires_grad=False)
     self.register_parameter("weight_t", None)
     self._fp8 = True
+    _tt_common.ensure_fp8_linear_ops()
 
   def forward(self, x: torch.Tensor, hooks: Optional[OmniVaeHooks] = None) -> torch.Tensor:
     if hooks is not None and hooks.linear is not None:
       return hooks.linear(x, self)
     if self.weight_q_t is not None:
       orig_shape = x.shape
-      if x.device.type != "cpu":
+      if x.device.type == "tpu" and _tt_common.use_fp8_jax_op():
+        f8_ops = _tt_common.get_fp8_linear_ops()
+        assert f8_ops is not None, "W8A8 FP8 ops not registered; call ensure_fp8_linear_ops() first"
+        y = f8_ops[0](x, self.weight_q_t, self.weight_scale)
+      elif x.device.type != "cpu":
         x2 = x.reshape(-1, self.in_features)
         x32 = x2.float()
         x_scale = x32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 448.0

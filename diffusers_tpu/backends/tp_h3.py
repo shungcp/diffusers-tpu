@@ -595,7 +595,7 @@ def convert_block_linears(
   if int8 and _H3_INT8_OPS is None:
     get_h3_int8_linear_ops()
   if (fp8 and fp8_mode == "w8a8" and _H3_FP8_LINEAR_OPS is None
-      and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1"):
+      and os.environ.get("DT_TT_FP8_JAX_OP", "1") == "1"):
     get_h3_fp8_linear_ops()
   n = 0
   attn = block.attn
@@ -676,7 +676,7 @@ def convert_transformer_linears(
   int8_op = int8_preq_op = None
   if int8:
     int8_op, int8_preq_op = get_h3_int8_linear_ops()[:2]
-  elif fp8 and fp8_mode == "w8a8" and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1":
+  elif fp8 and fp8_mode == "w8a8" and os.environ.get("DT_TT_FP8_JAX_OP", "1") == "1":
     get_h3_fp8_linear_ops()
   total = 0
   for blk in transformer.transformer_blocks:

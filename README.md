@@ -30,6 +30,10 @@ Newest first. Each entry links a date to what changed.
 
 最新的在最上面。每条记录写明日期和变化。
 
+- **2026-12-31** — **Direct FP8 `jax_op` on by default for `torch_tpu`, plus faster v7x-8 H3 numbers.** `DT_TT_FP8_JAX_OP` now defaults to `1` (set `0` to opt out) and also covers MOSS-Image and OmniVAE, avoiding `torch._scaled_mm`'s fp32 upcast on `libtpu 0.0.55` (verified on `torch-tpu 0.2.0` and `0.3.0`). On v7x-8, opt-in 4K (4736x3552) MiniMax-H3-Image `--ulysses` reaches 1.162 s JAX / 1.166 s `torch_tpu` in BF16 and 1.004 / 1.040 s in `--fp8` (BF16-QK), and JAX MiniMax-H3 video FP8 reaches 58.5 s (`jax 0.12.1`, `torch-tpu 0.2.0`, `libtpu 0.0.55`); commands, flags and quality scores are in the [v7x guide](docs/tpu_v7x.md).
+
+  **2026-12-31** — **`torch_tpu` 默认开启直连 FP8 `jax_op`，并更新 v7x-8 H3 实测。** `DT_TT_FP8_JAX_OP` 现默认为 `1`（设 `0` 可关闭），并补齐 MOSS-Image 与 OmniVAE，避开 `libtpu 0.0.55` 下 `torch._scaled_mm` 的 fp32 升精度（已在 `torch-tpu 0.2.0` 与 `0.3.0` 上验证）。在 v7x-8 上，开启可选参数后 4K（4736x3552）MiniMax-H3-Image `--ulysses` 在 BF16 达 1.162 / 1.166 秒（JAX / `torch_tpu`）、`--fp8`（BF16-QK）达 1.004 / 1.040 秒，JAX MiniMax-H3 视频 FP8 降至 58.5 秒（`jax 0.12.1`、`torch-tpu 0.2.0`、`libtpu 0.0.55`）；完整命令、参数与画质指标见 [v7x 指南](docs/tpu_v7x.md)。
+
 - **2026-12-31** — **VideoGym-LTX-2.3 on v6e-8: 12.37 s warm E2E.** `scripts/run_ltx2.sh` now enables SparseCore all-gather and all-reduce offload by default on v6e-8 for the JAX backend (down from 13.62 s on the same run; 12.78 s with an uncached prompt), leaving v7x-8 and `torchax` unchanged. Measured on `libtpu 0.0.55`, `jax 0.12.1`, `torchax 0.0.14`, `diffusers 0.43.0`, and `transformers 5.24.1`; flags, opt-out, ablations and quality scores are in the [v6e guide](docs/tpu_v6e.md).
 
   **2026-12-31** — **v6e-8 上 VideoGym-LTX-2.3 暖启动端到端降至 12.37 秒。** `scripts/run_ltx2.sh` 现已在 v6e-8 的默认 JAX 路径上开启 SparseCore all-gather 与 all-reduce 卸载（同场基线 13.62 秒；未缓存 prompt 为 12.78 秒），v7x-8 与 `torchax` 保持不变。测于 `libtpu 0.0.55`、`jax 0.12.1`、`torchax 0.0.14`、`diffusers 0.43.0` 与 `transformers 5.24.1`；参数、关闭开关、消融与画质指标见 [v6e 指南](docs/tpu_v6e.md)。
@@ -361,14 +365,15 @@ v7x-8(4 个 chip = 8 个 TensorCore device,每 device 95 GiB HBM),暖请求,端�
 | 4096x4096, `--ulysses` BF16 | **1.205 s** | — | 1.209 s |
 | 4096x4096, `--ulysses --fp8 --qk-fp8` | **1.027 s** | — | 1.060 s |
 | 4736x3552, BF16 (TP8) | 2.19 s | 2.21 s | **1.98 s** |
-| 4736x3552, `--ulysses` BF16 | **1.184 s** | — | 1.213 s |
+| 4736x3552, `--ulysses` BF16 | **1.162 s** | — | 1.166 s |
+| 4736x3552, `--ulysses --fp8` (BF16-QK) | **1.004 s** | — | 1.040 s |
 | 4736x3552, `--ulysses --fp8 --qk-fp8` | **0.995 s** | — | 1.035 s |
 | edit 2048x2048, one reference / 编辑,一张参考图 ¹ | **0.91 s** | 0.93 s | 1.03 s |
 | edit 4096x4096, one reference / 编辑,一张参考图 ¹ | **2.65 s** | — | — |
 
-`--ulysses` rows (and 2048x2048 TP8 JAX/`torch_tpu`) were measured 2026-12-25–27 on `libtpu 0.0.55` (`jax 0.12.1`, `torch-tpu 0.2.0`); at 4736x3552 `--ulysses`, JAX BF16 uses `--block-kv 5120`, `torch_tpu` BF16 uses `block_kv=4096`, and FP8 uses opt-in Splash tile overrides (all on default LP; E2E 4K BF16 and `--fp8` BF16-QK runs with `no_lp` are pending). TP8 4736x3552 (2.19 / 2.21 / 1.98 s) is from `libtpu 0.0.52` (`torch_tpu` 1.98 s uses `DT_POST_ATTN_PIPE=1`, 2.31 s without; `libtpu 0.0.55` SC + Q-slab TP8 and earlier splits are in [docs/tpu_v7x.md](docs/tpu_v7x.md)). ¹ Includes Qwen3-VL vision+text encoding and sharded 3D reference VAE encoding (`0.05–0.06 s`); `denoise + 2D VAE decode` is 0.77 / 0.79 / 0.82 s at 2048x2048 and 2.51 s at 4096x4096. With `--requests reqs.jsonl` resident serving on `v7x-8`, a new 2048x2048 shape compiles and runs in **7.9 s** (`t2i`) / **10.5 s** (`edit`), warm 2048x2048 text-to-image requests run in **0.56–0.58 s**, and warm one-reference edits run in **0.93 s**.
+`--ulysses` rows (and 2048x2048 TP8 JAX/`torch_tpu`) were measured 2026-12-25–31 on `libtpu 0.0.55` (`jax 0.12.1`, `torch-tpu 0.2.0`); the 4736x3552 `--ulysses` rows use opt-in Splash tile and scheduler overrides (commands and baselines in [docs/tpu_v7x.md](docs/tpu_v7x.md)). TP8 4736x3552 (2.19 / 2.21 / 1.98 s) is from `libtpu 0.0.52` (`torch_tpu` 1.98 s uses `DT_POST_ATTN_PIPE=1`, 2.31 s without; `libtpu 0.0.55` SC + Q-slab TP8 and earlier splits are in [docs/tpu_v7x.md](docs/tpu_v7x.md)). ¹ Includes Qwen3-VL vision+text encoding and sharded 3D reference VAE encoding (`0.05–0.06 s`); `denoise + 2D VAE decode` is 0.77 / 0.79 / 0.82 s at 2048x2048 and 2.51 s at 4096x4096. With `--requests reqs.jsonl` resident serving on `v7x-8`, a new 2048x2048 shape compiles and runs in **7.9 s** (`t2i`) / **10.5 s** (`edit`), warm 2048x2048 text-to-image requests run in **0.56–0.58 s**, and warm one-reference edits run in **0.93 s**.
 
-`--ulysses` 行（及 2048x2048 TP8 JAX/`torch_tpu`）测于 2026-12-25–27、`libtpu 0.0.55`（`jax 0.12.1`、`torch-tpu 0.2.0`）；4736x3552 `--ulysses` 中，JAX BF16 使用 `--block-kv 5120`、`torch_tpu` BF16 使用 `block_kv=4096`，FP8 开启了可选的 Splash 分块覆盖（均为默认 LP；`no_lp` 下的 4K BF16 与 `--fp8` BF16-QK 端到端实测待补）。TP8 4736x3552（2.19 / 2.21 / 1.98 秒）测于 `libtpu 0.0.52`（`torch_tpu` 1.98 秒开启了 `DT_POST_ATTN_PIPE=1`，关闭为 2.31 秒；`libtpu 0.0.55` SC + Q-slab TP8 及早期 `libtpu 0.0.52` 拆分见 [docs/tpu_v7x.md](docs/tpu_v7x.md)）。¹ 含 Qwen3-VL 视觉+文本编码与分片 3D 参考图 VAE 编码（`0.05–0.06 s`）；纯去噪+2D VAE 解码在 2048x2048 为 0.77 / 0.79 / 0.82 秒，4096x4096 为 2.51 秒。在 `v7x-8` 上使用 `--requests reqs.jsonl` 常驻服务时，新的 2048x2048 尺寸编译并运行耗时 **7.9 秒**（`t2i`）/ **10.5 秒**（`edit`），暖请求 2048x2048 文生图为 **0.56–0.58 秒**，单参考图编辑为 **0.93 秒**。
+`--ulysses` 行（及 2048x2048 TP8 JAX/`torch_tpu`）测于 2026-12-25–31、`libtpu 0.0.55`（`jax 0.12.1`、`torch-tpu 0.2.0`）；4736x3552 `--ulysses` 各行开启了可选的 Splash 分块与调度参数（命令与基线见 [docs/tpu_v7x.md](docs/tpu_v7x.md)）。TP8 4736x3552（2.19 / 2.21 / 1.98 秒）测于 `libtpu 0.0.52`（`torch_tpu` 1.98 秒开启了 `DT_POST_ATTN_PIPE=1`，关闭为 2.31 秒；`libtpu 0.0.55` SC + Q-slab TP8 及早期 `libtpu 0.0.52` 拆分见 [docs/tpu_v7x.md](docs/tpu_v7x.md)）。¹ 含 Qwen3-VL 视觉+文本编码与分片 3D 参考图 VAE 编码（`0.05–0.06 s`）；纯去噪+2D VAE 解码在 2048x2048 为 0.77 / 0.79 / 0.82 秒，4096x4096 为 2.51 秒。在 `v7x-8` 上使用 `--requests reqs.jsonl` 常驻服务时，新的 2048x2048 尺寸编译并运行耗时 **7.9 秒**（`t2i`）/ **10.5 秒**（`edit`），暖请求 2048x2048 文生图为 **0.56–0.58 秒**，单参考图编辑为 **0.93 秒**。
 
 Six steps make the images chaotic in bfloat16: changing only an attention block size moves the latents to a cosine of 0.85 by the fifth step, so backends agree on scene and quality, not on pixels (the diffusers documentation says the same).
 
@@ -528,14 +533,14 @@ On a v7x-8, a 15-second 480p clip with sound takes 8.4 s. For 768p 345-frame tex
 
 #### MiniMax-H3 — 768x1344, 345 frames (14.4 s), 20 steps
 
-8-device (`v7x-8`) text-to-video rows updated 2026-12-27 on `libtpu 0.0.55` (`jax 0.12.1`, with audio; `ref2va` from 2026-12-23); 2- and 4-device columns are from 2026-11-04.
+8-device (`v7x-8`) text-to-video rows updated 2026-12-27–31 on `libtpu 0.0.55` (`jax 0.12.1`, with audio; `ref2va` from 2026-12-23); 2- and 4-device columns are from 2026-11-04.
 
-8 个 device（`v7x-8`）文生视频行更新于 2026-12-27（`jax 0.12.1`、`libtpu 0.0.55`，含音频；参考图生测于 2026-12-23）；2/4 device 列测于 2026-11-04。
+8 个 device（`v7x-8`）文生视频行更新于 2026-12-27–31（`jax 0.12.1`、`libtpu 0.0.55`，含音频；参考图生测于 2026-12-23）；2/4 device 列测于 2026-11-04。
 
 | | 2 devices / 2 个 device | 4 devices / 4 个 device | 8 devices (v7x-8) / 8 个 device |
 |---|---|---|---|
 | text-to-video, lossless / 文生视频,无损 | 305.8 s | 170.3 s | **64.7 s** ³ |
-| text-to-video, `--fp8 --qk-fp8` / 文生视频,FP8 | — | — | **58.8 s** ³ |
+| text-to-video, `--fp8 --qk-fp8` / 文生视频,FP8 | — | — | **58.5 s** ³ |
 | text-to-video, lossy / 文生视频,有损 ¹ | 111.1 s | 68.5 s | **19.2 s** |
 | text-to-video, FP8 lossy (`topk 0.20`) / 文生视频,FP8 有损 ³ | — | — | **14.6 s** |
 | reference-to-video, lossy / 参考图生视频,有损 ¹ | 137.4 s | 83.0 s | **30.3 s** |
@@ -545,7 +550,7 @@ On a v7x-8, a 15-second 480p clip with sound takes 8.4 s. For 768p 345-frame tex
 
 ² `--pallas-ffn` (a sequence-tiled Pallas SwiGLU FFN kernel) is opt-in. It was slower than XLA on 1 and 2 devices and on long sequences, and where it is faster (8 devices, 480x832, 141 frames: 0.2 s) the output drifts (DINO 0.943). ² `--pallas-ffn`(序列分块 Pallas SwiGLU FFN kernel)需要手动开启。它在 1、2 个 device 和长序列上比 XLA 慢;唯一更快的场景(8 个 device、480x832、141 帧,快 0.2 秒)输出会漂移(DINO 0.943)。
 
-³ 2/4-device columns are the 2026-11-04 `--fp8 --qk-fp8 --adaln-host` runs, while 8-device 64.7 s and 19.2 s are BF16. All 8-device text-to-video rows use `DT_KEEP_DIT=1` + `libtcmalloc`: 64.7 s, 58.8 s and 14.6 s (plus FP8 + BF16-QK 60.5 s and FP8 `topk 0.25` 15.0 s, 6 dense steps) also use opt-in tuning flags, while 19.2 s, BF16 `topk 0.25` 17.6 s and base BF16 68.0 s (prior 68.3 s; `--qk-fp8` 66.4 s) are untuned (no extra Splash/QKV flags). Also on `v7x-8` (`libtpu 0.0.55`): `torchax` 68.5 s (`--native-dit`) / 78.2 s (pure traced); `jax_server` warm requests 69.5 s lossless, 20.1 s lossy, 87.6 s `ref2va` (`--no-audio`); `Agnes-Video-H3-MoE` 69.3 s. Full splits and flags are in [docs/tpu_v7x.md](docs/tpu_v7x.md). ³ 2/4 device 列为 2026-11-04 的 `--fp8 --qk-fp8 --adaln-host` 实测，8 device 的 64.7 秒与 19.2 秒为 BF16。8 device 文生视频行均使用 `DT_KEEP_DIT=1` + `libtcmalloc`：64.7、58.8 与 14.6 秒（及 FP8 + BF16-QK 60.5 秒、FP8 `topk 0.25` 15.0 秒，前 6 步稠密）另开启了可选调优参数；19.2 秒、BF16 `topk 0.25` 17.6 秒与基准 BF16 68.0 秒（此前 68.3 秒；`--qk-fp8` 66.4 秒）未加额外 Splash/QKV 参数。同在 `v7x-8`（`libtpu 0.0.55`）上：`torchax` 68.5 秒（`--native-dit`）/ 78.2 秒（纯追踪）；`jax_server` 暖请求无损 69.5 秒、有损 20.1 秒、参考图生 87.6 秒（`--no-audio`）；`Agnes-Video-H3-MoE` 69.3 秒。完整拆分与参数见 [docs/tpu_v7x.md](docs/tpu_v7x.md)。
+³ 2/4-device columns are the 2026-11-04 `--fp8 --qk-fp8 --adaln-host` runs, while 8-device 64.7 s and 19.2 s are BF16. All 8-device text-to-video rows use `DT_KEEP_DIT=1` + `libtcmalloc`: 64.7 s, 58.5 s and 14.6 s (plus FP8 + BF16-QK 60.5 s and FP8 `topk 0.25` 15.0 s, 6 dense steps) also use opt-in tuning flags, while 19.2 s, BF16 `topk 0.25` 17.6 s and base BF16 68.0 s (prior 68.3 s; `--qk-fp8` 66.4 s) are untuned (no extra Splash/QKV flags). Also on `v7x-8` (`libtpu 0.0.55`): `torchax` 68.5 s (`--native-dit`) / 78.2 s (pure traced); `jax_server` warm requests 69.5 s lossless, 20.1 s lossy, 87.6 s `ref2va` (`--no-audio`); `Agnes-Video-H3-MoE` 69.3 s. Full splits and flags are in [docs/tpu_v7x.md](docs/tpu_v7x.md). ³ 2/4 device 列为 2026-11-04 的 `--fp8 --qk-fp8 --adaln-host` 实测，8 device 的 64.7 秒与 19.2 秒为 BF16。8 device 文生视频行均使用 `DT_KEEP_DIT=1` + `libtcmalloc`：64.7、58.5 与 14.6 秒（及 FP8 + BF16-QK 60.5 秒、FP8 `topk 0.25` 15.0 秒，前 6 步稠密）另开启了可选调优参数；19.2 秒、BF16 `topk 0.25` 17.6 秒与基准 BF16 68.0 秒（此前 68.3 秒；`--qk-fp8` 66.4 秒）未加额外 Splash/QKV 参数。同在 `v7x-8`（`libtpu 0.0.55`）上：`torchax` 68.5 秒（`--native-dit`）/ 78.2 秒（纯追踪）；`jax_server` 暖请求无损 69.5 秒、有损 20.1 秒、参考图生 87.6 秒（`--no-audio`）；`Agnes-Video-H3-MoE` 69.3 秒。完整拆分与参数见 [docs/tpu_v7x.md](docs/tpu_v7x.md)。
 
 #### torch_tpu on a v7x-8 — 768x1344, 345 frames, 20 steps / v7x-8 上的 torch_tpu
 

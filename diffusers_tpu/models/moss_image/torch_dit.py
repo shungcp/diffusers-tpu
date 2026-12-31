@@ -21,6 +21,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from diffusers_tpu.backends import tt_common as _tt_common
+
 
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
   xf = x.float()
@@ -78,6 +80,7 @@ class FastLinear(nn.Module):
       self.weight_q_t = nn.Parameter(qw.contiguous(), requires_grad=False)
       self.weight_scale = nn.Parameter(w_scale.contiguous(), requires_grad=False)
       self.register_parameter("weight_t", None)
+      _tt_common.ensure_fp8_linear_ops()
     else:
       self.weight_t = nn.Parameter(wt, requires_grad=False)
       self.register_parameter("weight_q_t", None)
@@ -94,7 +97,13 @@ class FastLinear(nn.Module):
       orig_lead: Tuple[int, ...],
       out_dtype: torch.dtype,
   ) -> torch.Tensor:
-    if qx.device.type != "cpu":
+    if (qx.device.type == "tpu"
+        and out_dtype == torch.bfloat16
+        and _tt_common.use_fp8_jax_op()):
+      f8_ops = _tt_common.get_fp8_linear_ops()
+      assert f8_ops is not None, "W8A8 FP8 ops not registered; call ensure_fp8_linear_ops() first"
+      y2 = f8_ops[1](qx, x_scale, self.weight_q_t, self.weight_scale)
+    elif qx.device.type != "cpu":
       y2 = torch._scaled_mm(
           qx,
           self.weight_q_t,

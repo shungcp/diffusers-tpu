@@ -340,6 +340,27 @@ def get_fp8_linear_ops() -> tuple | None:
   return _FP8_LINEAR_OPS
 
 
+def use_fp8_jax_op() -> bool:
+  """Whether torch_tpu W8A8 FP8 linears use the direct lax.dot_general jax_op.
+
+  Defaults to 1 because torch._scaled_mm emits fp32 operand casts before
+  dot_general on libtpu 0.0.55 and regresses v7x-8 throughput.
+  Set DT_TT_FP8_JAX_OP=0 to force torch._scaled_mm.
+  """
+  return os.environ.get("DT_TT_FP8_JAX_OP", "1") == "1"
+
+
+def ensure_fp8_linear_ops() -> tuple | None:
+  """Register W8A8 FP8 jax_ops ahead of Dynamo tracing when on torch_tpu."""
+  if (_FP8_LINEAR_OPS is None
+      and use_fp8_jax_op()
+      and not torch.compiler.is_compiling()
+      and getattr(getattr(torch, "tpu", None), "pallas", None) is not None):
+    from .tp_h3 import get_h3_fp8_linear_ops
+    get_h3_fp8_linear_ops()
+  return _FP8_LINEAR_OPS
+
+
 class TpuFastLinear(torch.nn.Module):
   """TPU-optimized linear supporting pre-transposed BF16, W8A8/W8A16 FP8, and W8A8 INT8.
 
@@ -374,13 +395,8 @@ class TpuFastLinear(torch.nn.Module):
     self._fp8_mode = fp8_mode
     self._keep_oi = bool(keep_oi)
     self._post_fn = post_fn
-    if (fp8 and fp8_mode == "w8a8"
-        and _FP8_LINEAR_OPS is None
-        and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1"
-        and not torch.compiler.is_compiling()
-        and getattr(getattr(torch, "tpu", None), "pallas", None) is not None):
-      from .tp_h3 import get_h3_fp8_linear_ops
-      get_h3_fp8_linear_ops()
+    if fp8 and fp8_mode == "w8a8":
+      ensure_fp8_linear_ops()
     if fp8 or int8:
       if keep_oi:
         qw_oi, w_scale = (
@@ -427,7 +443,7 @@ class TpuFastLinear(torch.nn.Module):
         y = y.to(out_dtype)
     else:
       orig_shape = qx.shape
-      if qx.device.type != "cpu" and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1":
+      if qx.device.type == "tpu" and use_fp8_jax_op():
         # Direct FP8 lax.dot_general via jax_op avoids torch._scaled_mm fp32 upcast.
         _f8_ops = _FP8_LINEAR_OPS
         assert _f8_ops is not None, "W8A8 FP8 ops not registered; call get_h3_fp8_linear_ops() first"
@@ -477,7 +493,7 @@ class TpuFastLinear(torch.nn.Module):
           y = (acc * w_sc).to(x.dtype)
       else:
         if x.device.type != "cpu":
-          if os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1":
+          if x.device.type == "tpu" and use_fp8_jax_op():
             _f8_ops = _FP8_LINEAR_OPS
             assert _f8_ops is not None, "W8A8 FP8 ops not registered; call get_h3_fp8_linear_ops() first"
             if self.weight_q_t is not None:

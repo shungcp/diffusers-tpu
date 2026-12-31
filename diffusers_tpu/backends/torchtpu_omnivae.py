@@ -399,8 +399,11 @@ def main():
   model = load_torch_dit(dit_dir, dtype=torch.bfloat16, permute_rope=True)
   model.to(device)
   if args.fp8:
+    from diffusers_tpu.backends.tt_common import use_fp8_jax_op
+
     n_q = model.quantize_fp8_(min_dim=512)
-    say(f"  [fp8] quantized {n_q} linears on TPU (native torch._scaled_mm)", flush=True)
+    fp8_path = "direct jax_op" if use_fp8_jax_op() else "torch._scaled_mm"
+    say(f"  [fp8] quantized {n_q} linears on TPU ({fp8_path})", flush=True)
   _sync()
   say(f"  [load] DiT ready on TPU in {time.perf_counter() - t_load:.2f}s", flush=True)
 

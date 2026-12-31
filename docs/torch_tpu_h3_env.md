@@ -24,9 +24,9 @@ configuration. Prefer the command-line flags where one exists.
 | `DT_SPLASH_FIXED_ONLY` | 0 | | Set to `cond` to dispatch eligible `head_dim=128` (non-`pv_fp8`) hybrid attention to the fixed-only branch when the per-slab bound holds (VAE ops stay `False`) |
 | `DT_SPLASH_COND_KVLEN` | 0 | | Set to 1 to allow `DT_SPLASH_FIXED_ONLY=cond` on runtime-`kv_len` attention calls (used by `torch_tpu` H3-Video and H3-Image) |
 | `DT_SPLASH_COND_DENSE_ONLY` | 0 | | Set to 1 to keep sparse attention on the hybrid kernel (`fixed_m_only=0`) when `DT_SPLASH_FIXED_ONLY=cond` is enabled for dense steps (does not override `force`) |
-| `DT_TT_FP8_JAX_OP` | 0 | | Set to 1 to route FP8 W8A8 linear layers through the direct `jax_op` path (recommended on v7x-8) |
+| `DT_TT_FP8_JAX_OP` | 1 | | Route FP8 W8A8 linear layers on TPU through the direct `jax_op` path (H3, H3-Image, Qwen-Image-2.1, MOSS-Image, OmniVAE); set to 0 to force `torch._scaled_mm` |
 | `DT_TT_PER_BLOCK_STATIC_M` | 0 | | Set to 1 to select `static_m` per block instead of per AOT group (auto-set to `1` under H3-Image `--ulysses`; raises `static_m` coverage, e.g. `20/50 -> 38/50` FP8 and `30/50 -> 40/50` BF16 on v7x-8 H3-Video) |
-| `DT_QKV_FP8_LAYOUT` | 0 | | Set to `w3d` for 3D-weight FP8 QKV projection (`(1, H, S, 128)`, avoids QKV transpose copies on v7x-8; requires `DT_TT_FP8_JAX_OP=1`) |
+| `DT_QKV_FP8_LAYOUT` | 0 | | Set to `w3d` for 3D-weight FP8 QKV projection (`(1, H, S, 128)`, avoids QKV transpose copies on v7x-8; requires `DT_TT_FP8_JAX_OP=1`, the default) |
 | `DT_QKV_BF16_W3D` | 0 | | Set to 1 for 3D-weight BF16 QKV projection (`(1, H, S, 128)`; requires `--pretranspose` / `weight_t`, `bfloat16`, `batch=1`, no bias) |
 | `DT_QKV_INT8_W3D` | 0 | | Set to 1 for 3D-weight W8A8 INT8 QKV projection (`(1, H, S, 128)`, `int32` accumulation, Q/K skip `x_scale` before RMSNorm; requires `--int8`, `weight_q_t`, `bfloat16` output, `batch=1`, no Q/K/V or Q/K-norm bias) |
 | `DT_DIT_PRECOMPILE` / `DT_DIT_PRECOMPILE_START` | 1 / prefetch | | Compile a new text bucket's DiT program in the background (0 = off) |

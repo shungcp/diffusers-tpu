@@ -235,7 +235,8 @@ def _persist_salt():
     import glob
     here = os.path.dirname(os.path.abspath(__file__))
     for path in sorted(glob.glob(os.path.join(here, "*.py"))
-                       + glob.glob(os.path.join(here, "..", "kernels", "*.py"))):
+                       + glob.glob(os.path.join(here, "..", "kernels", "*.py"))
+                       + glob.glob(os.path.join(here, "..", "models", "*", "torch_dit.py"))):
       with open(path, "rb") as f:
         h.update(f.read())
     _SALT = h.hexdigest()

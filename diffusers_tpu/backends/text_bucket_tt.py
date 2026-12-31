@@ -609,7 +609,7 @@ def _install_block(transformer, verbose):
             from diffusers_tpu.backends.tp_h3 import get_h3_int8_linear_ops
             _i8_ops = get_h3_int8_linear_ops()
             _q_dyn_op, _q_nt_preq_op = _i8_ops[0], _i8_ops[2]
-          elif _q_dt == torch.float8_e4m3fn and os.environ.get("DT_TT_FP8_JAX_OP", "0") == "1":
+          elif _q_dt == torch.float8_e4m3fn and os.environ.get("DT_TT_FP8_JAX_OP", "1") == "1":
             from diffusers_tpu.backends.tt_common import get_fp8_linear_ops
             _f8_ops = get_fp8_linear_ops()
             assert _f8_ops is not None, "W8A8 FP8 ops not registered; call get_h3_fp8_linear_ops() first"
