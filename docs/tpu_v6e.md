@@ -473,3 +473,38 @@ The two big programs are stored twice: tier-3's two >50 MB files are the same ex
 
 两个大程序存了两遍:tier-3 里两个 >50 MB 的文件与 AOTAutograd 的两个大条目是同一份可执行文件(113.4 MB 逐块相同,错开 1017 字节,所以块去重找不到)。删掉这两个 tier-3 文件后暖启动 18.4–18.8 秒、输出逐位一致、不会被写回,一个形状只需 0.48 GB(AOTAutograd 0.25 + tier-3 0.23)。权重没有被烧进程序:10-block 程序导出的 HLO 里 125 个入口参数包含全部权重分片(如 `bf16[896,5376]` 30 个),282 个常量全是标量;1262 个权重/adapter 张量取的 64 字节探针在缓存里一个都没出现。
 
+## 6. VideoGym-LTX-2.3 on `v6e-8` (2026-12-31) / `v6e-8` 上的 VideoGym-LTX-2.3
+
+Measured end-to-end with real weights on `v6e-8` (`768×512×129 @ 24 fps`, 30 steps, 4 rows, `cfg=2 × sp=4`, `resident=16`, `seed=10`, 48 kHz stereo audio, isolated compile cache, 4 runs = 1 cold + 3 warm, plus 1 warm run after clearing the Gemma-3 prompt cache). Stack: `jax 0.12.1`, `libtpu 0.0.55`, `torch 2.15.0+cpu`, `torchax 0.0.14`, `diffusers 0.43.0`, `transformers 5.24.1`.
+
+在 `v6e-8` 上使用真权重端到端实测(`768×512×129 @ 24 fps`、30 步、4 行、`cfg=2 × sp=4`、`resident=16`、`seed=10`、48 kHz 双声道音频、隔离编译缓存,4 轮 = 1 冷 + 3 暖,另加 1 轮清空 Gemma-3 prompt 缓存的暖跑)。环境:`jax 0.12.1`、`libtpu 0.0.55`、`torch 2.15.0+cpu`、`torchax 0.0.14`、`diffusers 0.43.0`、`transformers 5.24.1`。
+
+| Config | Warm E2E (median / range) | Encode (cached / uncached) | Denoise (30 steps) | Decode | Uncached E2E | Cold `run 0` | Peak HBM (of 31.24 GiB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Baseline (`DT_LTX2_V6E_SC=0`) | 13.616 s (13.616–13.630) | 0.081 / 0.263 s | 13.007 s (433.6 ms/step) | 0.528 s | 13.796 s | 321.1 s | 26.83 GiB |
+| **SC AG + AR + LHS (default)** | **12.372 s** (12.370–12.386, -9.1%) | 0.077 / 0.487 s | **11.764 s** (392.1 ms/step, -9.6%) | 0.532 s | **12.781 s** (-7.4%) | 344.9 s | 26.80 GiB |
+
+- **Parity & determinism (vs baseline)**: both arms are run-to-run bit-identical (`run 1` vs `run 3`: `video max_u8=0`, `audio max_abs=0.0`). Video (`(129, 512, 768, 3)` uint8): `PSNR 49.46 dB`, `DINOv2 0.9997` (16 frames), `MAE 0.234`, `max_u8 115`, `mean 14.63 / std 49.39` (matching baseline `14.63 / 49.39`). Audio (`(2, 255840)` float32): `nan=0`, `inf=0`, `RMS -18.56 dBFS` (vs `-18.47 dBFS`), raw 48 kHz waveform `cos 0.8952`, `SNR 6.83 dB`, `MAE 0.0369` (BF16 `all_reduce` reduction-order rounding through 30 steps and the vocoder).
+- **Trade-offs**: uncached Gemma-3 text encoding increases by `+0.224 s` (`0.263 -> 0.487 s`) from offloading small 1024-token `all_reduce`s to SparseCore, leaving a net `-1.015 s` (`-7.4%`) on uncached E2E; cold compile adds `+23.8 s`. `Peak HBM` is `jax.local_devices()[i].memory_stats()["peak_bytes_in_use"]` (`26.0 GiB` resident after `run 0`); in the synthetic 48-block DiT probe below, compiled `temp_size` rose from `0.85` to `1.79 GiB` (`+0.94 GiB`), still comfortably below `31.24 GiB`.
+- **Launcher scope**: `scripts/run_ltx2.sh` enables the 9 extra flags (SparseCore `all_gather`, `2d_all_gather`, `all_reduce`, `fuse_all_reduce`, concurrent SC offloading, LHS queuing, real cost model, aggressive scheduling, memory pressure tracking; `all_to_all` stays on TensorCore) only on single-host `v6e-8` (8+ `0x006f` PCI devices, or `TPU_ACCELERATOR_TYPE=v6e-8` when `/sys/bus/pci/devices` is unreadable) for the default JAX `cfg=2` path. It leaves `v7x-8` (all 48 blocks resident), fewer than 8 visible chips (`TPU_VISIBLE_CHIPS`), `--cfg-parallel 1/4`, `--dit-backend torchax` (`scripts/run_ltx2_torchax.sh`), and `--encode-only` / `--decode-latents` on the baseline flags.
+
+Synthetic 48-block DiT-only ablation (`768×512×129`, 4 rows, `ctx_len=1024`, `libtpu 0.0.55`) / 48 层 DiT 合成权重消融:
+
+| Layout | Flags | Step (ms) | Range (ms) | DiT `tmp` / total (GiB) |
+| :--- | :--- | :---: | :---: | :---: |
+| `2×4, res=16` | Baseline (1,088 sync `all-gather`s) | 442.39 | 442.33–442.51 | 0.85 / 19.04 |
+| `2×4, res=16` | **SC AG + AR + LHS (A2A on TC)** | **401.57** | 401.48–401.80 | 1.79 / 19.98 |
+| `2×4, res=16` | + SC `dense_all_to_all` + `windowed_einsum=1000000` | 412.03 | 411.89–412.22 | 1.63 / 19.82 |
+| `2×4, res=16` | SC AG + LHS (no SC AR/A2A) | 359.62 | 359.41–362.93 | 11.5 / 29.69 |
+| `2×4, res=16` | SC AG only (no LHS flags) | 443.99 | 418.36–457.48 | 11.5 / 29.69 |
+| `2×4, res=16` | SC AG + LHS + `optimization_barrier` (1 / 2 blocks) | 418.52 / 444.52 | 386.79–443.79 / 437.23–453.84 | 2.57 / 20.76, 3.31 / 21.50 |
+| `1×8, res=20` | Baseline / SC full / SC AG + LHS | 474.42 / 453.99 / 482.78 | — / 393.81–482.53 / 395.67–494.94 | total 18.71 / 19.45 / 29.60 |
+
+```bash
+# Default on v6e-8 (SC AG + AR + LHS enabled automatically)
+bash scripts/run_ltx2.sh --image canvas.png --prompt "Move the red dot along the white path to the green square."
+
+# Opt out back to baseline LIBTPU_INIT_ARGS
+DT_LTX2_V6E_SC=0 bash scripts/run_ltx2.sh --image canvas.png --prompt "..."
+```
+

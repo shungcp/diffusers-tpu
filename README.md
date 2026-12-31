@@ -30,6 +30,10 @@ Newest first. Each entry links a date to what changed.
 
 最新的在最上面。每条记录写明日期和变化。
 
+- **2026-12-31** — **VideoGym-LTX-2.3 on v6e-8: 12.37 s warm E2E.** `scripts/run_ltx2.sh` now enables SparseCore all-gather and all-reduce offload by default on v6e-8 for the JAX backend (down from 13.62 s on the same run; 12.78 s with an uncached prompt), leaving v7x-8 and `torchax` unchanged. Measured on `libtpu 0.0.55`, `jax 0.12.1`, `torchax 0.0.14`, `diffusers 0.43.0`, and `transformers 5.24.1`; flags, opt-out, ablations and quality scores are in the [v6e guide](docs/tpu_v6e.md).
+
+  **2026-12-31** — **v6e-8 上 VideoGym-LTX-2.3 暖启动端到端降至 12.37 秒。** `scripts/run_ltx2.sh` 现已在 v6e-8 的默认 JAX 路径上开启 SparseCore all-gather 与 all-reduce 卸载（同场基线 13.62 秒；未缓存 prompt 为 12.78 秒），v7x-8 与 `torchax` 保持不变。测于 `libtpu 0.0.55`、`jax 0.12.1`、`torchax 0.0.14`、`diffusers 0.43.0` 与 `transformers 5.24.1`；参数、关闭开关、消融与画质指标见 [v6e 指南](docs/tpu_v6e.md)。
+
 - **2026-12-31** — **Faster MiniMax-H3 video on v6e-8 with 3D-weight QKV.** Opt-in 3D-weight QKV projections (now also supporting W8A8 `--int8` in both JAX and `torch_tpu`) bring 768x1344, 345-frame, 20-step text-to-video on v6e-8 to 83.2 s JAX / 83.4 s `torch_tpu` in BF16 and 76.8 s in `--int8` on both backends, with `torch_tpu` AOT persistence enabled. Measured on `libtpu 0.0.55`, `jax 0.12.1`, and `torch-tpu 0.3.0`; commands, flags and quality scores are in the [v6e guide](docs/tpu_v6e.md).
 
   **2026-12-31** — **v6e-8 上 MiniMax-H3 视频通过 3D 权重 QKV 进一步提速。** 可选的 3D 权重 QKV 投影（现已在 JAX 与 `torch_tpu` 中同时支持 W8A8 `--int8`）将 v6e-8 上 768x1344、345 帧、20 步文生视频降至 BF16 83.2 / 83.4 秒（JAX / `torch_tpu`），`--int8` 两端均达 76.8 秒（`torch_tpu` 开启 AOT 持久化）。测于 `libtpu 0.0.55`、`jax 0.12.1` 与 `torch-tpu 0.3.0`；完整命令、参数与画质指标见 [v6e 指南](docs/tpu_v6e.md)。
@@ -807,6 +811,7 @@ bash scripts/run_ltx2_torchtpu.sh --image canvas.png --prompt "..." --fp8 --outp
 | VideoGym-LTX-2.3 (`768×512×129 @ 24 fps`, 30 steps, 4 rows) | Warm E2E | Denoise (30 steps) | Decode (`video + audio`) | Peak HBM / Load |
 |---|---|---|---|---|
 | `v6e-8` (`1×8, res=20`, BF16) | `15.03 s` | `14.10 s` (`0.470 s/step`) | `0.84 s` | `27.6 GiB` |
+| **`v6e-8` Native JAX auto default (`2×4, res=16`, BF16)** | **`12.37 s`** | **`11.76 s`** | **`0.53 s`** | `26.8 GiB` |
 | `v7x-8` (`1×8, res=48`, BF16) | `8.79 s` | `7.37 s` (`0.246 s/step`) | `1.39 s` (CPU `uint8`) | `44.2 GiB` |
 | **`v7x-8` Native JAX auto default (`4×2, res=48`, BF16 lossless)** | **`6.60 s`** (`2.28×`) | **`6.06 s`** (`0.202 s/step`) | **`0.49 s`** (`0.255 s` vid + `0.230 s` aud) | `44.2 GiB` |
 | **`v7x-8` Native JAX `--fp8` (`4×2, res=48`, W8A8 E4M3)** | **`5.82 s`** (`2.58×`) | **`5.29 s`** (`0.176 s/step`) | **`0.49 s`** (`PSNR 40.00 dB` vs `1×8`) | **`27.0 GiB`** |
