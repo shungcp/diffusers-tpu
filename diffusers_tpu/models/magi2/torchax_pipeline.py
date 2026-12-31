@@ -8,7 +8,7 @@ Example::
 
     python -u -m diffusers_tpu.models.magi2.torchax_pipeline \\
         --resolution 540p --steps 100 --warmup --save-latents \\
-        --out /workspace/shun/magi2_outputs --tag magi2_torchax_540p
+        --out magi2_outputs --tag magi2_torchax_540p
 """
 
 from __future__ import annotations

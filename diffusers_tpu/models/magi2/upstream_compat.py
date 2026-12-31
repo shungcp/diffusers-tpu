@@ -152,11 +152,9 @@ def find_upstream_root(explicit: str | Path | None = None) -> Path | None:
   env_root = os.environ.get("MAGI2_UPSTREAM_ROOT", "").strip()
   if env_root:
     cands.append(Path(env_root).expanduser())
-  cands.extend([
-      Path("/workspace/shun/magi2_ref/MAGI-2-preview"),
-      Path("/usr/local/google/home/shunwang/tpus/magi2_ref/MAGI-2-preview"),
-      Path(__file__).resolve().parents[4] / "magi2_ref" / "MAGI-2-preview",
-  ])
+  cands.append(
+      Path(__file__).resolve().parents[4] / "magi2_ref" / "MAGI-2-preview"
+  )
   for p in cands:
     if (p / "inference" / "model" / "magi2_preview.py").exists():
       return p

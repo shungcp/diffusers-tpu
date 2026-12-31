@@ -5,7 +5,7 @@
 # Usage:
 #   # JAX / torchax (runs identical command on both hosts with TPU_WORKER_ID=0/1):
 #   bash scripts/run_v7x16_pod.sh --mode jax -- \
-#     /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.moss_image.jax_pipeline ...
+#     python3 -u -m diffusers_tpu.models.moss_image.jax_pipeline ...
 #
 #   # torch_tpu (runs 2-node x 8-rank = 16-rank torchrun with TORCH_TPU_TOPOLOGY=2,2,2,2):
 #   bash scripts/run_v7x16_pod.sh --mode torch_tpu -- \
@@ -13,16 +13,16 @@
 #
 # Options:
 #   --mode jax|torch_tpu     Execution mode (default: jax)
-#   --python PATH            Python binary for torch_tpu (default: /workspace/venvs/venv_tt/bin/python)
-#   --repo-dir PATH          Repo path inside pod (default: /workspace/shun/route_c_repo)
+#   --python PATH            Python binary for torch_tpu (default: python3)
+#   --repo-dir PATH          Repo path inside pod (default: /workspace/diffusers-tpu)
 #   --host1-log PATH         Where to save host1 stdout/stderr locally (default: /tmp/v7x16_host1_$$.log)
 #   --port-base PORT         Base TCP port for torch_tpu SliceBuilder + rendezvous (default: random 22000-29000)
 #   --env KEY=VAL            Extra env var forwarded to both pods (repeatable)
 set -euo pipefail
 
 MODE="jax"
-PYTHON_TT="/workspace/venvs/venv_tt/bin/python"
-REPO_DIR="/workspace/shun/route_c_repo"
+PYTHON_TT="python3"
+REPO_DIR="/workspace/diffusers-tpu"
 HOST1_LOG="/tmp/v7x16_host1_$$.log"
 PORT_BASE=""
 EXTRA_ENVS=()

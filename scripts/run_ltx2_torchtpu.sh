@@ -5,8 +5,8 @@
 #   bash scripts/run_ltx2_torchtpu.sh --image canvas.png --prompt "..." --fp8 --output ltx2_tt_fp8.mp4
 #   bash scripts/run_ltx2_torchtpu.sh --mode bench --fp8
 #
-# Uses JAX_PYTHON (/workspace/venvs/venv_052/bin/python) for Stage 0 (Gemma-3 + video encode) and
-# Stage 3 (on-TPU uint8 video decode + audio vocoder), and PYTHON (/workspace/venvs/venv_tt/bin/python)
+# Uses JAX_PYTHON (default: PYTHON or python3) for Stage 0 (Gemma-3 + video encode) and
+# Stage 3 (on-TPU uint8 video decode + audio vocoder), and PYTHON (default: python3)
 # for Stage 1 (8-rank torch_tpu 48-block DiT denoise with DT_AOT_PERSIST).
 set -eu
 R=$(cd "$(dirname "$0")/.." && pwd)
@@ -61,10 +61,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-JAX_PY=${JAX_PYTHON:-/workspace/venvs/venv_052/bin/python}
-[ -x "$JAX_PY" ] || JAX_PY=${PYTHON:-python3}
-TT_PY=${PYTHON:-/workspace/venvs/venv_tt/bin/python}
-[ -x "$TT_PY" ] || TT_PY=python3
+JAX_PY=${JAX_PYTHON:-${PYTHON:-python3}}
+TT_PY=${PYTHON:-python3}
 
 OUT_DIR=$(dirname "$OUTPUT")
 mkdir -p "$OUT_DIR"

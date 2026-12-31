@@ -864,7 +864,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   ap.add_argument("--mode", default="bench", choices=("bench", "denoise"))
   ap.add_argument(
       "--model-dir",
-      default=os.environ.get("MAGI2_CKPT_ROOT", "/workspace/shun/magi2_preview_weights"),
+      default=os.environ.get("MAGI2_CKPT_ROOT", "magi2_preview_weights"),
       help="Root dir containing preview/ checkpoint (or preview dir directly).",
   )
   ap.add_argument("--resolution", default="272p", choices=tuple(RESOLUTION_PRESETS.keys()))
@@ -905,7 +905,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   ap.add_argument("--bench-iters", type=int, default=3, help="Timed steady passes in --mode bench.")
   ap.add_argument("--text-embeds-cache", default="", help="Path to precomputed prompt embeds .npz.")
   ap.add_argument("--ref-npz", default="", help="Optional Native JAX reference .npz for 1-step parity check.")
-  ap.add_argument("--out", default="/workspace/shun/magi2_outputs")
+  ap.add_argument("--out", default="magi2_outputs")
   ap.add_argument("--tag", default="magi2_torchtpu")
   return ap.parse_args(argv)
 

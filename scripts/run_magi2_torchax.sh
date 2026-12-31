@@ -18,7 +18,7 @@ export LIBTPU_INIT_ARGS=${LIBTPU_INIT_ARGS:-"--xla_tpu_dvfs_p_state=7 \
 --xla_tpu_force_async_all_to_all=true \
 --xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all=true"}
 export DT_MAGI2_AG_CAP_FACTOR=${DT_MAGI2_AG_CAP_FACTOR:-2.0}
-export MAGI2_CKPT_ROOT=${MAGI2_CKPT_ROOT:-/workspace/shun/magi2_preview_weights}
+export MAGI2_CKPT_ROOT=${MAGI2_CKPT_ROOT:-magi2_preview_weights}
 exec "${PYTHON:-python3}" -u -m diffusers_tpu.models.magi2.torchax_pipeline \
   --model-dir "$MAGI2_CKPT_ROOT" \
   --preview-backend torchax \

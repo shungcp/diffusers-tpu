@@ -56,7 +56,7 @@ def _auto_env():
   os.environ.setdefault("TPU_PREMAPPED_BUFFER_SIZE", str(16 << 30))
   # The stock LIBTPU_INIT_ARGS some launchers set includes
   # --xla_tpu_enable_async_collective_fusion_fuse_all_gather=true, which
-  # aborts at PjRt client creation on v6e ("platform ghostlite").
+  # aborts at PjRt client creation on v6e.
   os.environ.setdefault(
       "LIBTPU_INIT_ARGS",
       "--xla_tpu_dvfs_p_state=7 "

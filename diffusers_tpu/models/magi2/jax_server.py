@@ -487,7 +487,7 @@ class Magi2ResidentServer:
       figure_ids = []
     prompt = json_to_compact_markdown(raw_prompt)
 
-    out_path = Path(req.get("out", f"/workspace/shun/magi2_outputs/server_{seed}.mp4"))
+    out_path = Path(req.get("out", f"magi2_outputs/server_{seed}.mp4"))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     timings: dict[str, float] = {}
 
@@ -830,7 +830,7 @@ class Magi2ResidentServer:
 
 def main(argv: list[str] | None = None) -> None:
   ap = argparse.ArgumentParser(description="MAGI-2-preview TPU-Resident Native JAX Server")
-  ap.add_argument("--model-dir", default=os.environ.get("MAGI2_CKPT_ROOT", "/workspace/shun/magi2_preview_weights"))
+  ap.add_argument("--model-dir", default=os.environ.get("MAGI2_CKPT_ROOT", "magi2_preview_weights"))
   ap.add_argument("--requests", required=True, help="Path to JSONL file with one request JSON object per line.")
   ap.add_argument("--resolution", default="540p", choices=tuple(RESOLUTION_PRESETS.keys()))
   ap.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float32"))

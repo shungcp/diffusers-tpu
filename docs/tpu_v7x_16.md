@@ -26,7 +26,7 @@ A **TPU `v7x-16` (`2×2×2`)** slice spans **2 VM hosts × 4 physical chips × 2
    - For Spot `v7x-16` capacity grabbing on GKE, configure the multi-host TPU node pool with Cluster Autoscaler **`minNodeCount: 2, maxNodeCount: 2`** (manual `setSize` returns `501 UNIMPLEMENTED` on multi-host TPU pools).
 2. **Never Run Python Environments or Code Mirrors over Network FUSE (`sshfs`/NFS)**:
    - Under 8-rank `torchrun` (`WORLD_SIZE=16`), concurrent Python imports over `sshfs` trigger SFTP `PermissionError: [Errno 1] Operation not permitted`.
-   - **Best Practice**: Bake Python venvs & code into the container image, or unpack venvs (~5.7 GB) and code (~12 MB) into **`/local_ram` (`emptyDir: medium: Memory`, 256–320 GiB tmpfs)** and `mount --bind` them over `/workspace/venvs/*` at pod startup. Also place `DT_AOT_PERSIST=/local_ram/...` in local tmpfs.
+   - **Best Practice**: Bake Python venvs & code into the container image, or unpack venvs (~5.7 GB) and code (~12 MB) into **`/local_ram` (`emptyDir: medium: Memory`, 256–320 GiB tmpfs)** and `mount --bind` them over your venv directories at pod startup. Also place `DT_AOT_PERSIST=/local_ram/...` in local tmpfs.
 3. **Always Share `--compile-cache-dir` Across Hosts (or Keep Both Empty)**:
    - On multi-host JAX, if Host 0 hits a local `/root/.cache/...` compilation cache while Host 1 misses and compiles from scratch, compilation/launch timing can diverge across hosts. Always point `--compile-cache-dir` to a shared directory (e.g., PVC `/workspace/tmp/cc_*`) or clear local caches on both hosts identically.
 
@@ -256,54 +256,55 @@ Workload: `MiniMaxAI/MiniMax-H3-Image` (reusing shared `MiniMaxAI/MiniMax-H3` `Q
 All `v7x-16` runs use [`scripts/run_v7x16_pod.sh`](../scripts/run_v7x16_pod.sh), which dispatches synchronized execution across both GKE `v7x-16` hosts:
 
 ```bash
+# Replace python3 with your JAX venv's python if not on PATH (and pass --python for torch_tpu).
 # MAGI-2-preview (114B S1 + 6.72B S2 1080p + 16-core S3, Native JAX FP8):
-bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
-  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.magi2.jax_pipeline \
-  --model-dir /workspace/shun/magi2_preview_weights --resolution 1080p \
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/diffusers-tpu -- \
+  python3 -u -m diffusers_tpu.models.magi2.jax_pipeline \
+  --model-dir /workspace/weights/magi2_preview_weights --resolution 1080p \
   --steps 100 --refiner-steps 5 --fp8 --refiner-qk-fp8 --refiner-radius 1,2,2
 
 # MAGI-2-preview (16-rank torch_tpu FP8 dense, cfg=2 x cp/ep=8):
-bash scripts/run_v7x16_pod.sh --mode torch_tpu --repo-dir /local_ram/route_c_repo \
+bash scripts/run_v7x16_pod.sh --mode torch_tpu --repo-dir /local_ram/diffusers-tpu \
   --env "DT_AOT_PERSIST=/local_ram/aot_magi2_v7x16" -- \
   -m diffusers_tpu.backends.torchtpu_magi2 --mode denoise --resolution 1080p \
   --steps 100 --refiner-steps 5 --fp8 --refiner-qk-fp8 --refiner-radius 1,2,2
 
 # OmniVAE T2AV (0.56s --lossy / 0.77s FP8 / 0.83s BF16):
-bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
-  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.omnivae.pipeline \
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/diffusers-tpu -- \
+  python3 -u -m diffusers_tpu.models.omnivae.pipeline \
   --dit-backend jax --runs 2 --seed 42 --lossy
 
 # MOVA-720p (104.1s JAX/torchax Tier 3 or 119.9s 16-rank torch_tpu Tier 3):
-bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
-  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.mova.pipeline \
-  --repo /workspace/shun/mova_720p_weights --height 720 --width 1280 --frames 193 \
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/diffusers-tpu -- \
+  python3 -u -m diffusers_tpu.models.mova.pipeline \
+  --repo /workspace/weights/mova_720p_weights --height 720 --width 1280 --frames 193 \
   --steps 50 --runs 2 --dit-backend jax --fp8 --lossy --compile-cache-dir /workspace/tmp/cc_mova_v7x16
 
 # Qwen-Image-2.1 (0.46s Native JAX FP8 / 0.67s 16-rank torch_tpu FP8, dp=2 x tensor=8):
-bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
-  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.qwen_image_21.jax_pipeline \
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/diffusers-tpu -- \
+  python3 -u -m diffusers_tpu.models.qwen_image_21.jax_pipeline \
   --height 1024 --width 1024 --steps 20 --runs 2 --fp8 --qk-fp8 --fixed-m
 
 # VideoGym-LTX-2.3 (3.70s Native JAX FP8 / 4.54s 16-rank torch_tpu FP8, cfg=4 x sp=4):
-bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
-  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.ltx2.pipeline \
-  --repo /workspace/shun/ltx23_weights --height 512 --width 768 --frames 129 \
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/diffusers-tpu -- \
+  python3 -u -m diffusers_tpu.models.ltx2.pipeline \
+  --repo /workspace/weights/ltx23_weights --height 512 --width 768 --frames 129 \
   --steps 30 --cfg-parallel 4 --fp8 --qk-fp8 --runs 2 --compile-cache-dir /workspace/tmp/cc_ltx2_v7x16
 
 # MiniMax-H3 T2VA 15s 768p (69.4s FP8), Pika-H3-Flex 6-step (24.4s FP8) & Agnes-Video-H3-MoE (70.3s FP8):
-bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
-  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.minimax_h3.jax_pipeline \
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/diffusers-tpu -- \
+  python3 -u -m diffusers_tpu.models.minimax_h3.jax_pipeline \
   --height 768 --width 1344 --num-frames 345 --steps 20 --chips 16 --fp8 --qk-fp8 \
   --warmup --torch-noise --vae-tile-overlap-px 32 --compile-cache /workspace/tmp/cc_h3_v7x16_fp8
 
 # MiniMax-H3-Image (0.530s 2K BF16 / 2.218s 4K BF16 JAX, 0.531s torchax, 0.537s 16-rank torch_tpu FP8):
-bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo \
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/diffusers-tpu \
   --env "DT_STREAM_SHARD=whole" --env "LIBTPU_INIT_ARGS=--xla_tpu_scoped_vmem_limit_kib=65536" -- \
-  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.minimax_h3.jax_image_pipeline \
+  python3 -u -m diffusers_tpu.models.minimax_h3.jax_image_pipeline \
   --chips 16 --width 2048 --height 2048 --steps 6 --runs 2 --warmup --adaln-host --full-lane-rope --segments
 
 # MOSS-SoundEffect-v2.0 (0.48s E2E for 10s 48kHz audio, cfg=2 x seq=8):
-bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/route_c_repo -- \
-  /workspace/venvs/venv_052/bin/python -u -m diffusers_tpu.models.moss_soundeffect.pipeline \
+bash scripts/run_v7x16_pod.sh --mode jax --repo-dir /local_ram/diffusers-tpu -- \
+  python3 -u -m diffusers_tpu.models.moss_soundeffect.pipeline \
   --seconds 10.0 --steps 100 --cfg 2 --split seq --runs 2 --compile-cache-dir /workspace/tmp/cc_sfx_v7x16
 ```

@@ -660,7 +660,7 @@ def _guide_x0_np(
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   ap = argparse.ArgumentParser(description="VideoGym-LTX-2.3 22B DiT on torch_tpu (8-rank, 4x2).")
   ap.add_argument("--mode", default="denoise", choices=("bench", "denoise"))
-  ap.add_argument("--repo", default="/workspace/shun/ltx23_weights", help="Local snapshot dir of VideoGym-LTX-2.3.")
+  ap.add_argument("--repo", default="ltx23_weights", help="Local snapshot dir of VideoGym-LTX-2.3.")
   ap.add_argument("--stage0-npz", default="", help="Path to Stage 0 conditioning & noise .npz.")
   ap.add_argument("--latents-out", default="ltx2_tt_latents.npz", help="Output path for denoised latents .npz.")
   ap.add_argument("--fp8", action="store_true", help="Enable on-TPU W8A8 E4M3 FP8 block linears.")

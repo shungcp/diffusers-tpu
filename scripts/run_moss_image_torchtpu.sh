@@ -4,13 +4,13 @@
 #   bash scripts/run_moss_image_torchtpu.sh --prompt "..." [--size 1024] [--steps 50] [--fp8] [--qk-fp8] [--fixed-m]
 #
 # Stage 0 (Qwen3.5-9B text encode + schedule/RoPE prep) and Stage 3 (JAX Flux2 VAE
-# decode) run via PYTHON_JAX (default: /workspace/venvs/venv_052/bin/python or python),
+# decode) run via PYTHON_JAX (default: PYTHON or python3),
 # while Stage 1-2 (50-step 2x4 DiT denoising) runs natively on 8 torch_tpu ranks via
-# PYTHON_TT (default: /workspace/venvs/venv_tt/bin/python or python).
+# PYTHON_TT (default: PYTHON or python3).
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
-PYTHON_JAX=${PYTHON_JAX:-${PYTHON:-/workspace/venvs/venv_052/bin/python}}
-PYTHON_TT=${PYTHON_TT:-/workspace/venvs/venv_tt/bin/python}
+PYTHON_JAX=${PYTHON_JAX:-${PYTHON:-python3}}
+PYTHON_TT=${PYTHON_TT:-${PYTHON:-python3}}
 CHIPS=${CHIPS:-8}
 WORK_DIR=${WORK_DIR:-/tmp/moss_torchtpu_$$}
 mkdir -p "$WORK_DIR"

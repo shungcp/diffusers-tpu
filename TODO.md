@@ -1,44 +1,50 @@
-# Known small wins not taken / 已知但没做的小收益
+# Known small wins and open items / 已知小收益与待办项
 
-Measured, judged not worth the complexity at the time, and left here for anyone who wants to squeeze them out. Numbers are from a TPU v6e-8 unless noted.
+Measured items judged not worth the complexity at the time, plus open checks and optimizations left for follow-up. Numbers are from a TPU v6e-8 unless noted. Reviewed 2026-12-31 against `libtpu 0.0.55`.
 
-测过、当时判断不值得为之增加复杂度的优化,记在这里供以后参考。除注明外数字均为 TPU v6e-8。
+测过、当时判断不值得为之增加复杂度的优化,以及后续待核实与待做的项。除注明外数字均为 TPU v6e-8。2026-12-31 对照 `libtpu 0.0.55` 复核。
+
+## Open on `libtpu 0.0.55` / `libtpu 0.0.55` 待核实与待做
+
+- **Default and extend direct FP8 `jax_op` for `torch_tpu` (v7x-8).** On `libtpu 0.0.55`, `torch._scaled_mm` emits fp32 operand casts before `dot_general` and slows down W8A8 FP8 on v7x-8. `DT_TT_FP8_JAX_OP` still defaults to `0` in `tt_common.py` and `text_bucket_tt.py` (and is not set in `scripts/`), affecting H3, H3-Image, and `torchtpu_qwen21.py`; `moss_image/torch_dit.py` and `omnivae/torch_dit.py` still call `torch._scaled_mm` directly (LTX-2.3 and MOVA already use `jax_op`). Also re-check `torch_tpu` H3-Video on `torch-tpu 0.3.0` (the current v7x-8 table in `docs/tpu_v7x.md` used `0.2.0`).
+
+  **默认开启并补齐 `torch_tpu` 的直连 FP8 `jax_op`(v7x-8)。** 在 `libtpu 0.0.55` 上,`torch._scaled_mm` 会在 `dot_general` 前插入 fp32 类型转换,拖慢 v7x-8 的 W8A8 FP8。`tt_common.py` 和 `text_bucket_tt.py` 里的 `DT_TT_FP8_JAX_OP` 仍默认 `0`(各 `scripts/` 也未默认开启),涉及 H3、H3-Image 与 `torchtpu_qwen21.py`;`moss_image/torch_dit.py` 和 `omnivae/torch_dit.py` 仍在直接调用 `torch._scaled_mm`(LTX-2.3 和 MOVA 已走 `jax_op`)。另外 `docs/tpu_v7x.md` 当前的 H3-Video `torch_tpu` 表用的是 `0.2.0`,待在 `0.3.0` 上复核。
+
+- **MiniMax-H3-Image 4K `no_lp` end-to-end check (v7x-8).** Re-run `4736x3552` BF16 and `--fp8` (BF16-QK) with `DT_SPLASH_SM_LLO=no_lp` (kernel microbenchmark: 0.769 -> 0.696 ms) and fill in `README.md` / `docs/tpu_v7x.md`.
+
+  **MiniMax-H3-Image 4K `no_lp` 端到端复测(v7x-8)。** 用 `DT_SPLASH_SM_LLO=no_lp` 复测 `4736x3552` BF16 与 `--fp8`(BF16-QK)(单 kernel 微基准 0.769 → 0.696 ms),补回 `README.md` 与 `docs/tpu_v7x.md`。
+
+- **MiniMax-H3-Video remaining wins (v7x-8 / v6e-8).** On v7x-8, JAX FP8 non-core overhead is down to 2.67 s over 19 steps: (1) drop the 20,480-token slab SparseCore copy stall via `k=7` (`10240,12288,14336,14336,16384,18432,18432`) or `--xla_tpu_enable_offloading_copy_to_sparsecore=false` (est. 0.21–0.25 s); (2) single-pass Pallas `SwiGLU + FP8 quant` in JAX (est. 0.29–0.35 s); (3) port `DT_TO_OUT_FP8_PALLAS` and asymmetric Q-slabs to `torch_tpu` (est. 0.40–0.50 s); (4) re-check Agnes-MoE (69.3 s), Pika, and `ref2va` with the `f628098` Splash tiles. On v6e-8, test `DT_QKV_BF16_W3D=1` and `DT_SPLASH_FIXED_ONLY=cond` (and whether INT8 QKV benefits from a 3D-weight layout).
+
+  **MiniMax-H3-Video 剩余小收益(v7x-8 / v6e-8)。** v7x-8 上 JAX FP8 非核心开销已只剩 2.67 秒 / 19 步:(1) 用 `k=7`(`10240,12288,14336,14336,16384,18432,18432`)或 `--xla_tpu_enable_offloading_copy_to_sparsecore=false` 去掉 20,480 token 分片的 SparseCore 拷贝停顿(预计 0.21–0.25 秒);(2) JAX 单遍 Pallas `SwiGLU + FP8 quant`(预计 0.29–0.35 秒);(3) 把 `DT_TO_OUT_FP8_PALLAS` 和非对称 Q-slab 移植到 `torch_tpu`(预计 0.40–0.50 秒);(4) 用 `f628098` 的新 Splash 分块复核 Agnes-MoE(69.3 秒)、Pika 与 `ref2va`。v6e-8 上待补测 `DT_QKV_BF16_W3D=1` 与 `DT_SPLASH_FIXED_ONLY=cond`(以及 INT8 QKV 是否也能受益于 3D 权重布局)。
+
+- **`gs://` checkpoint streaming coverage.** Verify `fb1bff7` on v7x-8 (especially host RAM for `torch_tpu` H3-Image `--ulysses`), `jax_server`, Pika-H3-Flex, and Agnes-Video-H3-MoE. Non-H3 models (`qwen_image_21`, `magi2`, `ltx2`, `mova`, `moss_*`) still require local weights.
+
+  **`gs://` 权重流式加载覆盖。** 待在 v7x-8(尤其 `torch_tpu` H3-Image `--ulysses` 的宿主机内存)、`jax_server`、Pika-H3-Flex 和 Agnes-Video-H3-MoE 上真机验证 `fb1bff7`。非 H3 模型(`qwen_image_21`、`magi2`、`ltx2`、`mova`、`moss_*`)目前仍需本地权重。
 
 ## torch_tpu, MiniMax-H3 / Pika-H3-Flex
 
-- **Cache the reference image preprocessing for a repeated reference (~0.3 s a request).** At the start of a reference-to-video request the chip waits while the host resizes the reference with PIL (129 ms, diffusers `before_encoder`), runs the Qwen2-VL image processor (82 ms), hashes the pixel values for the text-conditioning cache key (93 ms; SHA-1 is already the fastest of hashlib here) and copies the pixels over (56 ms). Keyed by the original image bytes, the processed inputs could be reused when the same reference comes again: Pika ref2va 480x832x121 8.0 s -> ~7.7 s, 768p lossy ~0.6%. Needs patching two upstream diffusers steps; a new reference gets nothing.
+- **Cache the reference image preprocessing for a repeated reference (~0.3 s a request; `torch_tpu` only).** Already done in the JAX server (`89c1d16`, 15.0 -> 14.4 s) and `jax_image_pipeline.py`; still open in `torchtpu_h3.py`. At the start of a reference-to-video request the chip waits while the host resizes the reference with PIL (129 ms, diffusers `before_encoder`), runs the Qwen2-VL image processor (82 ms), hashes the pixel values for the text-conditioning cache key (93 ms; SHA-1 is already the fastest of hashlib here) and copies the pixels over (56 ms). Keyed by the original image bytes, the processed inputs could be reused when the same reference comes again (measured 2026-11-24: Pika ref2va 480x832x121 8.0 s -> ~7.7 s, 768p lossy ~0.6%). Needs patching two upstream diffusers steps; a new reference gets nothing.
 
-  **重复参考图时缓存其预处理(每请求约 0.3 秒)。** 参考图生视频请求开头 chip 空等主机:PIL 缩放参考图 129 ms(diffusers `before_encoder`)、Qwen2-VL 图像处理器 82 ms、为文本条件缓存的键对像素做哈希 93 ms(SHA-1 已是本机 hashlib 里最快的)、像素拷上 chip 56 ms。以原图字节为键缓存处理结果,同一参考图再来时可复用:Pika ref2va 480x832x121 8.0 -> 约 7.7 秒,768p 有损约 0.6%。需要给上游 diffusers 两个步骤打补丁;新参考图没有收益。
+  **重复参考图时缓存其预处理(每请求约 0.3 秒;仅剩 `torch_tpu`)。** JAX 服务端(`89c1d16`,15.0 → 14.4 秒)和 `jax_image_pipeline.py` 已做;`torchtpu_h3.py` 仍未做。参考图生视频请求开头 chip 空等主机:PIL 缩放参考图 129 ms(diffusers `before_encoder`)、Qwen2-VL 图像处理器 82 ms、为文本条件缓存的键对像素做哈希 93 ms(SHA-1 已是本机 hashlib 里最快的)、像素拷上 chip 56 ms。以原图字节为键缓存处理结果,同一参考图再来时可复用(2026-11-24 测:Pika ref2va 480x832x121 8.0 → 约 7.7 秒,768p 有损约 0.6%)。需要给上游 diffusers 两个步骤打补丁;新参考图没有收益。
 
-- **Skip the reference-cache key's device-to-host copy (~21 ms a reference-to-video request).** The encoded-reference cache hashes the reference pixels, which are already on the chip by then, so every request copies a 2048x2048 frame back. Hashing on the host would need the pixels before upstream moves them to the chip.
+- **Skip the reference-cache key's device-to-host copy (~21 ms a reference-to-video request).** The encoded-reference cache in `torchtpu_h3.py` hashes the reference pixels, which are already on the chip by then, so every request copies a 2048x2048 frame back. Hashing on the host would need the pixels before upstream moves them to the chip.
 
-  **省掉参考图缓存键的拷回(每个参考图生视频请求约 21 ms)。** 参考编码缓存对参考像素做哈希,而此时像素已在 chip 上,每个请求都把 2048x2048 的一帧拷回主机。要在主机上算,得在上游把像素搬上 chip 之前拿到它们。
+  **省掉参考图缓存键的拷回(每个参考图生视频请求约 21 ms)。** `torchtpu_h3.py` 的参考编码缓存对参考像素做哈希,而此时像素已在 chip 上,每个请求都把 2048x2048 的一帧拷回主机。要在主机上算,得在上游把像素搬上 chip 之前拿到它们。
 
-- **The last small compiles for a new reference-to-video prompt (15 tiny eager programs).** A new prompt length still compiles 15 one-op programs (`arange`, `index_put_`, `zeros`, ...), probably in the Qwen3-VL text path with an image (not traced; text-to-video: 1). The request time already equals the steady state within noise.
+- **The last small compiles for a new reference-to-video prompt (15 tiny eager programs; `torch_tpu` only).** The JAX server already keeps bucketed text length and pads on the host (`603fbda`); `torch_tpu` is unchanged. A new prompt length still compiles 15 one-op programs (`arange`, `index_put_`, `zeros`, ...), probably in the Qwen3-VL text path with an image (not traced; text-to-video: 1). The request time already equals the steady state within noise.
 
-  **新提示词参考图生视频剩下的小编译(15 个单算子程序)。** 新长度提示词仍会编译 15 个单算子小程序(`arange`、`index_put_`、`zeros` 等),推测在带图的 Qwen3-VL 文本路径里(未追踪;文生视频只剩 1 个)。请求时间已与稳态相差在噪声以内。
+  **新提示词参考图生视频剩下的小编译(15 个单算子程序;仅剩 `torch_tpu`)。** JAX 服务端已改为保持文本桶长并在主机补齐(`603fbda`);`torch_tpu` 未改。新长度提示词仍会编译 15 个单算子小程序(`arange`、`index_put_`、`zeros` 等),推测在带图的 Qwen3-VL 文本路径里(未追踪;文生视频只剩 1 个)。请求时间已与稳态相差在噪声以内。
 
-- **Sequence parallel within tensor parallel (13% slower today).** Splitting the residual stream by sequence makes the elementwise work 1/8, but torch_tpu's reduce-scatter + all-gather took 2.37 s a step against 1.25 s for the all-reduce (768p t2va 6.34 -> 7.19 s/step). Worth retrying if reduce-scatter gets faster.
+- **Ulysses sequence parallel for H3-Video (low priority).** Done for H3-Image as opt-in `--ulysses` in both JAX and `torch_tpu` (`07f3044`, including INT8 and partial replication `DT_JAX_REPL_BLOCKS` on v6e-8). H3-Video has not wired `--ulysses` because `DT_TT_FSDP=1` (TP-QKV + block FSDP) already removes the per-block all-reduces (v7x-8: 65.5 s BF16 / 59.4 s FP8) and fits v6e-8 too.
 
-  **张量并行内再做序列并行(目前慢 13%)。** 残差流按序列切后逐元素运算降到 1/8,但 torch_tpu 的 reduce-scatter + all-gather 每步 2.37 秒,而 all-reduce 是 1.25 秒(768p 文生视频每步 6.34 -> 7.19 秒)。reduce-scatter 变快后值得重试。
-
-- **Ulysses sequence parallel with whole weights on each device (TPU v7x only, not tried).** Removes the per-block all-reduces (all-reduce is ~20% of a 768p step on v6e) for four all-to-alls, about 8x fewer bytes. The 66 GB DiT does not fit a v6e chip's 32 GB; a v7x device has 95 GB. Qwen-Image already does this (`DT_QWEN_ULYSSES`, 20 steps 1.04 -> 0.74 s).
-
-  **Ulysses 序列并行 + 每个 device 整份权重(仅 TPU v7x,未试)。** 用 4 次 all-to-all 取代每块的 all-reduce(v6e 上 768p 每步约 20% 是 all-reduce),通信字节约少 8 倍。66 GB 的 DiT 放不进 v6e chip 的 32 GB;v7x 每个 device 95 GB。Qwen-Image 已这样做(`DT_QWEN_ULYSSES`,20 步 1.04 -> 0.74 秒)。
-
-- **SparseCore all-reduce offload (4% slower today).** `xla_tpu_enable_sparse_core_collective_offload_all_reduce`: 768p t2va 6.33 -> 6.59 s/step. Recheck with newer libtpu.
-
-  **SparseCore 承担 all-reduce(目前慢 4%)。** `xla_tpu_enable_sparse_core_collective_offload_all_reduce`:768p 文生视频每步 6.33 -> 6.59 秒。新版 libtpu 再测。
-
-- **Two-slab post-attention pipeline on v6e (no gain).** `--post-attn-pipe` overlaps each block's all-reduce with the other slab's compute: 95.8 -> 87.8 s at 768p on a v7x-8, unchanged on a v6e-8 (124.6 / 123.1 vs 124.8 / 122.7 s), so it stays off by default.
-
-  **v6e 上的两段注意力后流水(无收益)。** `--post-attn-pipe` 让每块的 all-reduce 与另一段的计算重叠:v7x-8 上 768p 95.8 -> 87.8 秒,v6e-8 上不变(124.6 / 123.1 对 124.8 / 122.7 秒),所以默认关。
+  **H3-Video 的 Ulysses 序列并行(低优先级)。** H3-Image 已在 JAX 和 `torch_tpu` 中支持可选 `--ulysses`(`07f3044`,v6e-8 上也支持 INT8 与部分复制 `DT_JAX_REPL_BLOCKS`)。H3-Video 未接 `--ulysses`,因为 `DT_TT_FSDP=1`(TP-QKV + block FSDP)已去掉每块 all-reduce(v7x-8:BF16 65.5 秒 / FP8 59.4 秒),且同时兼容 v6e-8。
 
 ## JAX, Agnes-Video-H3-MoE
 
-- **Hide the MoE input all-gather on v6e-8 (768p: ~121 ms a step).** Tensor parallel over the experts' width needs every token on every chip, and unlike the dense FFN (XLA collective matmul) the all-gather in front of the MoE layer is exposed. Rotating the input blocks around the same ring as the reduce-scatter was slower (two permutes in one direction did not overlap). On v7x-8 DP-8 avoids it.
+- **Hide the MoE input all-gather on v6e-8 (768p: ~121 ms a step).** Tensor parallel over the experts' width needs every token on every chip, and unlike the dense FFN (XLA collective matmul) the all-gather in front of the MoE layer is exposed. Rotating the input blocks around the same ring as the reduce-scatter was slower (two permutes in one direction did not overlap). On v7x-8 DP-8 (`DT_MOE_DP=auto`) avoids it.
 
-  **在 v6e-8 上藏住 MoE 前面的 all-gather(768p 每步约 121 ms)。** 按专家宽度做张量并行要求每个 chip 看到所有 token;稠密 FFN 由 XLA collective matmul 藏住通信,MoE 层前面的 all-gather 是暴露的。把输入块放进同一个环里轮转反而更慢(两路同方向 permute 没有重叠)。v7x-8 上 DP-8 不需要它。
+  **在 v6e-8 上藏住 MoE 前面的 all-gather(768p 每步约 121 ms)。** 按专家宽度做张量并行要求每个 chip 看到所有 token;稠密 FFN 由 XLA collective matmul 藏住通信,MoE 层前面的 all-gather 是暴露的。把输入块放进同一个环里轮转反而更慢(两路同方向 permute 没有重叠)。v7x-8 上 DP-8(`DT_MOE_DP=auto`)不需要它。
 
 - **Expert parallel for a model with balanced routing.** `DT_MOE_EP=1` (ragged all-to-all, one expert a device) was 1.4–2x faster than tensor parallel per layer with even routing, but Agnes's routing (mean max/avg 4.2x) makes it slower end to end.
 
@@ -52,23 +58,29 @@ Measured, judged not worth the complexity at the time, and left here for anyone 
 
   **在分组矩阵乘内部按索引读按专家排好的行(去掉单独的 gather)。** 专家前后两次行 gather 在 v6e 单 chip 1.5 万行时每层约 1.0 ms(下限约 0.4 ms)。tokamax 的 `gmm_fuser` 融不了 gather(jax 0.12 fuser 规则;LHS 是连续切片),得自己写 kernel;另一条路是 tokamax 的 SparseCore `ragged_gather`,v6e 上没测。最多占 768p 一步的约 0.4%。
 
-- **gmm_v2 tile_m 512.** As tokamax's gmm_v2 does: 0.81 -> 0.73 ms per expert pair at 13,008 rows, bit-identical, but end to end at 768p within noise (denoise 104.7 vs 104.9 s), so not adopted.
+- **gmm_v2 tile_m 512.** As tokamax's gmm_v2 does: 0.81 -> 0.73 ms per expert pair at 13,008 rows, bit-identical, but end to end at 768p within noise (denoise 104.7 vs 104.9 s), so not adopted. (`DT_MOE_DP_TILE_M` and `DT_MOE_EP_TILE_M` remain 256; v7x-8 is 69.3 s on `libtpu 0.0.55`.)
 
-  **gmm_v2 tile_m 改 512。** 照 tokamax 的 gmm_v2:13,008 行时每对专家矩阵乘 0.81 → 0.73 ms,输出逐位相同;但 768p 端到端在噪声内(去噪 104.7 对 104.9 秒),未采用。
+  **gmm_v2 tile_m 改 512。** 照 tokamax 的 gmm_v2:13,008 行时每对专家矩阵乘 0.81 → 0.73 ms,输出逐位相同;但 768p 端到端在噪声内(去噪 104.7 对 104.9 秒),未采用。(`DT_MOE_DP_TILE_M` 与 `DT_MOE_EP_TILE_M` 仍默认 256;v7x-8 在 `libtpu 0.0.55` 上为 69.3 秒。)
 
 ## JAX, VideoGym-LTX-2.3
 
-- **Overlap the per-block weight all-gathers with compute (v6e-8: up to ~27% of a step).** With 20 of 48 blocks resident, a 4-row forward is 481 ms: 314 ms compute, 126 ms all-gather with zero overlap, 35 ms idle. XLA keeps every all-gather synchronous (952 plain `all-gather` in the HLO) under every libtpu flag set tried; the all-gather continuation fusion flag is not supported on v6e. Gathering block i+1 inside block i by hand is the next thing to try. On v7x all 48 blocks fit each device, so there is nothing to gather.
+- **Overlap the per-block weight all-gathers with compute (v6e-8; earlier `cfg=1` baseline: up to ~27% of a step).** Before `74d836a` (20 of 48 blocks resident, `cfg=1`), a 4-row forward was 481 ms: 314 ms compute, 126 ms all-gather with zero overlap, 35 ms idle (952 plain `all-gather` in the HLO; the all-gather continuation fusion flag is not supported on v6e). v6e-8 now defaults to `cfg=2 x sp=4` with 16 resident blocks (13.9 s, `74d836a`), and `scripts/run_ltx2.sh` has not yet been re-tested with `libtpu 0.0.55` SparseCore `all_gather` offload; gathering block i+1 inside block i by hand is the fallback. On v7x-8 all 48 blocks are auto-resident with `cfg=4 x sp=2` (`b911e3d`), so there is nothing to gather.
 
-  **把每块的权重 all-gather 与计算重叠(v6e-8:最多约占一步的 27%)。** 48 块中常驻 20 块时,4 行前向 481 ms:计算 314 ms,all-gather 126 ms 且与计算零重叠,空闲 35 ms。试过的各组 libtpu flag 下 XLA 都把 all-gather 保持为同步(HLO 中 952 个普通 `all-gather`);all-gather continuation fusion 的 flag 在 v6e 上不支持。下一步可试手动在第 i 块里提前 gather 第 i+1 块。v7x 上 48 块都能整份放进每个 device,没有需要 gather 的。
+  **把每块的权重 all-gather 与计算重叠(v6e-8;旧 `cfg=1` 基线最多约占一步的 27%)。** 在 `74d836a` 之前(`cfg=1`、48 块常驻 20 块),4 行前向 481 ms:计算 314 ms,all-gather 126 ms 且零重叠,空闲 35 ms(HLO 中 952 个普通 `all-gather`;all-gather continuation fusion 的 flag 在 v6e 上不支持)。现在 v6e-8 默认 `cfg=2 x sp=4`、常驻 16 块(13.9 秒,`74d836a`),但 `scripts/run_ltx2.sh` 尚未在 `libtpu 0.0.55` 下试过 SparseCore `all_gather` 卸载;若仍不重叠,再试手动在第 i 块里提前 gather 第 i+1 块。v7x-8 已自动常驻全部 48 块并走 `cfg=4 x sp=2`(`b911e3d`),无需 gather。
 
-- **Weight gathers as collective-permute rings instead (tried, slower).** The permutes do run async (244 ms of overlap in two forwards), but a ring of them moves the weights at half the all-gather's speed: 613 ms (one way, 7 hops) / 580 ms (both ways, 4 hops, chunks written in place) against 481 ms. Code on the local branch `exp/ltx-ring-gather`.
+- **Weight gathers as collective-permute rings instead (tried, slower).** The permutes do run async (244 ms of overlap in two forwards), but a ring of them moves the weights at half the all-gather's speed: 613 ms (one way, 7 hops) / 580 ms (both ways, 4 hops, chunks written in place) against 481 ms.
 
-  **改用 collective-permute 环做权重 gather(试过,更慢)。** permute 确实异步(两次前向重叠 244 ms),但环形搬权重只有 all-gather 一半的速度:613 ms(单向 7 跳)/ 580 ms(双向 4 跳、直接写入目标位置),对 481 ms。代码在本地分支 `exp/ltx-ring-gather`。
+  **改用 collective-permute 环做权重 gather(试过,更慢)。** permute 确实异步(两次前向重叠 244 ms),但环形搬权重只有 all-gather 一半的速度:613 ms(单向 7 跳)/ 580 ms(双向 4 跳、直接写入目标位置),对 481 ms。
 
-- **More resident blocks (24: end to end 15.39 -> 15.15 s at 29.4 GiB peak, 1.8 GB short of the limit; 28: 4-row forward 481 -> 449 ms).** The DiT alone peaks at 23.1 GiB a chip with 28 resident blocks, which does not leave room on a 32 GB v6e chip for Gemma-3 and the 129-frame VAE decode (27.6 GiB peak with 20).
+- **More resident blocks (older `cfg=1` baseline: 24 gave 15.39 -> 15.15 s at 29.4 GiB peak; 28 gave 481 -> 449 ms forward).** Measured before `74d836a` switched v6e-8 to `cfg=2 x sp=4` with 16 resident blocks (13.9 s, each chip holding 1/4 instead of 1/8 of the gathered blocks). At `cfg=1`, the DiT alone peaked at 23.1 GiB a chip with 28 resident blocks, leaving no room on a 32 GB v6e chip for Gemma-3 and the 129-frame VAE decode (27.6 GiB peak with 20).
 
-  **更多常驻块(24 块:端到端 15.39 -> 15.15 秒,峰值 29.4 GiB,离上限只剩 1.8 GB;28 块:4 行前向 481 -> 449 ms)。** 常驻 28 块时仅 DiT 每 chip 峰值 23.1 GiB,32 GB 的 v6e chip 上放不下 Gemma-3 和 129 帧 VAE 解码(常驻 20 块时峰值 27.6 GiB)。
+  **更多常驻块(旧 `cfg=1` 基线:24 块 15.39 → 15.15 秒、峰值 29.4 GiB;28 块前向 481 → 449 ms)。** 测于 `74d836a` 把 v6e-8 默认改为 `cfg=2 x sp=4`、常驻 16 块(13.9 秒,每 chip 存非常驻块的 1/4 而非 1/8)之前。`cfg=1` 下常驻 28 块时仅 DiT 每 chip 峰值 23.1 GiB,32 GB 的 v6e chip 上放不下 Gemma-3 和 129 帧 VAE 解码(常驻 20 块时峰值 27.6 GiB)。
+
+## Done or superseded / 已完成或被替代
+
+- **Sequence parallel within tensor parallel (H3 `torch_tpu`).** Superseded by `DT_TT_FSDP=1` (TP-QKV + block FSDP, zero all-reduce, `611d834`), on by default in `scripts/run_h3_torchtpu.sh`. / 已被默认开启的 `DT_TT_FSDP=1`(TP-QKV + block FSDP,零 all-reduce,`611d834`)替代。
+- **SparseCore all-reduce offload (H3).** Enabled by default on `libtpu 0.0.55` alongside Q-slab and LHS in the H3 launchers (all-reduce, all-gather, 2D all-gather, dense all-to-all; alone without overlap it is still slower, see `docs/tpu_v6e.md`). / 已在 `libtpu 0.0.55` 下配合 Q-slab 与 LHS 于 H3 启动脚本默认开启(无计算可重叠时单开仍偏慢,见 `docs/tpu_v6e.md`)。
+- **Two-slab post-attention pipeline on v6e (H3 `torch_tpu`).** Superseded by the 6-slab interleaved Q-slab pipeline (`DT_POST_ATTN_PIPE=1`, `DT_POST_ATTN_SLABS=6`, `DT_QSLAB_ATTN=1`, `tail8k`), on by default in `scripts/run_h3_torchtpu.sh` (and `--post-attn-pipe` on 4K `scripts/run_h3_image_torchtpu.sh`). / 已升级为 `scripts/run_h3_torchtpu.sh` 默认开启的 6 段交错 Q-slab 流水(4K `scripts/run_h3_image_torchtpu.sh` 也已开启 `--post-attn-pipe`)。
 
 ## How these were found / 怎么找到的
 

@@ -4,19 +4,19 @@
 #   bash scripts/run_magi2_torchtpu.sh --mode bench --resolution 272p
 #   bash scripts/run_magi2_torchtpu.sh --mode bench --resolution 540p --fp8
 #   bash scripts/run_magi2_torchtpu.sh --mode denoise --resolution 540p --steps 100 \
-#       --text-embeds-cache /workspace/shun/magi2_outputs/prompt_fox_embeds.npz
+#       --text-embeds-cache magi2_outputs/prompt_fox_embeds.npz
 #   # Full end-to-end MP4 (Stage 0 Qwen3.5 encode -> Stage 1 torch_tpu 8-rank DiT -> Stage 3 8-chip TurboVAED+Oobleck):
 #   bash scripts/run_magi2_torchtpu.sh --mode denoise --resolution 540p --fp8 --steps 100 \
 #       --prompt "A barista smiling in a cozy cafe saying 'Careful, it is still very hot.'" \
-#       --enhance --decode-mp4 --out /workspace/shun/magi2_outputs --tag magi2_tt_cafe
+#       --enhance --decode-mp4 --out magi2_outputs --tag magi2_tt_cafe
 #
-# Needs the torch_tpu venv (/workspace/venvs/venv_tt) for Stage 1 and optional JAX_PYTHON
-# (/workspace/venvs/venv_052/bin/python) for Stage 0/3 when --prompt/--decode-mp4 is used.
+# Needs the torch_tpu venv (PYTHON) for Stage 1 and optional JAX_PYTHON
+# (default: PYTHON or python3) for Stage 0/3 when --prompt/--decode-mp4 is used.
 # Env: PYTHON, JAX_PYTHON, MAGI2_CKPT_ROOT, DT_AOT_PERSIST (default 1), MAGI2_TT_CACHE.
 set -eu
 R=$(cd "$(dirname "$0")/.." && pwd)
 
-export MAGI2_CKPT_ROOT=${MAGI2_CKPT_ROOT:-/workspace/shun/magi2_preview_weights}
+export MAGI2_CKPT_ROOT=${MAGI2_CKPT_ROOT:-magi2_preview_weights}
 TT_CACHE=${MAGI2_TT_CACHE:-$HOME/.cache/magi2/tt_aot}
 if [ "${DT_AOT_PERSIST:-1}" != "0" ]; then
   mkdir -p "$TT_CACHE/aot" "$TT_CACHE/inductor" "$TT_CACHE/xla" "$TT_CACHE/jax"
@@ -36,7 +36,7 @@ PROMPT_FILE=""
 ENHANCE=0
 DECODE_MP4=0
 RES="272p"
-OUT_DIR="/workspace/shun/magi2_outputs"
+OUT_DIR="magi2_outputs"
 TAG="magi2_torchtpu"
 TEXT_CACHE=""
 PASS_ARGS=()
@@ -55,10 +55,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-JAX_PY=${JAX_PYTHON:-/workspace/venvs/venv_052/bin/python}
-if [ ! -x "$JAX_PY" ]; then
-  JAX_PY=${PYTHON:-python3}
-fi
+JAX_PY=${JAX_PYTHON:-${PYTHON:-python3}}
 
 # Optional Stage 0 (Qwen3.5-27B text encode) before torch_tpu acquires libtpu
 if [ -z "$TEXT_CACHE" ] && { [ -n "$PROMPT" ] || [ -n "$PROMPT_FILE" ]; }; then
@@ -106,7 +103,7 @@ export DT_MAGI2_AG_CAP_FACTOR=${DT_MAGI2_AG_CAP_FACTOR:-2.0}
 if [ -f /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 ]; then
   export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4${LD_PRELOAD:+:$LD_PRELOAD}
 fi
-export PYTHONPATH="$R/compat/torchvision_stub:$R:/workspace/shun/tokamax${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$R/compat/torchvision_stub:$R${TOKAMAX_ROOT:+:$TOKAMAX_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 
 "${PYTHON:-python3}" -m torch.distributed.run \
   --nproc_per_node 8 \

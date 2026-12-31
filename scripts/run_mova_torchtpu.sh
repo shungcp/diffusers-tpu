@@ -56,10 +56,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-JAX_PY=${JAX_PYTHON:-/workspace/venvs/venv_052/bin/python}
-[ -x "$JAX_PY" ] || JAX_PY=${PYTHON:-python3}
-TT_PY=${PYTHON:-/workspace/venvs/venv_tt/bin/python}
-[ -x "$TT_PY" ] || TT_PY=python3
+JAX_PY=${JAX_PYTHON:-${PYTHON:-python3}}
+TT_PY=${PYTHON:-python3}
 
 OUT_DIR=$(dirname "$OUTPUT")
 mkdir -p "$OUT_DIR"
