@@ -78,7 +78,7 @@ def fp8_qkv_proj_bhsd(
     head_dim: int = 128,
     out_dtype=jnp.bfloat16,
 ) -> "jnp.ndarray":
-  """3D-weight W8A8 E4M3 Q/K/V projection returning ``(1, H, S, head_dim)``.
+  """3D-weight W8A8 E4M3 / INT8 Q/K/V projection returning ``(1, H, S, head_dim)``.
 
   Reshapes the quantized weight along the output axis into ``(H, head_dim)``
   before ``lax.dot_general`` so XLA can emit the ``(S, H, head_dim)`` result
@@ -98,13 +98,22 @@ def fp8_qkv_proj_bhsd(
   else:
     w3 = w_q.reshape(k, h, head_dim)
     dnums = (((1,), (0,)), ((), ()))
-  acc = jax.lax.dot_general(
-      q_x,
-      w3,
-      dnums,
-      precision=jax.lax.Precision.DEFAULT,
-      preferred_element_type=jnp.float32,
-  )
+  if q_x.dtype == jnp.int8 and w_q.dtype == jnp.int8:
+    acc = jax.lax.dot_general(
+        q_x,
+        w3,
+        dnums,
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.int32,
+    ).astype(jnp.float32)
+  else:
+    acc = jax.lax.dot_general(
+        q_x,
+        w3,
+        dnums,
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
   ws3 = w_scale.reshape(1, h, head_dim)
   if x_scale is not None:
     y = acc * (x_scale.reshape(s, 1, 1) * ws3)

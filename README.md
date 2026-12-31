@@ -30,6 +30,10 @@ Newest first. Each entry links a date to what changed.
 
 最新的在最上面。每条记录写明日期和变化。
 
+- **2026-12-31** — **Faster MiniMax-H3 video on v6e-8 with 3D-weight QKV.** Opt-in 3D-weight QKV projections (now also supporting W8A8 `--int8` in both JAX and `torch_tpu`) bring 768x1344, 345-frame, 20-step text-to-video on v6e-8 to 83.2 s JAX / 83.4 s `torch_tpu` in BF16 and 76.8 s in `--int8` on both backends, with `torch_tpu` AOT persistence enabled. Measured on `libtpu 0.0.55`, `jax 0.12.1`, and `torch-tpu 0.3.0`; commands, flags and quality scores are in the [v6e guide](docs/tpu_v6e.md).
+
+  **2026-12-31** — **v6e-8 上 MiniMax-H3 视频通过 3D 权重 QKV 进一步提速。** 可选的 3D 权重 QKV 投影（现已在 JAX 与 `torch_tpu` 中同时支持 W8A8 `--int8`）将 v6e-8 上 768x1344、345 帧、20 步文生视频降至 BF16 83.2 / 83.4 秒（JAX / `torch_tpu`），`--int8` 两端均达 76.8 秒（`torch_tpu` 开启 AOT 持久化）。测于 `libtpu 0.0.55`、`jax 0.12.1` 与 `torch-tpu 0.3.0`；完整命令、参数与画质指标见 [v6e 指南](docs/tpu_v6e.md)。
+
 - **2026-12-27** — **Faster MiniMax-H3 and MiniMax-H3-Image on v7x-8 and v6e-8.** Opt-in per-branch Splash tile and scheduler tuning, 3D-weight QKV projections and a fused Pallas FP8 `to_out` quantization kernel bring v7x-8 H3-Video (768x1344, 345 frames, 20 steps) to 64.7 s JAX / 65.5 s torch_tpu in BF16, 58.8 / 59.4 s in FP8, and 14.6 s (JAX, `topk 0.20`) / 15.3 s (torch_tpu, `topk 0.25`) lossy FP8; v7x-8 H3-Image `--ulysses` reaches 0.252 / 0.265 s FP8 at 2048x2048 and 0.995 / 1.035 s FP8 (1.184 / 1.213 s BF16) at 4736x3552. On v6e-8, H3-Video reaches 84.7 s JAX BF16 and 77.9 / 78.0 s `--int8`, and 4736x3552 H3-Image `--ulysses --int8 --text-int8` reaches 1.18 / 1.21 s. `DT_JAX_ULY_O_QUANT` now defaults to `1` for quantized Q-slab runs (set `0` to opt out); measured on `libtpu 0.0.55` and `jax 0.12.1` (`torch-tpu 0.2.0` on v7x-8, `torch-tpu 0.3.0` + `torch 2.15.0+cpu` on v6e-8), with commands, flags and quality scores in the [v7x guide](docs/tpu_v7x.md) and [v6e guide](docs/tpu_v6e.md).
 
   **2026-12-27** — **v7x-8 与 v6e-8 上 MiniMax-H3 与 MiniMax-H3-Image 进一步提速。** 可选的分支独立 Splash 分块与调度调优、3D 权重 QKV 投影和融合 Pallas FP8 `to_out` 量化算子，将 v7x-8 上 H3 视频（768x1344、345 帧、20 步）降至 BF16 64.7 / 65.5 秒（JAX / torch_tpu）、FP8 58.8 / 59.4 秒、有损 FP8 14.6 秒（JAX，`topk 0.20`）/ 15.3 秒（torch_tpu，`topk 0.25`）；v7x-8 H3-Image `--ulysses` 在 2048x2048 FP8 达 0.252 / 0.265 秒，在 4736x3552 达 FP8 0.995 / 1.035 秒（BF16 1.184 / 1.213 秒）。在 v6e-8 上，H3 视频达 JAX BF16 84.7 秒、`--int8` 77.9 / 78.0 秒，4736x3552 H3-Image `--ulysses --int8 --text-int8` 达 1.18 / 1.21 秒。量化 Q-slab 下 `DT_JAX_ULY_O_QUANT` 现默认为 `1`（设 `0` 可关闭）；测于 `libtpu 0.0.55` 与 `jax 0.12.1`（v7x-8 为 `torch-tpu 0.2.0`，v6e-8 为 `torch-tpu 0.3.0` + `torch 2.15.0+cpu`），完整命令、参数与画质指标见 [v7x 指南](docs/tpu_v7x.md) 与 [v6e 指南](docs/tpu_v6e.md)。
@@ -255,8 +259,8 @@ Software: JAX / torchax backend `jax 0.12.1`, **`libtpu 0.0.55`**, `diffusers 0.
 
 | | JAX | torchax | torch_tpu |
 |---|---|---|---|
-| text-to-video, BF16 / 文生视频,BF16 | **84.7 s** | 89.4 s ¹ | 85.5 s |
-| text-to-video, `--int8` / 文生视频,INT8 | **77.9 s** | 85.6 s ¹ | 78.0 s |
+| text-to-video, BF16 / 文生视频,BF16 | **83.2 s** | 89.4 s ¹ | 83.4 s |
+| text-to-video, `--int8` / 文生视频,INT8 | **76.8 s** | 85.6 s ¹ | **76.8 s** |
 | text-to-video, BF16 lossy / 文生视频,BF16 有损 | 25.1 s | 34.8 s | **24.0 s** |
 | text-to-video, `--int8` lossy ² / 文生视频,INT8 有损 ² | 19.8 s | — | **19.4 s** |
 | reference-to-video, BF16 / 参考图生视频,BF16 | 110.1 s | 186.7 s | **109.9 s** |
@@ -264,9 +268,9 @@ Software: JAX / torchax backend `jax 0.12.1`, **`libtpu 0.0.55`**, `diffusers 0.
 | reference-to-video, BF16 lossy / 参考图生视频,BF16 有损 | 38.4 s | 51.6 s | **33.5 s** |
 | reference-to-video, `--int8` lossy ² / 参考图生视频,INT8 有损 ² | 28.4 s | — | **26.3 s** |
 
-JAX, `torch_tpu` and `torchax` dense text-to-video rows were measured on `v6e-8` with `libtpu 0.0.55` (2026-12-23–25; JAX includes text/reference encoding and audio decode, `torch_tpu` warm runs reuse prompt embeddings and include audio decode). JAX 84.7 s / 77.9 s use opt-in `flat` + `pb=0` + `DT_SPLASH_SM_BKV=8192` (default `ramp` was 86.0 s / 81.1 s); `torch_tpu` 78.0 s uses `DT_SPLASH_SM_BKV=8192` on `torch-tpu 0.3.0` with `DT_AOT_PERSIST=""` (prior 79.8 s). ¹ `torchax --native-dit` (pure traced BF16 is 101.8 s). ² Uses `--sparse-topk` (0.20 for text-to-video, 0.25 for reference-to-video, 6 dense steps; JAX 19.8 s uses the `flat` schedule). See [docs/tpu_v6e.md](docs/tpu_v6e.md) for DINOv2/PSNR scores, the 14.6–17.3 s faster lossy sweep, flags and earlier numbers.
+JAX, `torch_tpu` and `torchax` dense text-to-video rows were measured on `v6e-8` with `libtpu 0.0.55` (2026-12-23–31; JAX includes text/reference encoding and audio decode, `torch_tpu` warm runs reuse prompt embeddings and include audio decode). JAX 83.2 s / 76.8 s and `torch_tpu` 83.4 s / 76.8 s (`torch-tpu 0.3.0`, AOT persistence enabled) use opt-in `block_kv=8192` Splash tiling and 3D-weight QKV (default JAX `ramp` was 86.0 s / 81.1 s). ¹ `torchax --native-dit` (pure traced BF16 is 101.8 s). ² Uses `--sparse-topk` (0.20 for text-to-video, 0.25 for reference-to-video, 6 dense steps; JAX 19.8 s uses the `flat` schedule). See [docs/tpu_v6e.md](docs/tpu_v6e.md) for DINOv2/PSNR scores, the 14.6–17.3 s faster lossy sweep, flags and earlier numbers.
 
-JAX、`torch_tpu` 以及 `torchax` 稠密文生视频行测于 `v6e-8`、`libtpu 0.0.55`（2026-12-23–25；JAX 含文本/参考图编码与音频解码，`torch_tpu` 稳态复用提示词嵌入并含音频解码）。JAX 84.7 / 77.9 秒使用可选的 `flat` + `pb=0` + `DT_SPLASH_SM_BKV=8192`（默认 `ramp` 为 86.0 / 81.1 秒）；`torch_tpu` 78.0 秒在 `torch-tpu 0.3.0` 下使用 `DT_SPLASH_SM_BKV=8192` 与 `DT_AOT_PERSIST=""`（此前 79.8 秒）。¹ `torchax --native-dit`（纯追踪 BF16 为 101.8 秒）。² 使用 `--sparse-topk`（文生 0.20、参考图生 0.25、前 6 步稠密；JAX 19.8 秒为 `flat` 分段）。DINOv2/PSNR 画质分、14.6–17.3 秒更激进的有损档位、参数与历史数据见 [docs/tpu_v6e.md](docs/tpu_v6e.md)。
+JAX、`torch_tpu` 以及 `torchax` 稠密文生视频行测于 `v6e-8`、`libtpu 0.0.55`（2026-12-23–31；JAX 含文本/参考图编码与音频解码，`torch_tpu` 稳态复用提示词嵌入并含音频解码）。JAX 83.2 / 76.8 秒与 `torch_tpu` 83.4 / 76.8 秒（`torch-tpu 0.3.0`，开启 AOT 持久化）使用可选的 `block_kv=8192` Splash 分块与 3D 权重 QKV（默认 JAX `ramp` 为 86.0 / 81.1 秒）。¹ `torchax --native-dit`（纯追踪 BF16 为 101.8 秒）。² 使用 `--sparse-topk`（文生 0.20、参考图生 0.25、前 6 步稠密；JAX 19.8 秒为 `flat` 分段）。DINOv2/PSNR 画质分、14.6–17.3 秒更激进的有损档位、参数与历史数据见 [docs/tpu_v6e.md](docs/tpu_v6e.md)。
 
 "Lossy" skips a DiT call while the timestep embedding barely changes, and lets each video frame attend only to nearby frames.
 

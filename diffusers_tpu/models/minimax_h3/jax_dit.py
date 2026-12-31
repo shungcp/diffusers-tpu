@@ -1006,6 +1006,7 @@ def _build_modules():
       _to_out_fp8_pallas = (os.environ.get("DT_TO_OUT_FP8_PALLAS", "0") == "1")
       _qkv_fp8_w3d = (os.environ.get("DT_QKV_FP8_LAYOUT", "0").strip().lower() == "w3d")
       _qkv_bf16_w3d = (os.environ.get("DT_QKV_BF16_W3D", "0") == "1")
+      _qkv_i8_w3d = (os.environ.get("DT_QKV_INT8_W3D", "0") == "1")
       _uly_defer_raw = os.environ.get("DT_JAX_ULY_DEFER_Q", "").strip().lower()
       _ns = len(slab_specs)
       _uly_defer_set = set()
@@ -1162,8 +1163,8 @@ def _build_modules():
             # prevents norm_k/norm_q from hoisting bf16->f32 above swapaxes
             # while keeping S_i (8-aligned) on the sublane dim (~50 ms/step saved!).
             _tp_d = max(tp, 1) * 128
-            if (not _qkv_i8
-                and _qkv_fp8_w3d
+            if (((not _qkv_i8 and _qkv_fp8_w3d)
+                 or (_qkv_i8 and _qkv_i8_w3d))
                 and q_h1_rep.ndim == 3
                 and q_h1_rep.shape[0] == 1
                 and self.attn.head_dim == 128

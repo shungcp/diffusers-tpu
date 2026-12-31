@@ -1314,7 +1314,22 @@ def install(verbose=print, fixed_m: bool = True) -> bool:
                 and getattr(attn.norm_k, "bias", None) is None):
               from diffusers_tpu.backends.tt_common import get_int8_linear_ops
               _i8_ops = get_int8_linear_ops()
-              if _i8_ops is not None and len(_i8_ops) >= 4:
+              if (os.environ.get("DT_QKV_INT8_W3D", "0") == "1"
+                  and _i8_ops is not None and len(_i8_ops) >= 6
+                  and _qx.ndim == 3 and _qx.shape[0] == 1
+                  and getattr(attn.to_v, "_int8", False)
+                  and attn.to_v.bias is None
+                  and getattr(attn.to_q, "weight_q_t", None) is not None
+                  and getattr(attn.to_k, "weight_q_t", None) is not None
+                  and getattr(attn.to_v, "weight_q_t", None) is not None
+                  and attn.to_q.weight_q_t.shape[1] == attn.heads * 128
+                  and attn.to_k.weight_q_t.shape[1] == attn.heads * 128
+                  and attn.to_v.weight_q_t.shape[1] == attn.heads * 128):
+                _bhsd_op, _bhsd_ns_op = _i8_ops[4], _i8_ops[5]
+                qi = _bhsd_ns_op(_qx, attn.to_q.weight_q_t, attn.to_q.weight_scale)
+                ki = _bhsd_ns_op(_qx, attn.to_k.weight_q_t, attn.to_k.weight_scale)
+                vi = _bhsd_op(_qx, _sx, attn.to_v.weight_q_t, attn.to_v.weight_scale)
+              elif _i8_ops is not None and len(_i8_ops) >= 4:
                 _ns_op = _i8_ops[3]
                 _wq_t = attn.to_q.weight_q_t if attn.to_q.weight_q_t is not None else attn.to_q.weight_q_oi.t()
                 _wk_t = attn.to_k.weight_q_t if attn.to_k.weight_q_t is not None else attn.to_k.weight_q_oi.t()

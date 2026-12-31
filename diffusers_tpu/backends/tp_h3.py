@@ -349,7 +349,7 @@ _H3_INT8_ULY_OPS: tuple | None = None
 
 
 def get_h3_int8_linear_ops():
-  """Register and return ``(dyn_op, preq_op, nt_preq_op, preq_noscale_op)`` ``jax_op``s for TPU W8A8 INT8 MXU.
+  """Register and return ``(dyn_op, preq_op, nt_preq_op, preq_noscale_op[, preq_bhsd_op, preq_bhsd_ns_op])`` ``jax_op``s for TPU W8A8 INT8 MXU.
 
   - ``dyn_op(x, w_q_t, w_scale)``: per-row int8 quant + ``int8 x int8 -> int32`` dot
   - ``preq_op(q_x, x_scale, w_q_t, w_scale)``: pre-quantized ``q_x`` (1-byte h1 AG)
@@ -428,7 +428,57 @@ def get_h3_int8_linear_ops():
         dtype=torch.bfloat16, device=q_x.device, memory_format=torch.contiguous_format,
     )
 
-  _H3_INT8_OPS = (dyn_op, preq_op, nt_preq_op, preq_noscale_op)
+  if os.environ.get("DT_QKV_INT8_W3D", "0") == "1":
+    from diffusers_tpu.kernels.fp8_cast import fp8_qkv_proj_bhsd
+
+    def _i8_preq_bhsd_fn(
+        q_x: jax.Array, x_scale: jax.Array, w_q_t: jax.Array, w_scale: jax.Array
+    ) -> jax.Array:
+      return fp8_qkv_proj_bhsd(
+          q_x[0], w_q_t, w_scale, x_scale,
+          w_is_oi=False, head_dim=128, out_dtype=jnp.bfloat16,
+      )
+
+    def _i8_preq_bhsd_ns_fn(
+        q_x: jax.Array, w_q_t: jax.Array, w_scale: jax.Array
+    ) -> jax.Array:
+      return fp8_qkv_proj_bhsd(
+          q_x[0], w_q_t, w_scale, None,
+          w_is_oi=False, head_dim=128, out_dtype=jnp.bfloat16,
+      )
+
+    preq_bhsd_op = torch.tpu.pallas.jax_op(
+        "pallas::h3_int8_qkv_bhsd_w3d_v1", _i8_preq_bhsd_fn
+    )
+
+    @preq_bhsd_op.register_fake
+    def _fake_i8_preq_bhsd(q_x, x_scale, w_q_t, w_scale):
+      del x_scale, w_scale
+      return torch.empty(
+          (q_x.shape[0], w_q_t.shape[1] // 128, q_x.shape[1], 128),
+          dtype=torch.bfloat16, device=q_x.device,
+          memory_format=torch.contiguous_format,
+      )
+
+    preq_bhsd_ns_op = torch.tpu.pallas.jax_op(
+        "pallas::h3_int8_qkv_bhsd_ns_w3d_v1", _i8_preq_bhsd_ns_fn
+    )
+
+    @preq_bhsd_ns_op.register_fake
+    def _fake_i8_preq_bhsd_ns(q_x, w_q_t, w_scale):
+      del w_scale
+      return torch.empty(
+          (q_x.shape[0], w_q_t.shape[1] // 128, q_x.shape[1], 128),
+          dtype=torch.bfloat16, device=q_x.device,
+          memory_format=torch.contiguous_format,
+      )
+
+    _H3_INT8_OPS = (
+        dyn_op, preq_op, nt_preq_op, preq_noscale_op,
+        preq_bhsd_op, preq_bhsd_ns_op,
+    )
+  else:
+    _H3_INT8_OPS = (dyn_op, preq_op, nt_preq_op, preq_noscale_op)
   from .tt_common import set_int8_linear_ops
   set_int8_linear_ops(_H3_INT8_OPS)
   return _H3_INT8_OPS

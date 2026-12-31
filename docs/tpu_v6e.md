@@ -17,8 +17,8 @@
 
 | Workflow / 模式 | JAX (`libtpu 0.0.55`) | `torchax` (`libtpu 0.0.55`) | `torch_tpu` (`libtpu 0.0.55`) |
 | :--- | :---: | :---: | :---: |
-| **text-to-video, BF16 lossless / 文生视频, BF16 无损** | **84.7 s** *(opt-in `flat + DT_SPLASH_SM_BKV=8192`, §3.4; default `ramp` **86.0 s**; was `86.5 / 90.2 / 110.0 s`)* | **101.8 s** *(pure traced; **89.4 s** `--native-dit`; was `90.5 / 98.6 s`)* | **85.5 s** *(`aot-group 10`; **85.6 s** `aot-group 5`, `vae 1.8 s`; was `85.8 / 97.5 / 124.0 s`)* |
-| **text-to-video, W8A8 `--int8` dense / 文生视频, INT8 稠密** | **77.9 s** *(opt-in `flat + DT_SPLASH_SM_BKV=8192`, §3.4; default `ramp` **81.1 s**, `DINOv2 0.9801`; prior `flat` **80.6 s**)* | **85.6 s** *(`--native-dit`, `DINOv2 0.9437`, `PSNR 15.77 dB`)* | **78.0 s** *(opt-in `DT_SPLASH_SM_BKV=8192`, `torch-tpu 0.3.0`, `DT_AOT_PERSIST=""`, §3.4; prior **79.8 s**, `DINOv2 0.9727`)* |
+| **text-to-video, BF16 lossless / 文生视频, BF16 无损** | **83.2 s** *(opt-in `flat + DT_SPLASH_SM_BKV=8192 + DT_QKV_BF16_W3D=1`, §3.5; default `ramp` **86.0 s**; was `84.7 / 86.5 / 90.2 / 110.0 s`)* | **101.8 s** *(pure traced; **89.4 s** `--native-dit`; was `90.5 / 98.6 s`)* | **83.4 s** *(opt-in `DT_SPLASH_SM_BKV=8192 + DT_QKV_BF16_W3D=1`, `torch-tpu 0.3.0`, §3.5; was `85.5 / 85.8 / 97.5 / 124.0 s`)* |
+| **text-to-video, W8A8 `--int8` dense / 文生视频, INT8 稠密** | **76.8 s** *(opt-in `flat + DT_SPLASH_SM_BKV=8192 + DT_QKV_INT8_W3D=1`, §3.5; default `ramp` **81.1 s**; was `77.9 / 80.6 s`)* | **85.6 s** *(`--native-dit`, `DINOv2 0.9437`, `PSNR 15.77 dB`)* | **76.8 s** *(opt-in `DT_SPLASH_SM_BKV=8192 + DT_QKV_INT8_W3D=1`, `torch-tpu 0.3.0`, §3.5; was `78.0 / 79.8 s`)* |
 | **text-to-video, BF16 lossy / 文生视频, BF16 有损** | **25.1 s** *(`--sparse-window 16`, `DINOv2 0.9362`)* / **24.4 s** *(`--sparse-topk 0.25`, `den 20.3 s`, `DINOv2 0.9397`)* | 34.8 s | **24.0 s** *(`--sparse-window 16`, `DINOv2 0.9467`)* / **22.3 s** *(`--sparse-topk 0.25`, `DINOv2 0.9443`)* / **21.8 s** *(`--sparse-topk 0.20`, `DINOv2 0.9437`)* |
 | **text-to-video, `--int8` lossy / 文生视频, INT8 有损** | **20.6 s** *(`ramp`, `topk 0.25`, `DINOv2 0.9257`)* / **20.0 s** *(`flat`, `topk 0.25`, `DT_JAX_ULY_O_QUANT=1`; was `20.3 s`)* / **19.8 s** *(`flat`, `topk 0.20`, `DINOv2 0.9244`)* | — | **20.0 s** *(`topk 0.25`, `DINOv2 0.9470`, `PSNR 15.63 dB`)* / **19.4 s** *(`topk 0.20`, `DINOv2 0.9461`, `PSNR 15.62 dB`)* |
 | **reference-to-video, BF16 lossless / 参考图生视频, BF16 无损** | **110.1 s** *(`--runs 2`, `den 108.2 + dec 1.8 s`; was `111.2 / 139.2 s`)* | 186.7 s | **109.9 s** *(`denoise 107.0 + decode 3.0 s`; was `164.9 s`)* |
@@ -181,7 +181,7 @@ Measured on `v6e-8` (`768×1344`, 345 frames, 20 steps) with `jax 0.12.1`, `libt
 
 - **Why `8192` (and not `>= 12288`)**: between `11264` and `12288`, compiled program HBM observed in full-graph E2E jumps from `2.69` to `3.47 GiB/chip` and denoise regresses by `~3.9 s`. `8192` captures the gain with the tightest run-to-run variance and headroom below that cliff.
 - **Scheduler flags on `v6e-8`**: unlike `v7x-8`, Mosaic LLO scheduler overrides gave at most `0.16%` gain on `v6e-8` attention at `bkv=4096` (up to `-0.32%` at `bkv=2048`), while other tested presets were slower (e.g. `no_lp` on hybrid `+1.21%`, and up to `+28–29%` on other scheduler variants); keep `DT_SPLASH_SM_LLO=base`.
-- **`torch_tpu` caveat**: the `78.2 -> 78.0 s` pair ran with `DT_AOT_PERSIST=""` (`35/50` `static_m`); the AOT-persist-enabled absolute time was not re-measured.
+- **`torch_tpu` caveat**: the `78.2 -> 78.0 s` pair above ran with `DT_AOT_PERSIST=""` (`35/50` `static_m`); re-measured with `DT_AOT_PERSIST` enabled in §3.5 (`77.9 s`, and `76.8 s` with `DT_QKV_INT8_W3D=1`).
 - **`DT_JAX_ULY_O_QUANT=1`**: now enabled by default for quantized (`--fp8` / W8A8 `--int8`) Q-slab runs (no effect on BF16 or whole-stream TP8; causes a one-time JAX compile-cache miss vs `0`).
 
 ```bash
@@ -193,6 +193,41 @@ DT_JAX_QSLAB_SCHEDULE=flat DT_JAX_QSLAB_PIPE_BARRIER=0 DT_SPLASH_SM_BKV=8192 \
 
 # torch_tpu H3-Video --int8 (78.0 s measured with DT_AOT_PERSIST=""; keep DT_AOT_PERSIST set for normal runs)
 DT_SPLASH_SM_BKV=8192 bash scripts/run_h3_torchtpu.sh t2va --runs 2 --int8
+```
+
+### 3.5 3D-Weight QKV (`w3d`), `cond` & `DT_AOT_PERSIST` (2026-12-31) / 3D 权重 QKV、`cond` 与 AOT 复测
+
+Measured on `v6e-8` (`768×1344`, 345 frames, 20 steps, `--runs 2`, `DT_SPLASH_SM_BKV=8192`, `jax 0.12.1`, `libtpu 0.0.55`, `torch-tpu 0.3.0` + `torch 2.15.0+cpu`, all `nan=0`). JAX rows use `flat` + `pb=0` (E2E is warm `run 1`, decode `1.8 s`, audio `-53 dBFS` BF16 / `-52 dBFS` INT8; scored vs same-session JAX BF16 `sm=8192`). All `torch_tpu` rows have `DT_AOT_PERSIST` enabled (`aot-group 5`, `35/50` `static_m` unless noted; E2E is warm `run 1`).
+
+测于 `v6e-8`（`768×1344`、345 帧、20 步、`--runs 2`、`DT_SPLASH_SM_BKV=8192`、`jax 0.12.1`、`libtpu 0.0.55`、`torch-tpu 0.3.0` + `torch 2.15.0+cpu`，全部 `nan=0`）。JAX 行使用 `flat` + `pb=0`（E2E 为暖 `run 1`，解码 `1.8 s`，对照同场 JAX BF16 `sm=8192`）；所有 `torch_tpu` 行均开启 `DT_AOT_PERSIST`（`aot-group 5`，除注明外 `35/50` `static_m`，E2E 为暖 `run 1`）。
+
+| Backend & Mode / 后端与模式 | Extra config (on `sm=8192`) | E2E | Denoise | PSNR | DINOv2 | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| JAX BF16 | base (ref) | 84.6 s | 82.7 s | ref | ref | Runs `82.8 / 82.7 s` |
+| JAX BF16 | `DT_QKV_BF16_W3D=1` | **83.2 s** | 81.2 s | 19.69 dB | 0.9723 | Recommended; runs `81.2 / 81.3 s` |
+| JAX BF16 | `DT_SPLASH_FIXED_ONLY=cond` | 84.8 s | 82.8 s | 15.46 dB | 0.9462 | No gain; keep `0` |
+| JAX `--int8` | base | 78.0 s | 75.9 s | 19.01 dB | 0.9748 | Runs `75.9 / 76.0 s`, `mean=161.75` |
+| JAX `--int8` | `DT_SPLASH_FIXED_ONLY=cond` | 78.0 s | 76.0 s | 18.76 dB | 0.9652 | No gain; keep `0` |
+| JAX `--int8` | `DT_QKV_INT8_W3D=1` | **76.8 s** | 74.7 s | 19.01 dB | 0.9748 | Recommended; runs `74.7 / 74.8 s`, `mean=161.75` |
+| `torch_tpu` BF16 | base (ref) | 83.8 s | — | ref | ref | Prior `85.5 s` without `sm=8192` |
+| `torch_tpu` BF16 | `DT_QKV_BF16_W3D=1` | **83.4 s** | — | 23.25 dB | 0.9926 | Recommended; vs `torch_tpu` BF16 base |
+| `torch_tpu` `--int8` | base | 77.9 s | — | 13.69 dB | 0.9443 | Scored vs JAX BF16 base; closes AOT caveat |
+| `torch_tpu` `--int8` | `perblk + cond + COND_KVLEN=1` | 78.0 s | — | 13.78 dB | 0.9468 | `40/50` `static_m`, vs JAX BF16; cold `run 0` `211.5 -> 316.5 s` |
+| `torch_tpu` `--int8` | `DT_QKV_INT8_W3D=1` | **76.8 s** | — | 17.06 dB | 0.9696 | Recommended; vs `torch_tpu` BF16 base |
+
+- **INT8 `w3d` exactness**: `fp8_qkv_proj_bhsd` accumulates `int8 × int8` in `int32` before converting to `float32`. Single-chip `v6e` parity against the 2D `torch_tpu` INT8 Q/K (no-scale) and V ops gave `max_abs=0.0` for both (`(1, 7, 2048, 128)`), and JAX `--int8` with `DT_QKV_INT8_W3D=1` matched the base run on `mean`, PSNR and DINOv2.
+- **Keep `cond` off on `v6e-8`**: `DT_SPLASH_FIXED_ONLY=cond` showed no speedup in any of the three modes and added ~105 s of cold compile on `torch_tpu` (with `DT_TT_PER_BLOCK_STATIC_M=1`).
+
+```bash
+# JAX H3-Video BF16 (83.2 s) / --int8 (76.8 s)
+DT_JAX_QSLAB_SCHEDULE=flat DT_JAX_QSLAB_PIPE_BARRIER=0 DT_SPLASH_SM_BKV=8192 DT_QKV_BF16_W3D=1 \
+  bash scripts/run_h3_jax.sh t2va --runs 2
+DT_JAX_QSLAB_SCHEDULE=flat DT_JAX_QSLAB_PIPE_BARRIER=0 DT_SPLASH_SM_BKV=8192 DT_QKV_INT8_W3D=1 \
+  bash scripts/run_h3_jax.sh t2va --runs 2 --int8
+
+# torch_tpu H3-Video BF16 (83.4 s) / --int8 (76.8 s), with DT_AOT_PERSIST enabled
+DT_SPLASH_SM_BKV=8192 DT_QKV_BF16_W3D=1 bash scripts/run_h3_torchtpu.sh t2va --runs 2
+DT_SPLASH_SM_BKV=8192 DT_QKV_INT8_W3D=1 bash scripts/run_h3_torchtpu.sh t2va --runs 2 --int8
 ```
 
 ## 4. MiniMax-H3-Image on `v6e-8` / `v6e-8` 上的 MiniMax-H3-Image

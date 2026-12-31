@@ -28,6 +28,7 @@ configuration. Prefer the command-line flags where one exists.
 | `DT_TT_PER_BLOCK_STATIC_M` | 0 | | Set to 1 to select `static_m` per block instead of per AOT group (auto-set to `1` under H3-Image `--ulysses`; raises `static_m` coverage, e.g. `20/50 -> 38/50` FP8 and `30/50 -> 40/50` BF16 on v7x-8 H3-Video) |
 | `DT_QKV_FP8_LAYOUT` | 0 | | Set to `w3d` for 3D-weight FP8 QKV projection (`(1, H, S, 128)`, avoids QKV transpose copies on v7x-8; requires `DT_TT_FP8_JAX_OP=1`) |
 | `DT_QKV_BF16_W3D` | 0 | | Set to 1 for 3D-weight BF16 QKV projection (`(1, H, S, 128)`; requires `--pretranspose` / `weight_t`, `bfloat16`, `batch=1`, no bias) |
+| `DT_QKV_INT8_W3D` | 0 | | Set to 1 for 3D-weight W8A8 INT8 QKV projection (`(1, H, S, 128)`, `int32` accumulation, Q/K skip `x_scale` before RMSNorm; requires `--int8`, `weight_q_t`, `bfloat16` output, `batch=1`, no Q/K/V or Q/K-norm bias) |
 | `DT_DIT_PRECOMPILE` / `DT_DIT_PRECOMPILE_START` | 1 / prefetch | | Compile a new text bucket's DiT program in the background (0 = off) |
 | `DT_AOT_PERSIST` | `~/.cache/diffusers_tpu/aot_programs` | | Where compiled DiT programs are saved and reloaded (empty = off; also skips the `AOTCompiledFunction` fast path, adding ~63–74 ms denoise / 58–79 ms E2E on v6e-8 4K H3-Image) |
 | `DT_SPMD_SAFE` | 1 | | Compile each block's all-reduces into the block's program |

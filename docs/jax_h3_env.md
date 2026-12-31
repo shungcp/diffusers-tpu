@@ -17,6 +17,7 @@ configuration. Most have a command-line flag; prefer it.
 | `DT_TO_OUT_FP8_PALLAS` | 0 | Set to 1 to fuse FP8 `to_out` `amax`, E4M3 quantization and transpose in a Pallas kernel on TPU (requires `DT_JAX_ULY_O_QUANT=1`, `batch=1`, `bfloat16`, `head_dim=128`, `1 <= H <= 128`, per-shard `L >= 128` and `L % 128 == 0`, i.e. global multiple of `tp * 128`; falls back to XLA otherwise, unused on INT8) |
 | `DT_QKV_FP8_LAYOUT` | 0 | Set to `w3d` for 3D-weight FP8 QKV projection on TP QKV Q-slab runs (`batch=1`, `head_dim=128`, `out_dim % (tp * 128) == 0`; avoids QKV transpose copies on v7x-8) |
 | `DT_QKV_BF16_W3D` | 0 | Set to 1 for 3D-weight BF16 QKV projection on TP QKV Q-slab runs (`batch=1`, `ndim == 3`, `head_dim=128`, `out_dim % (tp * 128) == 0`) |
+| `DT_QKV_INT8_W3D` | 0 | Set to 1 for 3D-weight W8A8 INT8 QKV projection (`int32` accumulation) on TP QKV Q-slab runs (`batch=1`, `ndim == 3`, `head_dim=128`, `out_dim % (tp * 128) == 0`; avoids QKV transpose copies on v6e-8) |
 | `DT_SPLASH_SM_BKV`, `DT_SPLASH_SM_BKVC`, `DT_SPLASH_SM_BQ` | 0 | Opt-in `block_kv`, `block_kv_compute`, and `block_q` overrides for the fixed-only (`head_dim=128`) Splash branch (`0` = off; `block_kv` must be divisible by `block_kv_compute`) |
 | `DT_SPLASH_HYB_BKV` | 0 | Opt-in `block_kv` override for the hybrid (`head_dim=128`) Splash branch (`0` = off); leaves `--block-kv` and `--sparse-topk` unchanged |
 | `DT_SPLASH_MAX_PAD` | 2048 | Minimum trailing KV tile size required to keep `kv_mask_last_only` when a per-branch `block_kv` override changes `block_kv` under runtime `kv_len` |
